@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Layer 0 Isolated Runtime Evals for shell-hook.sh, sbox CLI, and install.sh.
+# Layer 0 Isolated Runtime Evals for shell-hook.sh and sbox CLI.
 # Pure shell/Python, zero LLM calls, Bash 3.2 compatible.
 # Host isolation (R6): all tests isolate HOME, AGENT_SANDBOX_STATE_ROOT, and LIMA_HOME.
 
@@ -64,7 +64,7 @@ file_mode() {
   python3 -c 'import os, stat, sys; print(oct(stat.S_IMODE(os.stat(sys.argv[1]).st_mode))[2:])' "$1"
 }
 
-echo "=== Layer 0: Shell Hook, sbox CLI, and install.sh Evals ==="
+echo "=== Layer 0: Shell Hook and sbox CLI Evals ==="
 
 # ---------------------------------------------------------------------------
 # PART 1: Live bash -ic and zsh -ic shell-hook.sh runtime tests
@@ -80,11 +80,14 @@ chmod 0700 "$HOOK_STATE"
 cp "$SHELL_HOOK_SRC" "$HOOK_STATE/shell-hook.sh"
 chmod 0600 "$HOOK_STATE/shell-hook.sh"
 
-# Mock ~/.local/bin/sbox that logs invocations and outputs clean stdout
+# Mock ~/.local/bin/sbox that forwards _gate to real sbox while logging/mocking tool/ensure calls
 MOCK_SBOX_LOG="$TMP_ROOT/mock-sbox.log"
 cat <<'EOF' > "$HOOK_HOME/.local/bin/sbox"
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ "${1:-}" == "_gate" ]]; then
+  exec "${REAL_SBOX_BIN}" "$@"
+fi
 printf 'SBOX:%s\n' "$*" >> "${MOCK_SBOX_LOG}"
 if [[ "${1:-}" == "ensure" ]]; then
   if [[ "${MOCK_SBOX_ENSURE_FAIL:-0}" -eq 1 ]]; then
@@ -207,6 +210,7 @@ run_hook_nontty() {
     env -i \
       HOME="$HOOK_HOME" \
       AGENT_SANDBOX_STATE_ROOT="$HOOK_STATE" \
+      REAL_SBOX_BIN="$SBOX_BIN" \
       MOCK_SBOX_LOG="$MOCK_SBOX_LOG" \
       MOCK_HOST_LOG="$MOCK_HOST_LOG" \
       PATH="$path_val" \
@@ -285,11 +289,11 @@ run_hook_pty() {
   local out_file="$TMP_ROOT/pty-out.$$"
   local err_file="$TMP_ROOT/pty-err.$$"
   local rc=0
-  python3 - "$shell_bin" "$cwd" "$cmd" "$input_data" "$HOOK_HOME" "$HOOK_STATE" "$MOCK_SBOX_LOG" "$MOCK_HOST_LOG" "$ensure_fail" "$out_file" "$err_file" <<'PY' || rc=$?
+  python3 - "$shell_bin" "$cwd" "$cmd" "$input_data" "$HOOK_HOME" "$HOOK_STATE" "$SBOX_BIN" "$MOCK_SBOX_LOG" "$MOCK_HOST_LOG" "$ensure_fail" "$out_file" "$err_file" <<'PY' || rc=$?
 import fcntl, os, pty, select, subprocess, sys, termios, time
 
 (shell_bin, cwd, cmd, input_data, hook_home, hook_state,
- sbox_log, host_log, ensure_fail, out_file, err_file) = sys.argv[1:]
+ real_sbox_bin, sbox_log, host_log, ensure_fail, out_file, err_file) = sys.argv[1:]
 
 master, slave = pty.openpty()
 err_r, err_w = os.pipe()
@@ -301,6 +305,7 @@ def preexec():
 env = {
     "HOME": hook_home,
     "AGENT_SANDBOX_STATE_ROOT": hook_state,
+    "REAL_SBOX_BIN": real_sbox_bin,
     "MOCK_SBOX_LOG": sbox_log,
     "MOCK_HOST_LOG": host_log,
     "MOCK_SBOX_ENSURE_FAIL": ensure_fail,
@@ -325,20 +330,36 @@ err_buf = bytearray()
 out_buf = bytearray()
 
 if input_data:
-    # Wait briefly for prompt to be written to stderr before sending TTY input
+    # Wait briefly for prompt before sending TTY input
     deadline = time.time() + 3.0
     while time.time() < deadline:
-        r, _, _ = select.select([err_r], [], [], 0.1)
+        watch = [fd for fd in (err_r, master) if fd is not None]
+        if not watch:
+            break
+        r, _, _ = select.select(watch, [], [], 0.1)
         if r:
-            chunk = os.read(err_r, 4096)
-            if not chunk:
-                break
-            err_buf.extend(chunk)
-            if b"Choice [1]:" in err_buf:
+            for fd in r:
+                try:
+                    chunk = os.read(fd, 4096)
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    if fd == master:
+                        os.close(master)
+                        master = None
+                    else:
+                        os.close(err_r)
+                        err_r = None
+                elif fd == master:
+                    out_buf.extend(chunk)
+                else:
+                    err_buf.extend(chunk)
+            if b"Choice [1]:" in err_buf or b"Choice [1]:" in out_buf:
                 break
         if p.poll() is not None:
             break
-    os.write(master, input_data.encode("utf-8"))
+    if master is not None:
+        os.write(master, input_data.encode("utf-8"))
 
 while True:
     fds = []
@@ -498,7 +519,7 @@ MOCK_SSH_LOG="$TMP_ROOT/mock-ssh.log"
 mkdir -p "$SBOX_HOME" "$SBOX_STATE" "$SBOX_LIMA" "$MOCK_BIN"
 chmod 0700 "$SBOX_STATE"
 
-# Mock limactl supporting version, list --json, create, clone, start, stop, delete, shell
+# Mock limactl supporting version, list --json, create, edit, clone, start, stop, delete, shell
 cat <<'EOF' > "$MOCK_BIN/limactl"
 #!/usr/bin/env bash
 set -euo pipefail
@@ -522,15 +543,49 @@ case "$cmd" in
       python3 -c 'import json, sys; print(json.dumps({"name": sys.argv[1], "status": sys.argv[2], "disk": 1073741824}))' "$name" "$status"
     done
     ;;
+  create)
+    printf 'CREATE:%s\n' "$*" >> "${MOCK_LIMA_LOG}"
+    inst=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --name) inst="$2"; shift 2 ;;
+        --name=*) inst="${1#--name=}"; shift ;;
+        --cpus|--memory|--disk) shift 2 ;;
+        --*) shift ;;
+        *) shift ;;
+      esac
+    done
+    [[ -n "$inst" ]] || exit 1
+    mkdir -p "$LIMA_HOME_DIR/$inst"
+    echo "Stopped" > "$LIMA_HOME_DIR/$inst/status"
+    : > "$LIMA_HOME_DIR/$inst/ssh.config"
+    printf 'hostLoopback: false\n' > "$LIMA_HOME_DIR/$inst/lima.yaml"
+    ;;
+  edit)
+    printf 'EDIT:%s\n' "$*" >> "${MOCK_LIMA_LOG}"
+    inst=""
+    set_expr=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --tty=*) shift ;;
+        --set) set_expr="$2"; shift 2 ;;
+        --set=*) set_expr="${1#--set=}"; shift ;;
+        -*) shift ;;
+        *) inst="$1"; shift ;;
+      esac
+    done
+    [[ -n "$inst" ]] && [[ -d "$LIMA_HOME_DIR/$inst" ]] || exit 1
+    printf '%s\n' "$set_expr" > "$LIMA_HOME_DIR/$inst/lima.yaml"
+    ;;
   clone)
     printf 'CLONE:%s\n' "$*" >> "${MOCK_LIMA_LOG}"
-    mount_spec=""
+    mount_specs=()
     start_flag=0
     positional=()
     while [[ $# -gt 0 ]]; do
       case "$1" in
         --tty=*) shift ;;
-        --mount-only) mount_spec="$2"; shift 2 ;;
+        --mount-only) mount_specs+=("$2"); shift 2 ;;
         --start) start_flag=1; shift ;;
         *) positional+=("$1"); shift ;;
       esac
@@ -538,8 +593,12 @@ case "$cmd" in
     src="${positional[0]}"
     dst="${positional[1]}"
     mkdir -p "$LIMA_HOME_DIR/$dst"
-    printf '%s\n' "$mount_spec" > "$LIMA_HOME_DIR/$dst/mount_spec"
+    : > "$LIMA_HOME_DIR/$dst/mount_spec"
+    for ms in "${mount_specs[@]+"${mount_specs[@]}"}"; do
+      printf '%s\n' "$ms" >> "$LIMA_HOME_DIR/$dst/mount_spec"
+    done
     : > "$LIMA_HOME_DIR/$dst/ssh.config"
+    printf 'hostLoopback: false\n' > "$LIMA_HOME_DIR/$dst/lima.yaml"
     if [[ "$start_flag" -eq 1 ]]; then
       echo "Running" > "$LIMA_HOME_DIR/$dst/status"
     else
@@ -552,6 +611,10 @@ case "$cmd" in
     for a in "$@"; do
       case "$a" in --*) ;; *) inst="$a" ;; esac
     done
+    if [[ "${MOCK_LIMA_FAIL_START_INST:-}" == "$inst" ]]; then
+      echo "MOCK_START_FAIL: $inst" >&2
+      exit 1
+    fi
     [[ -d "$LIMA_HOME_DIR/$inst" ]] || exit 1
     echo "Running" > "$LIMA_HOME_DIR/$inst/status"
     ;;
@@ -575,6 +638,7 @@ case "$cmd" in
   shell)
     printf 'SHELL:%s\n' "$*" >> "${MOCK_LIMA_LOG}"
     workdir=""
+    inst=""
     while [[ $# -gt 0 ]]; do
       case "$1" in
         --tty=*) shift ;;
@@ -588,35 +652,65 @@ case "$cmd" in
       shift
     fi
     joined="$*"
-    # Respond to verify-sandbox.sh and sbox probes cleanly
+    # Respond to sbox verify and sbox probes cleanly
     if [[ "$joined" == findmnt* ]]; then
-      spec=""
-      [[ -f "$LIMA_HOME_DIR/${inst:-}/mount_spec" ]] && spec="$(cat "$LIMA_HOME_DIR/$inst/mount_spec")"
-      if [[ "$spec" == *:w ]]; then
-        printf '%s rw,relatime\n' "${spec%:w}"
-      else
-        printf '%s ro,relatime\n' "$spec"
+      if [[ -f "$LIMA_HOME_DIR/${inst:-}/mount_spec" ]]; then
+        while IFS= read -r spec; do
+          [[ -n "$spec" ]] || continue
+          if [[ "$spec" == *:w ]]; then
+            escaped="${spec%:w}"
+            escaped="${escaped// /\\x20}"
+            printf '%s rw,relatime\n' "$escaped"
+          else
+            escaped="${spec}"
+            escaped="${escaped// /\\x20}"
+            printf '%s ro,relatime\n' "$escaped"
+          fi
+        done < "$LIMA_HOME_DIR/$inst/mount_spec"
       fi
       exit 0
     fi
     if [[ "$joined" == "command -v "* ]]; then
       exit 0
     fi
-    if [[ "$joined" == "sudo nft "* ]] || [[ "$joined" == "docker info"* ]] || [[ "$joined" == "test -f /etc/agent-sandbox-provisioned"* ]]; then
+    if [[ "$joined" == "sudo nft "* ]]; then
+      cnt_file="$LIMA_HOME_DIR/${inst:-_default}/nft_cnt"
+      cnt=0
+      [[ -f "$cnt_file" ]] && cnt="$(cat "$cnt_file")"
+      cnt=$((cnt + 1))
+      printf '%s\n' "$cnt" > "$cnt_file"
+      cat <<NFTEOF
+table inet agent_sandbox {
+  chain output {
+    oifname "eth0" counter packets 1 bytes 64
+    counter blocked_lan_ipv4 { packets ${cnt} bytes 0 }
+    counter blocked_cgnat_ipv4 { packets ${cnt} bytes 0 }
+    counter blocked_link_local_ipv4 { packets ${cnt} bytes 0 }
+  }
+}
+NFTEOF
       exit 0
     fi
-    if [[ "$joined" == *"SSH_AUTH_SOCK"* ]] || [[ "$joined" == *"192.168.5.2"* ]] || [[ "$joined" == *"BROWSER"* ]] || [[ "$joined" == *"/workspace-rw"* ]]; then
-      if [[ "$joined" == *"/workspace-rw"* ]] && [[ "$joined" == *"diff --no-ext-diff HEAD"* ]]; then
-        cat <<'DIFF'
-diff --git a/README.md b/README.md
-index 1111111..2222222 100644
---- a/README.md
-+++ b/README.md
-@@ -1 +1,2 @@
- seed
-+edited
-DIFF
-      fi
+    if [[ "$joined" == "ip -o -4 route show default"* ]]; then
+      echo "default via 192.168.5.2 dev eth0"
+      exit 0
+    fi
+    if [[ "$joined" == "docker info"* ]] || [[ "$joined" == "test -f /etc/agent-sandbox-provisioned"* ]]; then
+      exit 0
+    fi
+    if [[ "$joined" == "python3 -"* ]]; then
+      # Mock per-repo export-patch JSON payload from guest
+      python3 -c '
+import base64, json
+diff = b"diff --git a/README.md b/README.md\nindex 1111111..2222222 100644\n--- a/README.md\n+++ b/README.md\n@@ -1 +1,2 @@\n seed\n+edited\n"
+print(json.dumps({
+    "repos_found": 1,
+    "patches": [{"repo": "my-app", "filename": "my-app.patch", "diff_b64": base64.b64encode(diff).decode("ascii")}],
+}))
+'
+      exit 0
+    fi
+    if [[ "$joined" == *"SSH_AUTH_SOCK"* ]] || [[ "$joined" == *"192.168.5.2"* ]] || [[ "$joined" == *"blocked_lan_ipv4"* ]] || [[ "$joined" == *"BROWSER"* ]] || [[ "$joined" == *"/workspace-rw"* ]]; then
       exit 0
     fi
     exit 0
@@ -658,6 +752,7 @@ run_sbox() {
       LIMA_HOME="$SBOX_LIMA" \
       MOCK_LIMA_LOG="$MOCK_LIMA_LOG" \
       MOCK_SSH_LOG="$MOCK_SSH_LOG" \
+      MOCK_LIMA_FAIL_START_INST="${MOCK_LIMA_FAIL_START_INST:-}" \
       PATH="$MOCK_BIN:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" \
       "$SBOX_BIN" "$@" < /dev/null > "$out_file" 2> "$err_file"
   ) || rc=$?
@@ -732,7 +827,12 @@ run_sbox "$NORMAL_REPO" --strict claude --help
 assert_eq "0" "$SBOX_LAST_RC" "sbox --strict claude --help exits 0 (err: $SBOX_LAST_ERR)"
 CLONE_STRICT_LINE="$(grep '^CLONE:' "$MOCK_LIMA_LOG" | head -n1 || true)"
 assert_contains "$CLONE_STRICT_LINE" "sbox-base-clean" "H2: --strict clones from zero-credential sbox-base-clean"
-assert_contains "$CLONE_STRICT_LINE" "-s" "sbox --strict claude --help selects strict (-s) VM"
+CLONE_STRICT_VM="$(printf '%s\n' "$CLONE_STRICT_LINE" | awk '{print $NF}')"
+if [[ "$CLONE_STRICT_VM" =~ ^sbox-my-app-[0-9a-f]{8}-s$ ]]; then
+  pass "sbox --strict claude --help selects strict (-s) VM ($CLONE_STRICT_VM)"
+else
+  fail "sbox --strict claude --help expected sbox-my-app-<hash8>-s, got '$CLONE_STRICT_VM'"
+fi
 SHELL_STRICT_LINE="$(grep '^SHELL:' "$MOCK_LIMA_LOG" | tail -n1 || true)"
 assert_not_contains "$SHELL_STRICT_LINE" "--strict" "sbox --strict claude --help does not leak --strict to claude"
 assert_contains "$SHELL_STRICT_LINE" "claude --help" "sbox --strict claude --help forwards --help verbatim"
@@ -812,9 +912,116 @@ run_sbox "$NORMAL_REPO" --strict --allow-strict forward 8080 18081
 assert_eq "0" "$SBOX_LAST_RC" "sbox --strict --allow-strict forward exits 0"
 assert_contains "$(cat "$MOCK_SSH_LOG")" "-L 127.0.0.1:18081:127.0.0.1:8080" "sbox --strict --allow-strict forward invokes ssh tunnel"
 
-# 7. Disambiguated stop, export-patch, destroy, and forget
-run_sbox "$NORMAL_REPO" --strict export-patch --out "$TMP_ROOT/mock-exported.patch"
+# 7. Disambiguated stop, per-repo export-patch, destroy, and forget
+MOCK_PATCH_DIR="$TMP_ROOT/mock-exported-patches"
+run_sbox "$NORMAL_REPO" --strict export-patch --out "$MOCK_PATCH_DIR"
 assert_eq "0" "$SBOX_LAST_RC" "sbox --strict export-patch succeeds when disambiguated"
+if [[ -s "$MOCK_PATCH_DIR/my-app.patch" ]]; then
+  pass "sbox --strict export-patch wrote per-repo patch file into output directory"
+else
+  fail "sbox --strict export-patch did not create expected my-app.patch in $MOCK_PATCH_DIR"
+fi
+
+# F-01 regression: untrusted repo with malicious core.worktree must NOT hijack mount target
+VICTIM_DIR="$SBOX_WS/victim-secrets"
+EVIL_WT_REPO="$SBOX_WS/evil-worktree-repo"
+mkdir -p "$VICTIM_DIR" "$EVIL_WT_REPO"
+git -C "$EVIL_WT_REPO" init -q
+git -C "$EVIL_WT_REPO" config core.worktree "$VICTIM_DIR"
+: > "$MOCK_LIMA_LOG"
+run_sbox "$EVIL_WT_REPO" ensure
+assert_eq "0" "$SBOX_LAST_RC" "F-01: sbox ensure succeeds inside repo with core.worktree"
+EVIL_CLONE_LINE="$(grep '^CLONE:' "$MOCK_LIMA_LOG" | head -n1 || true)"
+assert_not_contains "$EVIL_CLONE_LINE" "victim-secrets" "F-01: sbox ignores malicious core.worktree and never mounts victim dir"
+assert_contains "$EVIL_CLONE_LINE" "evil-worktree-repo:w" "F-01: sbox mounts the actual repository directory"
+run_sbox "$EVIL_WT_REPO" --vm-dev destroy
+
+# F-09 regression: non-TTY sbox login fails fast WITHOUT unsealing sbox-base
+run_sbox "$NORMAL_REPO" login
+if [[ "$SBOX_LAST_RC" -ne 0 ]] && [[ -f "$SBOX_STATE/sbox-base.seal" ]]; then
+  pass "F-09: non-TTY sbox login fails fast without removing sbox-base.seal"
+else
+  fail "F-09: non-TTY sbox login failed unexpectedly or deleted sbox-base.seal (rc=$SBOX_LAST_RC)"
+fi
+
+# P2: configure_base_port_forwards (login -> hostPort 1455 & 32768..60999; locked -> ignore: true, zero hostPort)
+: > "$MOCK_LIMA_LOG"
+LOGIN_PTY_RC=0
+python3 - "$SBOX_BIN" "$NORMAL_REPO" "$SBOX_HOME" "$SBOX_STATE" "$SBOX_LIMA" "$MOCK_LIMA_LOG" "$MOCK_SSH_LOG" "$MOCK_BIN:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" <<'PY' || LOGIN_PTY_RC=$?
+import fcntl, os, pty, select, subprocess, sys, termios
+
+sbox_bin, cwd, home, state, lima, lima_log, ssh_log, path = sys.argv[1:]
+master, slave = pty.openpty()
+
+def preexec():
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
+env = {
+    "HOME": home,
+    "AGENT_SANDBOX_STATE_ROOT": state,
+    "LIMA_HOME": lima,
+    "MOCK_LIMA_LOG": lima_log,
+    "MOCK_SSH_LOG": ssh_log,
+    "PATH": path,
+    "TERM": "xterm-256color",
+}
+p = subprocess.Popen(
+    [sbox_bin, "login"],
+    cwd=cwd,
+    stdin=slave,
+    stdout=slave,
+    stderr=slave,
+    preexec_fn=preexec,
+    close_fds=True,
+    env=env,
+)
+os.close(slave)
+while True:
+    r, _, _ = select.select([master], [], [], 2.0)
+    if not r:
+        if p.poll() is not None:
+            break
+        continue
+    try:
+        chunk = os.read(master, 4096)
+    except OSError:
+        chunk = b""
+    if not chunk:
+        break
+os.close(master)
+sys.exit(p.wait(timeout=5))
+PY
+assert_eq "0" "$LOGIN_PTY_RC" "P2: interactive sbox login exits 0 with mocked limactl"
+EDIT_LOGIN_LINE="$(grep '^EDIT:' "$MOCK_LIMA_LOG" | sed -n '1p' || true)"
+EDIT_LOCKED_LINE="$(grep '^EDIT:' "$MOCK_LIMA_LOG" | tail -n 1 || true)"
+assert_contains "$EDIT_LOGIN_LINE" "1455" "P2: sbox login unlocks OAuth port 1455 via limactl edit --set"
+assert_contains "$EDIT_LOGIN_LINE" "32768" "P2: sbox login unlocks OAuth port range 32768..60999 via limactl edit --set"
+assert_contains "$EDIT_LOCKED_LINE" "ignore" "P2: sbox login restores locked portForwards (ignore: true) via limactl edit --set"
+assert_not_contains "$EDIT_LOCKED_LINE" "hostPort" "P2: sbox login locked portForwards contains zero hostPort entries"
+if [[ -f "$SBOX_STATE/sbox-base.seal" ]]; then
+  pass "P2: sbox login re-seals sbox-base.seal after restoring locked portForwards"
+else
+  fail "P2: sbox login did not re-seal sbox-base.seal"
+fi
+
+# P2: sbox update rollback test (limactl start sbox-base-new fails mid-flight -> cleans sbox-base-new, keeps sbox-base + seal intact)
+echo "base-intact" > "$SBOX_LIMA/sbox-base/sentinel.txt"
+SEAL_BEFORE_UPDATE="$(cat "$SBOX_STATE/sbox-base.seal")"
+MOCK_LIMA_FAIL_START_INST="sbox-base-new" run_sbox "$NORMAL_REPO" update --no-login
+if [[ "$SBOX_LAST_RC" -ne 0 ]]; then
+  pass "P2: sbox update exits non-zero when limactl start sbox-base-new fails"
+else
+  fail "P2: sbox update should exit non-zero on start failure"
+fi
+if [[ ! -d "$SBOX_LIMA/sbox-base-new" ]] && \
+   [[ -f "$SBOX_LIMA/sbox-base/sentinel.txt" ]] && \
+   [[ -f "$SBOX_STATE/sbox-base.seal" ]] && \
+   [[ "$(cat "$SBOX_STATE/sbox-base.seal")" == "$SEAL_BEFORE_UPDATE" ]]; then
+  pass "P2: sbox update rollback removes sbox-base-new and preserves pre-existing sbox-base + sbox-base.seal"
+else
+  fail "P2: sbox update rollback failed to clean sbox-base-new or clobbered sbox-base/seal"
+fi
 
 run_sbox "$NORMAL_REPO" --vm-dev stop
 assert_eq "0" "$SBOX_LAST_RC" "sbox --vm-dev stop succeeds"
@@ -865,7 +1072,6 @@ if [[ ! -e "$INST_NOHOOK_HOME/.agents/skills/agent-sandbox-bootstrap" ]] && \
    [[ ! -e "$INST_NOHOOK_HOME/.claude/skills/agent-sandbox-bootstrap" ]] && \
    [[ ! -e "$INST_NOHOOK_HOME/.gemini/config/skills/agent-sandbox-bootstrap" ]] && \
    [[ -f "$INST_NOHOOK_STATE/runtime/assets/lima-dev.yaml" ]] && \
-   [[ -x "$INST_NOHOOK_STATE/runtime/scripts/verify-sandbox.sh" ]] && \
    [[ -x "$INST_NOHOOK_HOME/.local/bin/sbox" ]] && \
    [[ "$(file_mode "$INST_NOHOOK_HOME/.local/bin/sbox")" == "755" ]]; then
   pass "sbox install --no-shell-hook installs sbox (0755) + runtime assets without touching skill dirs"
@@ -920,15 +1126,22 @@ env HOME="$INST_HOME" AGENT_SANDBOX_STATE_ROOT="$INST_STATE" \
 HOOK_BLOCK_COUNT="$(grep -Fc "# >>> agent-sandbox shell hook >>>" "$DOTFILES/zshrc")"
 assert_eq "1" "$HOOK_BLOCK_COUNT" "sbox install RC hook block injection is idempotent"
 
-# 3. H3 & H4: Safe sbox uninstall (marker check + deletes ONLY tracked sbox VMs)
+# 3. H3 & H4: Safe sbox uninstall (non-TTY fail-closed, marker check BEFORE deletes, deletes ONLY tracked sbox VMs)
+if ! env HOME="$INST_HOME" AGENT_SANDBOX_STATE_ROOT="$INST_STATE" "$SBOX_BIN" uninstall < /dev/null >/dev/null 2>&1 && \
+   [[ -x "$INST_HOME/.local/bin/sbox" ]] && [[ -d "$INST_STATE" ]]; then
+  pass "F-06: sbox uninstall refuses non-interactive deletion without -y/--yes"
+else
+  fail "F-06: sbox uninstall should fail closed in non-TTY without -y/--yes"
+fi
+
 UNMARKED_STATE="$TMP_ROOT/unmarked-state"
 mkdir -p "$UNMARKED_STATE"
 echo "precious" > "$UNMARKED_STATE/keep.txt"
 if ! env HOME="$INST_HOME" AGENT_SANDBOX_STATE_ROOT="$UNMARKED_STATE" "$SBOX_BIN" uninstall -y < /dev/null >/dev/null 2>&1 && \
-   [[ -f "$UNMARKED_STATE/keep.txt" ]]; then
-  pass "H3: sbox uninstall refuses to delete STATE_ROOT without .agent-sandbox-state-marker"
+   [[ -f "$UNMARKED_STATE/keep.txt" ]] && [[ -x "$INST_HOME/.local/bin/sbox" ]]; then
+  pass "H3/F-06: sbox uninstall refuses unmarked STATE_ROOT BEFORE deleting ~/.local/bin/sbox"
 else
-  fail "H3: sbox uninstall deleted or accepted unmarked STATE_ROOT"
+  fail "H3/F-06: sbox uninstall deleted sbox or accepted unmarked STATE_ROOT"
 fi
 
 INST_LIMA="$TMP_ROOT/inst-lima"
@@ -969,12 +1182,12 @@ else
 fi
 
 # 4. Portable sbox export-script (zero hardcoded workspace paths, runtime denylist validation)
-PORTABLE_OUT="$TMP_ROOT/portable-sbox-bootstrap.sh"
+PORTABLE_OUT="$TMP_ROOT/portable-sbox-bootstrap.py"
 env HOME="$INST_HOME" AGENT_SANDBOX_STATE_ROOT="$INST_STATE" \
   "$SBOX_BIN" export-script --out "$PORTABLE_OUT" >/dev/null
 
-if [[ -x "$PORTABLE_OUT" ]] && bash -n "$PORTABLE_OUT"; then
-  pass "sbox export-script generates executable bash-valid portable script"
+if [[ -x "$PORTABLE_OUT" ]] && python3 -m py_compile "$PORTABLE_OUT"; then
+  pass "sbox export-script generates executable Python-valid portable script"
 else
   fail "sbox export-script output invalid or non-executable"
 fi
@@ -985,25 +1198,17 @@ else
   fail "sbox export-script leaked hardcoded host/workspace path"
 fi
 
+mkdir -p "$INST_HOME/Library"
 if ! env HOME="$INST_HOME" "$PORTABLE_OUT" --workspace / >/dev/null 2>&1 && \
-   ! env HOME="$INST_HOME" "$PORTABLE_OUT" --workspace "$INST_HOME" >/dev/null 2>&1; then
-  pass "Exported portable script enforces runtime denylist on / and HOME"
+   ! env HOME="$INST_HOME" "$PORTABLE_OUT" --workspace "$INST_HOME" >/dev/null 2>&1 && \
+   ! env HOME="$INST_HOME" "$PORTABLE_OUT" --workspace /private >/dev/null 2>&1 && \
+   ! env HOME="$INST_HOME" "$PORTABLE_OUT" --workspace "$INST_HOME/Library" >/dev/null 2>&1; then
+  pass "Exported portable script enforces runtime denylist on /, HOME, /private, and ~/Library"
 else
   fail "Exported portable script failed runtime denylist check"
 fi
 
-if python3 -c '
-import sys
-guards = open(sys.argv[1], "rb").read()
-exported = open(sys.argv[2], "rb").read()
-sys.exit(0 if guards in exported else 1)
-' "$SKILL_DIR/scripts/lib/guards.sh" "$PORTABLE_OUT"; then
-  pass "Exported portable script embeds byte-identical scripts/lib/guards.sh"
-else
-  fail "Exported portable script does not contain byte-identical scripts/lib/guards.sh"
-fi
-
-# 5. Scoped enabled-agents (set once during sbox install --agents claude)
+# 5. Scoped enabled-agents & P2 RC-block live loading test (without manually sourcing shell-hook.sh)
 SCOPED_HOME="$TMP_ROOT/scoped-home"
 SCOPED_STATE="$TMP_ROOT/scoped-state"
 mkdir -p "$SCOPED_HOME"
@@ -1017,15 +1222,51 @@ for sh_bin in bash zsh; do
   SCOPED_CHECK="$(
     env -i HOME="$SCOPED_HOME" AGENT_SANDBOX_STATE_ROOT="$SCOPED_STATE" PATH="/usr/bin:/bin" \
       "$sh_bin" -ic '
-        . "$AGENT_SANDBOX_STATE_ROOT/shell-hook.sh"
         printf "claude=%s codex=%s agy=%s\n" \
           "$(type claude 2>/dev/null | grep -qi function && echo fn || echo no)" \
           "$(type codex 2>/dev/null | grep -qi function && echo fn || echo no)" \
           "$(type agy 2>/dev/null | grep -qi function && echo fn || echo no)"
       ' 2>/dev/null || true
   )"
-  assert_contains "$SCOPED_CHECK" "claude=fn codex=no agy=no" "$sh_bin -ic wraps only enabled agent (claude), leaving codex & agy untouched"
+  assert_contains "$SCOPED_CHECK" "claude=fn codex=no agy=no" "P2: $sh_bin -ic auto-loads shell-hook via RC block and wraps only enabled agent (claude)"
 done
+
+# 6. F-10 shell-hook regression tests: enabled-agents without trailing newline, Bash failglob, sensitive path in non-TTY
+NONL_STATE="$TMP_ROOT/nonl-state"
+mkdir -p "$NONL_STATE"
+printf 'claude' > "$NONL_STATE/enabled-agents"
+chmod 0600 "$NONL_STATE/enabled-agents"
+NONL_CHECK="$(
+  env -i HOME="$SCOPED_HOME" AGENT_SANDBOX_STATE_ROOT="$NONL_STATE" PATH="/usr/bin:/bin" \
+    bash -ic '
+      . "'"$SKILL_DIR"'/scripts/shell-hook.sh"
+      printf "claude=%s codex=%s\n" \
+        "$(type claude 2>/dev/null | grep -qi function && echo fn || echo no)" \
+        "$(type codex 2>/dev/null | grep -qi function && echo fn || echo no)"
+    ' 2>/dev/null || true
+)"
+assert_contains "$NONL_CHECK" "claude=fn codex=no" "F-10: shell-hook honors enabled-agents without trailing newline"
+
+EMPTY_FG_DIR="$TMP_ROOT/empty-failglob"
+mkdir -p "$EMPTY_FG_DIR"
+FG_OUT="$(
+  env -i HOME="$SCOPED_HOME" AGENT_SANDBOX_STATE_ROOT="$SCOPED_STATE" PATH="/usr/bin:/bin" \
+    bash -c '
+      shopt -s failglob
+      . "'"$SKILL_DIR"'/scripts/shell-hook.sh"
+      echo FG_OK
+    ' 2>/dev/null || true
+)"
+assert_contains "$FG_OUT" "FG_OK" "F-10: shell-hook handles Bash failglob cleanly on empty state/dir"
+
+SENS_AWS_DIR="$SCOPED_HOME/.aws"
+mkdir -p "$SENS_AWS_DIR"
+printf 'host\t%s\n' "$(realpath "$SENS_AWS_DIR")" > "$SCOPED_STATE/dir-prefs"
+chmod 0600 "$SCOPED_STATE/dir-prefs"
+SENS_RC=0
+env -i HOME="$SCOPED_HOME" AGENT_SANDBOX_STATE_ROOT="$SCOPED_STATE" PATH="/usr/bin:/bin" \
+  bash -ic 'cd "'"$SENS_AWS_DIR"'" && . "'"$SKILL_DIR"'/scripts/shell-hook.sh" && claude' </dev/null >/dev/null 2>&1 || SENS_RC=$?
+assert_eq "126" "$SENS_RC" "F-10: shell-hook blocks ~/.aws in non-TTY even with saved host dir-prefs (exit 126)"
 
 echo ""
 echo "Layer 0 (sbox & shell-hook) Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed."

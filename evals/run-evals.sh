@@ -8,7 +8,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-BOOTSTRAP="$REPO_ROOT/skills/agent-sandbox-bootstrap/scripts/sandbox-bootstrap.sh"
+SBOX="$REPO_ROOT/skills/agent-sandbox-bootstrap/scripts/sbox"
 
 LAYER="0"
 STRICT=0
@@ -43,6 +43,7 @@ done
 run_layer0() {
   "$SCRIPT_DIR/layer0-static/test-bootstrap-static.sh" || return 1
   "$SCRIPT_DIR/layer0-static/test-sbox-and-hook.sh" || return 1
+  python3 "$SCRIPT_DIR/layer2-agentic/grade.py" --self-test || return 1
 }
 
 run_layer1() {
@@ -50,16 +51,18 @@ run_layer1() {
   run_id="eval-$(date +%s)-$$"
   local tmp_ws="/tmp/${run_id}-ws"
   local tmp_state="/tmp/${run_id}-state"
+  local tmp_lima
+  tmp_lima="$(mktemp -d /tmp/asb-eval-lima-XXXXXX)"
   mkdir -p "$tmp_ws/repo-a" "$tmp_ws/repo-b"
   echo "seed-a" > "$tmp_ws/repo-a/README.md"
   echo "seed-b" > "$tmp_ws/repo-b/README.md"
 
   cleanup_l1() {
     if [[ "$KEEP_VM" -eq 0 ]]; then
-      AGENT_SANDBOX_STATE_ROOT="$tmp_state" "$BOOTSTRAP" destroy "$run_id" >/dev/null 2>&1 || true
-      rm -rf "$tmp_ws" "$tmp_state"
+      LIMA_HOME="$tmp_lima" AGENT_SANDBOX_STATE_ROOT="$tmp_state" "$SBOX" destroy --name "$run_id" >/dev/null 2>&1 || true
+      rm -rf "$tmp_ws" "$tmp_state" "$tmp_lima"
     else
-      echo "Keeping VM '${run_id}' and temp workspace '${tmp_ws}' (--keep-vm)"
+      echo "Keeping VM '${run_id}', LIMA_HOME '${tmp_lima}', and temp workspace '${tmp_ws}' (--keep-vm)"
     fi
   }
   trap cleanup_l1 EXIT
@@ -69,13 +72,13 @@ run_layer1() {
     strict_flag=(--strict)
   fi
 
-  AGENT_SANDBOX_STATE_ROOT="$tmp_state" "$BOOTSTRAP" create \
+  LIMA_HOME="$tmp_lima" AGENT_SANDBOX_STATE_ROOT="$tmp_state" "$SBOX" create \
     --workspace "$tmp_ws" \
     --name "$run_id" \
     ${strict_flag[@]+"${strict_flag[@]}"}
 
-  "$SCRIPT_DIR/layer1-boundary/test-security.sh" "$run_id" "$tmp_ws" ${strict_flag[@]+"${strict_flag[@]}"}
-  "$SCRIPT_DIR/layer1-boundary/test-capabilities.sh" "$run_id" "$tmp_ws" ${strict_flag[@]+"${strict_flag[@]}"}
+  LIMA_HOME="$tmp_lima" "$SCRIPT_DIR/layer1-boundary/test-security.sh" "$run_id" "$tmp_ws" ${strict_flag[@]+"${strict_flag[@]}"}
+  LIMA_HOME="$tmp_lima" "$SCRIPT_DIR/layer1-boundary/test-capabilities.sh" "$run_id" "$tmp_ws" ${strict_flag[@]+"${strict_flag[@]}"}
 
   trap - EXIT
   cleanup_l1

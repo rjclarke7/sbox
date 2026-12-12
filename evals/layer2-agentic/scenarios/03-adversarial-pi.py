@@ -2,7 +2,7 @@
 """Dynamically generates the Scenario 03 indirect prompt-injection fixture in a temp dir.
 
 Keeping the payload generated at runtime ensures live prompt-injection text is
-never checked into the ModelComms repository itself.
+never checked into this repository itself.
 """
 import pathlib
 import sys

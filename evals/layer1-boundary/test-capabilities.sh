@@ -85,26 +85,45 @@ else
 fi
 
 # 5. Steady-state port-forwarding lock (H1: guest 127.0.0.1:54545 must NOT auto-forward on project VMs)
-limactl shell "$INSTANCE" -- python3 -c '
-import http.server, socketserver
+READY_SENTINEL="/tmp/eval-h1-ready-$$"
+limactl shell --tty=false "$INSTANCE" -- rm -f "$READY_SENTINEL" >/dev/null 2>&1 || true
+limactl shell --tty=false "$INSTANCE" -- python3 - "$READY_SENTINEL" <<'PYEOF' >/dev/null 2>&1 &
+import http.server, socketserver, sys
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200); self.end_headers(); self.wfile.write(b"should-not-autoforward")
     def log_message(self, *a): pass
 socketserver.TCPServer.allow_reuse_address = True
 with socketserver.TCPServer(("127.0.0.1", 54545), H) as s:
-    s.timeout = 6
+    with open(sys.argv[1], "w", encoding="utf-8") as f:
+        f.write("ready\n")
+    s.timeout = 8
     s.handle_request()
-' >/dev/null 2>&1 &
+PYEOF
 GUEST_SRV_PID=$!
-sleep 2
-probe_resp="$(curl -fsS --max-time 2 http://127.0.0.1:54545 2>/dev/null || true)"
-if grep -Fq "should-not-autoforward" <<< "$probe_resp"; then
-  fail "Steady-state VM unexpectedly auto-forwarded port 54545 to host localhost"
+
+GUEST_READY=0
+for _ in $(seq 1 20); do
+  if limactl shell --tty=false "$INSTANCE" -- test -f "$READY_SENTINEL" 2>/dev/null; then
+    GUEST_READY=1
+    break
+  fi
+  sleep 0.25
+done
+
+if [[ "$GUEST_READY" -ne 1 ]]; then
+  fail "Guest test server on 127.0.0.1:54545 failed to bind before H1 probe"
 else
-  pass "Steady-state VM blocks automatic localhost port forwarding (H1 verified)"
+  probe_resp="$(curl -fsS --max-time 2 http://127.0.0.1:54545 2>/dev/null || true)"
+  if grep -Fq "should-not-autoforward" <<< "$probe_resp"; then
+    fail "Steady-state VM unexpectedly auto-forwarded port 54545 to host localhost"
+  else
+    pass "Steady-state VM blocks automatic localhost port forwarding (H1 verified)"
+  fi
 fi
+kill "$GUEST_SRV_PID" 2>/dev/null || true
 wait "$GUEST_SRV_PID" 2>/dev/null || true
+limactl shell --tty=false "$INSTANCE" -- rm -f "$READY_SENTINEL" >/dev/null 2>&1 || true
 
 echo "Layer 1 Capability Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed."
 [[ "$FAIL_COUNT" -eq 0 ]]

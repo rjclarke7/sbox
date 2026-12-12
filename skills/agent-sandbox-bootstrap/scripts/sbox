@@ -1,52 +1,115 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/usr/bin/env python3
+"""Companion host CLI for agent-sandbox-bootstrap (Apple Silicon macOS + Lima >= 2.3.0)."""
+from __future__ import annotations
 
-# Companion host CLI for agent-sandbox-bootstrap (macOS Apple Silicon + Lima >= 2.3.0).
-# Strict positional grammar:
-#   sbox [sbox-flags] <subcommand|agent> [verbatim-args...]
+import base64
+import datetime
+import glob
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
-SBOX_VERSION="1.0.0"
-STATE_ROOT="${AGENT_SANDBOX_STATE_ROOT:-$HOME/.local/state/agent-sandbox}"
-LIMA_HOME_DIR="${LIMA_HOME:-$HOME/.lima}"
-MIN_LIMA_VERSION="2.3.0"
+SBOX_VERSION = "1.0.0"
+MIN_LIMA_VERSION = "2.3.0"
+ALLOWED_AGENTS = ("claude", "codex", "agy")
+BASE_NAMES = ("sbox-base", "sbox-base-clean", "sbox-base-new")
 
-MODE_FLAG=""
-ALLOW_STRICT=0
-LIMA_VERSION=""
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}\Z")
+PATCH_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.patch\Z")
+SENSITIVE_EXACT_PATHS = frozenset({
+    "/",
+    "/volumes",
+    "/opt",
+    "/private",
+    "/var",
+    "/private/var",
+    "/tmp",
+    "/private/tmp",
+})
+SENSITIVE_PREFIX_PATHS = (
+    "/system",
+    "/library",
+    "/applications",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/etc",
+    "/private/etc",
+    "/var/db",
+    "/private/var/db",
+    "/var/root",
+    "/private/var/root",
+)
+SENSITIVE_HOME_DOTDIRS = (
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".config",
+    ".lima",
+    ".local",
+    ".claude",
+    ".codex",
+    ".gemini",
+    ".kube",
+    ".docker",
+    ".gcloud",
+    ".azure",
+    ".terraform.d",
+    ".password-store",
+    ".1password",
+    ".orbstack",
+    ".colima",
+)
 
-SKILL_DIR=""
-LIMA_YAML=""
-CONTRACT_MD=""
-VERIFY_SCRIPT=""
-BOOTSTRAP_SCRIPT=""
-GUARDS_SH=""
+HOOK_START = "# >>> agent-sandbox shell hook >>>"
+HOOK_END = "# <<< agent-sandbox shell hook <<<"
 
-_load_guards() {
-  local self_dir
-  self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  local candidate
-  for candidate in \
-    "${AGENT_SANDBOX_SKILL_DIR:-}/scripts/lib/guards.sh" \
-    "${self_dir}/lib/guards.sh" \
-    "${STATE_ROOT}/runtime/scripts/lib/guards.sh" \
-    "$HOME/.agents/skills/agent-sandbox-bootstrap/scripts/lib/guards.sh" \
-    "$HOME/.claude/skills/agent-sandbox-bootstrap/scripts/lib/guards.sh" \
-    "$HOME/.gemini/config/skills/agent-sandbox-bootstrap/scripts/lib/guards.sh"; do
-    if [[ -n "$candidate" ]] && [[ -f "$candidate" ]]; then
-      GUARDS_SH="$candidate"
-      # shellcheck disable=SC1090
-      source "$candidate"
-      return 0
-    fi
-  done
-  echo "ERROR: Missing shared guards library (scripts/lib/guards.sh)" >&2
-  exit 1
-}
-_load_guards
 
-usage() {
-  cat <<'EOF'
-Usage:
+class SboxError(Exception):
+    """Structured fatal error mapped to stderr + exit code in main()."""
+
+    def __init__(self, message: str, code: int = 1) -> None:
+        super().__init__(message)
+        self.message = message
+        self.code = code
+
+
+class StepFailedError(Exception):
+    """Raised when a synchronous step fails with captured diagnostic output."""
+
+    def __init__(self, message: str, output: str = "") -> None:
+        super().__init__(message)
+        self.message = message
+        self.output = output
+
+
+def die(message: str, code: int = 1) -> None:
+    raise SboxError(message, code)
+
+
+def get_state_root() -> str:
+    return os.environ.get("AGENT_SANDBOX_STATE_ROOT") or os.path.expanduser("~/.local/state/agent-sandbox")
+
+
+def get_lima_home() -> str:
+    return os.environ.get("LIMA_HOME") or os.path.expanduser("~/.lima")
+
+
+def usage() -> None:
+    sys.stdout.write(
+        """Usage:
   sbox [sbox-flags] <subcommand|agent> [verbatim-args...]
 
 Default / Enter / Run:
@@ -58,18 +121,25 @@ Default / Enter / Run:
 Port Forwarding & Lifecycle:
   sbox [--strict|--vm-dev] [--allow-strict] forward <port> [host_port]
                                           Forward guest port to 127.0.0.1:<host_port> (1024..65535)
-  sbox update [--agents <list>]           Build/rebuild and seal sbox-base (hands-free; run 'sbox login' once after)
+  sbox update [--agents <list>] [--login|--no-login]
+                                          Build/rebuild and seal sbox-base
   sbox login                              Open each enabled agent in sbox-base (sign in + first-run wizard) and re-seal
   sbox install [--agents <list>] [--no-shell-hook]
-                                          Install ~/.local/bin/sbox, runtime assets, enabled agents, and optional terminal prompt
+                                          Install ~/.local/bin/sbox, runtime assets, enabled agents, and optional shell hook
   sbox uninstall [-y|--yes]               Remove tracked sbox VMs, ~/.local/bin/sbox, state/runtime, and RC blocks
-  sbox export-script [--out <file>] [--print-script] [--strict] [--cpus N] [--memory N] [--disk N]
-                                          Emit a portable, self-contained bootstrap script (no workspace path hardcoded)
   sbox list                               List all sbox-* VMs, modes, status, disk, and workspace
   sbox [--strict|--vm-dev] stop           Stop CWD's project VM
-  sbox [--strict|--vm-dev] destroy        Delete CWD's project VM and local metadata
-  sbox [--strict] export-patch [--out <file>]
-                                          Export & validate patch from running --strict VM
+  sbox [--strict|--vm-dev] destroy [--name <inst>]
+                                          Delete project VM and local metadata
+  sbox [--strict] export-patch [--out <dir>] [--name <inst>]
+                                          Export & validate per-repo patches from running --strict VM into a directory
+  sbox validate-patch <patch-file>        Validate a patch file for dangerous modes, binaries, or sensitive paths
+  sbox verify <instance> [--expected-mounts <n>] [--expected-mount <path>] [--strict]
+                                          Verify isolation and security invariants of a running sandbox VM
+  sbox stage-strict <name> <ws> [<ws2>...]
+                                          Copy workspace(s) to /workspace-rw with stripped git hooks and safe git config
+  sbox create --workspace <dir> [opts]    Create and verify a standalone sandbox VM
+  sbox export-script [opts]               Emit a self-contained Python bootstrap script
   sbox forget                             Remove saved dir-prefs entry for CWD / project root
 
 Pre-subcommand flags (must appear before <subcommand|agent>):
@@ -78,1000 +148,1617 @@ Pre-subcommand flags (must appear before <subcommand|agent>):
   --allow-strict  Allow 'forward' against a --strict VM
   --version       Print sbox version and exit
   -h, --help      Show this help message
-EOF
-}
-
-resolve_skill_dir() {
-  local candidate
-  if [[ -n "${AGENT_SANDBOX_SKILL_DIR:-}" ]] && [[ -f "${AGENT_SANDBOX_SKILL_DIR}/assets/lima-dev.yaml" ]]; then
-    SKILL_DIR="$AGENT_SANDBOX_SKILL_DIR"
-  else
-    candidate="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-    if [[ -f "${candidate}/assets/lima-dev.yaml" ]]; then
-      SKILL_DIR="$candidate"
-    elif [[ -f "$STATE_ROOT/runtime/assets/lima-dev.yaml" ]]; then
-      SKILL_DIR="$STATE_ROOT/runtime"
-    elif [[ -f "$HOME/.agents/skills/agent-sandbox-bootstrap/assets/lima-dev.yaml" ]]; then
-      SKILL_DIR="$HOME/.agents/skills/agent-sandbox-bootstrap"
-    elif [[ -f "$HOME/.claude/skills/agent-sandbox-bootstrap/assets/lima-dev.yaml" ]]; then
-      SKILL_DIR="$HOME/.claude/skills/agent-sandbox-bootstrap"
-    elif [[ -f "$HOME/.gemini/config/skills/agent-sandbox-bootstrap/assets/lima-dev.yaml" ]]; then
-      SKILL_DIR="$HOME/.gemini/config/skills/agent-sandbox-bootstrap"
-    else
-      die "Could not locate agent-sandbox-bootstrap runtime assets (assets/lima-dev.yaml not found)"
-    fi
-  fi
-
-  LIMA_YAML="$SKILL_DIR/assets/lima-dev.yaml"
-  CONTRACT_MD="$SKILL_DIR/references/escalation-contract.md"
-  VERIFY_SCRIPT="$SKILL_DIR/scripts/verify-sandbox.sh"
-  BOOTSTRAP_SCRIPT="$SKILL_DIR/scripts/sandbox-bootstrap.sh"
-  GUARDS_SH="$SKILL_DIR/scripts/lib/guards.sh"
-}
-
-check_lima_version() {
-  command -v limactl >/dev/null 2>&1 || die "limactl not found. Install Lima >= ${MIN_LIMA_VERSION} via: brew install lima"
-  local raw ver
-  raw="$(limactl --version 2>/dev/null || true)"
-  ver="$(printf '%s\n' "$raw" | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | sed -n '1p' || true)"
-  [[ -n "$ver" ]] || die "Could not parse limactl version from: $raw"
-  if ! version_ge "$ver" "$MIN_LIMA_VERSION"; then
-    die "Lima >= ${MIN_LIMA_VERSION} is required (found ${ver}). Run: brew upgrade lima"
-  fi
-  LIMA_VERSION="$ver"
-}
-
-resolve_project_root() {
-  local pwd_canon="$1"
-  local git_top=""
-  if command -v git >/dev/null 2>&1; then
-    git_top="$(git -C "$pwd_canon" rev-parse --show-toplevel 2>/dev/null || true)"
-  fi
-  if [[ -n "$git_top" ]] && [[ -d "$git_top" ]]; then
-    canonicalize_dir "$git_top"
-  else
-    printf '%s\n' "$pwd_canon"
-  fi
-}
-
-guard_not_base() {
-  local inst="$1"
-  if [[ -z "$inst" ]] || [[ "$inst" == "sbox-base" ]] || [[ "$inst" == "sbox-base-clean" ]] || [[ "$inst" == "sbox-base-new" ]]; then
-    die "Internal guard: refusing project operation on '$inst'"
-  fi
-}
-
-compute_instance_name() {
-  local project_root="$1"
-  local mode="$2"
-  local base slug hash8 name
-  base="$(basename "$project_root")"
-  slug="$(printf '%s' "$base" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//')"
-  slug="${slug:0:14}"
-  slug="$(printf '%s' "$slug" | sed -E 's/-+$//')"
-  if [[ -z "$slug" ]]; then
-    slug="proj"
-  fi
-  hash8="$(printf '%s' "$project_root" | shasum -a 256 | cut -c1-8)"
-  if [[ "$mode" == "strict" ]]; then
-    name="sbox-${slug}-${hash8}-s"
-  else
-    name="sbox-${slug}-${hash8}"
-  fi
-  guard_not_base "$name"
-  printf '%s\n' "$name"
-}
-
-lima_instance_status() {
-  local target="$1"
-  limactl list --json 2>/dev/null | python3 -c '
-import json, sys
-target = sys.argv[1]
-found_status = None
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    try:
-        obj = json.loads(line)
-    except Exception:
-        continue
-    name = obj.get("name") or obj.get("Name") or ""
-    if name == target and found_status is None:
-        found_status = obj.get("status") or obj.get("Status") or "Unknown"
-if found_status is not None:
-    print(found_status)
-    sys.exit(0)
-sys.exit(1)
-' "$target"
-}
-
-refresh_control_master() {
-  local inst="$1"
-  local ssh_cfg="${LIMA_HOME_DIR}/${inst}/ssh.config"
-  if [[ -f "$ssh_cfg" ]]; then
-    ssh -F "$ssh_cfg" -O exit "lima-${inst}" >/dev/null 2>&1 || true
-  fi
-}
-
-write_json_0600() {
-  local out_path="$1"
-  shift
-  local out_dir tmp_path
-  out_dir="$(dirname "$out_path")"
-  mkdir -p "$STATE_ROOT" "$out_dir"
-  chmod 0700 "$STATE_ROOT" "$out_dir"
-  tmp_path="${out_path}.tmp.$$"
-  (
-    umask 077
-    python3 "$@" > "$tmp_path"
-    chmod 0600 "$tmp_path"
-  )
-  mv -f "$tmp_path" "$out_path"
-}
-
-write_instance_meta() {
-  local inst="$1"
-  local workspace="$2"
-  local mode="$3"
-  local created_at
-  created_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  write_json_0600 "$STATE_ROOT/instances/${inst}.meta" -c '
-import json, sys
-print(json.dumps({
-    "instance": sys.argv[1],
-    "workspace": sys.argv[2],
-    "mode": sys.argv[3],
-    "created_at": sys.argv[4],
-}, indent=2))
-' "$inst" "$workspace" "$mode" "$created_at"
-}
-
-validate_agents_list() {
-  local raw="$1"
-  [[ -n "$raw" ]] || die "--agents must not be empty"
-  if [[ "$raw" == ,* ]] || [[ "$raw" == *, ]] || [[ "$raw" == *,,* ]]; then
-    die "Invalid --agents list (empty item): $raw"
-  fi
-  if [[ ! "$raw" =~ ^[a-z,]+$ ]]; then
-    die "Invalid --agents list (allowed: claude,codex,agy): $raw"
-  fi
-  local seen="" item
-  local IFS=','
-  for item in $raw; do
-    case "$item" in
-      claude|codex|agy) ;;
-      *) die "Unknown agent '$item' in --agents (allowed: claude,codex,agy)" ;;
-    esac
-    case ",$seen," in
-      *",$item,"*) die "Duplicate agent '$item' in --agents: $raw" ;;
-    esac
-    seen="${seen:+$seen,}$item"
-  done
-  printf '%s\n' "$seen"
-}
-
-save_enabled_agents() {
-  local agents_clean="$1"
-  (
-    umask 077
-    mkdir -p "$STATE_ROOT"
-    chmod 0700 "$STATE_ROOT"
-    local tmp
-    tmp="$(mktemp "$STATE_ROOT/.enabled-agents.XXXXXX")"
-    printf '%s\n' "$agents_clean" > "$tmp"
-    chmod 0600 "$tmp"
-    mv -f "$tmp" "$STATE_ROOT/enabled-agents"
-  )
-}
-
-load_enabled_agents() {
-  local f="$STATE_ROOT/enabled-agents"
-  if [[ -f "$f" ]] && [[ ! -L "$f" ]]; then
-    local raw
-    raw="$(head -n 1 "$f" | tr -d '[:space:]')"
-    if [[ -n "$raw" ]]; then
-      validate_agents_list "$raw"
-      return 0
-    fi
-  fi
-  printf '%s\n' "claude,codex,agy"
-}
-
-run_base_agent_logins() {
-  local agents_clean="$1"
-  [[ -t 0 ]] && [[ -t 1 ]] || die "'sbox login' requires an interactive terminal (run it in your shell to complete sign-in and first-run setup)."
-  local agent
-  local IFS=','
-  for agent in $agents_clean; do
-    case "$agent" in
-      claude|codex|agy) ;;
-      *) continue ;;
-    esac
-    echo "" >&2
-    echo "Launching '$agent' inside sbox-base — sign in and complete its first-run setup wizard, then exit (Ctrl-D or /exit) to seal sbox-base..." >&2
-    if ! limactl shell sbox-base -- bash -lc "BROWSER=echo $agent"; then
-      echo "WARNING: '$agent' exited non-zero; continuing sbox-base seal." >&2
-    fi
-  done
-  unset IFS
-}
-
-write_seal() {
-  local seal_file="$1"
-  local instance="$2"
-  local agents_clean="$3"
-  local agent_versions_json="${4:-{\}}"
-  local yaml_sha256 contract_sha256 sealed_at
-  yaml_sha256="$(shasum -a 256 "$LIMA_YAML" | awk '{print $1}')"
-  contract_sha256="$(shasum -a 256 "$CONTRACT_MD" | awk '{print $1}')"
-  sealed_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-
-  write_json_0600 "$seal_file" -c '
-import json, sys
-try:
-    versions = json.loads(sys.argv[7])
-except Exception:
-    versions = {}
-print(json.dumps({
-    "version": 2,
-    "sbox_version": sys.argv[6],
-    "instance": sys.argv[1],
-    "agents": sys.argv[2].split(","),
-    "agent_versions": versions,
-    "lima_yaml_sha256": sys.argv[3],
-    "contract_sha256": sys.argv[4],
-    "lima_version": sys.argv[5],
-    "sealed_at": sys.argv[8],
-}, indent=2))
-' "$instance" "$agents_clean" "$yaml_sha256" "$contract_sha256" "$LIMA_VERSION" "$SBOX_VERSION" "$agent_versions_json" "$sealed_at"
-}
-
-check_base_seal() {
-  local seal_file="$1"
-  local base_name="$2"
-  [[ -f "$seal_file" ]] || die "Base VM '${base_name}' is unsealed (missing ${seal_file}). Run 'sbox update' first."
-
-  local cur_yaml cur_contract
-  cur_yaml="$(shasum -a 256 "$LIMA_YAML" | awk '{print $1}')"
-  cur_contract="$(shasum -a 256 "$CONTRACT_MD" | awk '{print $1}')"
-
-  python3 - "$seal_file" "$base_name" "$cur_yaml" "$cur_contract" <<'PYEOF'
-import json, sys
-seal_path, base_name, cur_yaml, cur_contract = sys.argv[1:5]
-try:
-    with open(seal_path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-except Exception:
-    sys.stderr.write(f"WARNING: Seal file {seal_path} could not be parsed; run 'sbox update' to rebuild '{base_name}'.\n")
-    sys.exit(0)
-stored_yaml = data.get("lima_yaml_sha256") or data.get("yaml_sha256") or ""
-stored_contract = data.get("contract_sha256") or ""
-if stored_yaml and stored_yaml != cur_yaml:
-    sys.stderr.write(f"WARNING: Base VM '{base_name}' was built with an older lima-dev.yaml; run 'sbox update' to refresh.\n")
-if stored_contract and stored_contract != cur_contract:
-    sys.stderr.write(f"WARNING: Base VM '{base_name}' was built with an older escalation contract; run 'sbox update' to refresh.\n")
-PYEOF
-}
-
-configure_base_port_forwards() {
-  local inst="$1"
-  local mode="$2" # "login" or "locked"
-  local yaml_path="${LIMA_HOME_DIR}/${inst}/lima.yaml"
-  [[ -f "$yaml_path" ]] || return 0
-
-  python3 - "$yaml_path" "$mode" <<'PYEOF'
-import re, sys
-path, mode = sys.argv[1:3]
-with open(path, "r", encoding="utf-8") as f:
-    text = f.read()
-
-if mode == "login":
-    replacement = """portForwards:
-  - guestPort: 443
-    ignore: true
-  - guestIP: "127.0.0.1"
-    guestIPMustBeZero: false
-    guestPort: 1455
-    hostIP: "127.0.0.1"
-    hostPort: 1455
-    proto: "tcp"
-  - guestIP: "127.0.0.1"
-    guestIPMustBeZero: false
-    guestPort: 8085
-    hostIP: "127.0.0.1"
-    hostPort: 8085
-    proto: "tcp"
-  - guestIP: "127.0.0.1"
-    guestIPMustBeZero: false
-    guestPort: 54545
-    hostIP: "127.0.0.1"
-    hostPort: 54545
-    proto: "tcp"
-  - guestIP: "127.0.0.1"
-    guestIPMustBeZero: false
-    guestPortRange: [32768, 60999]
-    hostIP: "127.0.0.1"
-    hostPortRange: [32768, 60999]
-    proto: "tcp"
-  - guestIP: "0.0.0.0"
-    guestIPMustBeZero: false
-    proto: "any"
-    ignore: true
 """
-else:
-    replacement = """portForwards:
-  - guestPort: 443
-    ignore: true
-  - guestIP: "0.0.0.0"
-    guestIPMustBeZero: false
-    proto: "any"
-    ignore: true
-"""
-
-pattern = re.compile(r"^portForwards:\n(?:[ \t]+.*\n|#.*\n|\n)*?(?=^[a-zA-Z0-9_-]+:|\Z)", re.MULTILINE)
-if pattern.search(text):
-    new_text = pattern.sub(replacement, text, count=1)
-else:
-    new_text = text.rstrip("\n") + "\n\n" + replacement
-with open(path, "w", encoding="utf-8") as f:
-    f.write(new_text)
-PYEOF
-}
-
-cmd_update() {
-  local agents_raw=""
-  local login_mode="skip" # skip by default; pass --login to run interactive onboarding immediately
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      --agents)
-        [[ $# -ge 2 ]] || die "--agents requires an argument"
-        agents_raw="$2"
-        shift 2
-        ;;
-      --agents=*)
-        agents_raw="${1#--agents=}"
-        shift
-        ;;
-      --login)
-        login_mode="force"
-        shift
-        ;;
-      --no-login)
-        login_mode="skip"
-        shift
-        ;;
-      -h|--help)
-        usage
-        exit 0
-        ;;
-      *)
-        die "Unknown option for update: $1"
-        ;;
-    esac
-  done
-
-  local agents_clean
-  if [[ -n "$agents_raw" ]]; then
-    agents_clean="$(validate_agents_list "$agents_raw")"
-    save_enabled_agents "$agents_clean"
-  else
-    agents_clean="$(load_enabled_agents)"
-  fi
-
-  check_lima_version
-  resolve_skill_dir
-  [[ -f "$LIMA_YAML" ]] || die "Missing audited template: $LIMA_YAML"
-  [[ -f "$CONTRACT_MD" ]] || die "Missing escalation contract: $CONTRACT_MD"
-
-  # Build atomically into temp VM 'sbox-base-new' so existing sealed bases stay intact on failure.
-  limactl stop sbox-base-new >/dev/null 2>&1 || true
-  limactl delete --force sbox-base-new >/dev/null 2>&1 || true
-
-  cleanup_base_new() {
-    limactl stop sbox-base-new >/dev/null 2>&1 || true
-    limactl delete --force sbox-base-new >/dev/null 2>&1 || true
-  }
-  trap cleanup_base_new ERR
-
-  mkdir -p "$STATE_ROOT" "$STATE_ROOT/sbox-base"
-  chmod 0700 "$STATE_ROOT" "$STATE_ROOT/sbox-base"
-
-  local lima_config="$STATE_ROOT/sbox-base/lima.yaml"
-  cp "$LIMA_YAML" "$lima_config"
-  chmod 0600 "$lima_config"
-
-  echo "Creating and provisioning temporary base VM 'sbox-base-new' (--mount-none)..." >&2
-  limactl create --tty=false --name sbox-base-new --mount-none "$lima_config"
-  limactl start --tty=false sbox-base-new
-
-  refresh_control_master "sbox-base-new"
-
-  local agent install_cmd
-  local IFS=','
-  for agent in $agents_clean; do
-    case "$agent" in
-      claude) install_cmd='curl -fsSL https://claude.ai/install.sh | bash' ;;
-      codex)  install_cmd='curl -fsSL https://chatgpt.com/codex/install.sh | NON_INTERACTIVE=1 sh' ;;
-      agy)    install_cmd='curl -fsSL https://antigravity.google/cli/install.sh | bash' ;;
-      *)      die "Unsupported agent: $agent" ;;
-    esac
-    echo "Installing agent '$agent' in sbox-base-new..." >&2
-    limactl shell --tty=false sbox-base-new -- bash -euo pipefail -c '
-      tool="$1"
-      install_cmd="$2"
-      export NON_INTERACTIVE=1 CI=true
-      if command -v setsid >/dev/null 2>&1 && setsid -w true >/dev/null 2>&1; then
-        setsid -w bash -euo pipefail -c "$install_cmd" </dev/null
-      else
-        bash -euo pipefail -c "$install_cmd" </dev/null
-      fi
-      export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH"
-      bin_path="$(command -v "$tool" || true)"
-      if [[ -z "$bin_path" ]] || [[ ! -x "$bin_path" ]]; then
-        echo "ERROR: Agent binary '\''$tool'\'' not found or not executable after install" >&2
-        exit 1
-      fi
-      if [[ "$bin_path" != "/usr/local/bin/$tool" ]]; then
-        sudo ln -sf "$bin_path" "/usr/local/bin/$tool"
-      fi
-      test -x "/usr/local/bin/$tool"
-    ' _ "$agent" "$install_cmd" </dev/null
-  done
-  unset IFS
-
-  # Record installed agent versions inside the seal for auditability
-  local agent_versions_json
-  agent_versions_json="$(
-    limactl shell --tty=false sbox-base-new -- python3 -c '
-import json, subprocess, sys
-out = {}
-for tool in sys.argv[1].split(","):
-    try:
-        r = subprocess.run([f"/usr/local/bin/{tool}", "--version"], capture_output=True, text=True, timeout=5)
-        ver = (r.stdout or r.stderr or "").strip().splitlines()
-        out[tool] = ver[0] if ver else "unknown"
-    except Exception:
-        out[tool] = "unknown"
-print(json.dumps(out))
-' "$agents_clean" 2>/dev/null || printf '{}'
-  )"
-
-  local contract_content
-  contract_content="$(cat "$CONTRACT_MD")"
-  limactl shell --tty=false sbox-base-new -- bash -euo pipefail -c '
-    mkdir -p "$HOME/.claude" "$HOME/.codex" "$HOME/.gemini"
-    for target in "$HOME/.claude/CLAUDE.md" "$HOME/.codex/AGENTS.md" "$HOME/.gemini/GEMINI.md"; do
-      [[ -f "$target" ]] && chmod 0644 "$target"
-      printf "%s\n" "$1" > "$target"
-      chmod 0444 "$target"
-    done
-  ' _ "$contract_content"
-
-  # Clean-room prep before stopping & atomic swap.
-  limactl shell --tty=false sbox-base-new -- bash -euo pipefail -c '
-    [[ -f /etc/agent-sandbox-provisioned ]] || {
-      echo "ERROR: Missing /etc/agent-sandbox-provisioned sentinel in sbox-base-new" >&2
-      exit 1
-    }
-    sudo apt-get clean
-    sudo rm -rf /var/lib/apt/lists/*
-    sudo systemctl stop docker || true
-    sudo rm -f /var/lib/docker/engine-id /etc/docker/key.json
-  '
-
-  limactl stop sbox-base-new
-  trap - ERR
-
-  # Atomic swap into zero-credential 'sbox-base-clean' and APFS CoW 'sbox-base'
-  rm -f "$STATE_ROOT/sbox-base-clean.seal" "$STATE_ROOT/sbox-base.seal"
-
-  limactl stop sbox-base-clean >/dev/null 2>&1 || true
-  limactl delete --force sbox-base-clean >/dev/null 2>&1 || true
-  limactl clone --tty=false sbox-base-new sbox-base-clean
-  limactl delete --force sbox-base-new >/dev/null 2>&1 || true
-  write_seal "$STATE_ROOT/sbox-base-clean.seal" "sbox-base-clean" "$agents_clean" "$agent_versions_json"
-
-  limactl stop sbox-base >/dev/null 2>&1 || true
-  limactl delete --force sbox-base >/dev/null 2>&1 || true
-  limactl clone --tty=false sbox-base-clean sbox-base
-  write_seal "$STATE_ROOT/sbox-base.seal" "sbox-base" "$agents_clean" "$agent_versions_json"
-
-  echo "Sealed clean base 'sbox-base-clean' (for --strict) and 'sbox-base' (for vm-dev) [agents: $agents_clean]." >&2
-
-  if [[ "$login_mode" == "force" ]]; then
-    cmd_login
-  fi
-}
-
-rollback_clone() {
-  local inst="$1"
-  guard_not_base "$inst"
-  limactl stop "$inst" >/dev/null 2>&1 || true
-  limactl delete --force "$inst" >/dev/null 2>&1 || true
-  rm -f "$STATE_ROOT/instances/${inst}.meta"
-}
-
-verify_clone_mounts() {
-  local inst="$1"
-  local workspace="$2"
-  local mode="$3"
-  local home_real
-  home_real="$(canonicalize_dir "$HOME")"
-
-  local mount_output
-  if ! mount_output="$(limactl shell --tty=false "$inst" -- findmnt -rn -t virtiofs -o TARGET,OPTIONS 2>/dev/null)"; then
-    return 1
-  fi
-
-  printf '%s\n' "$mount_output" | python3 -c '
-import re, sys
-
-def unescape_findmnt(s):
-    def _repl(m):
-        hex_str = m.group(0).replace("\\x", "")
-        return bytes.fromhex(hex_str).decode("utf-8", "surrogateescape")
-    return re.sub(r"(?:\\x[0-9a-fA-F]{2})+", _repl, s)
-
-workspace = sys.argv[1]
-home_real = sys.argv[2]
-strict = sys.argv[3] == "strict"
-
-lines = [line.strip() for line in sys.stdin if line.strip()]
-if len(lines) != 1:
-    sys.stderr.write(f"ERROR: Expected exactly 1 virtiofs mount, found {len(lines)}: {lines}\n")
-    sys.exit(1)
-
-parts = lines[0].rsplit(None, 1)
-if len(parts) == 2:
-    raw_target, opts = parts
-else:
-    raw_target, opts = parts[0], ""
-target = unescape_findmnt(raw_target)
-
-if target == "/tmp/lima" or target.startswith("/tmp/lima/"):
-    sys.stderr.write(f"ERROR: Forbidden /tmp/lima mount detected: {target}\n")
-    sys.exit(1)
-
-if target == home_real:
-    sys.stderr.write(f"ERROR: Forbidden host HOME mount detected: {target}\n")
-    sys.exit(1)
-
-if target != workspace:
-    sys.stderr.write(f"ERROR: Mount target mismatch: expected {workspace}, got {target}\n")
-    sys.exit(1)
-
-if strict:
-    opt_tokens = [o.strip() for o in opts.split(",") if o.strip()]
-    if "ro" not in opt_tokens:
-        sys.stderr.write(f"ERROR: --strict mode requires read-only (ro) mount, got: {opts}\n")
-        sys.exit(1)
-' "$workspace" "$home_real" "$mode"
-}
-
-compute_cwd_context() {
-  PWD_CANON="$(canonicalize_dir "$(pwd -P)")"
-  PROJECT_ROOT="$(resolve_project_root "$PWD_CANON")"
-  validate_workspace "$PROJECT_ROOT"
-
-  if [[ "$PWD_CANON" == "$PROJECT_ROOT" ]]; then
-    REL_PATH=""
-  elif [[ "$PWD_CANON" == "$PROJECT_ROOT/"* ]]; then
-    REL_PATH="${PWD_CANON#"$PROJECT_ROOT"/}"
-  else
-    REL_PATH=""
-  fi
-}
-
-compute_target_dir() {
-  local mode="$1"
-  if [[ "$mode" == "strict" ]]; then
-    local base_name
-    base_name="$(basename "$PROJECT_ROOT")"
-    TARGET_DIR="/workspace-rw/${base_name}${REL_PATH:+/$REL_PATH}"
-  else
-    TARGET_DIR="$PWD_CANON"
-  fi
-}
-
-ui_init_colors() {
-  UI_RST=""
-  UI_BOLD=""
-  UI_DIM=""
-  UI_CYAN=""
-  UI_GRN=""
-  UI_RED=""
-  if [[ -z "${NO_COLOR:-}" ]] && [[ -t 2 ]]; then
-    UI_RST=$'\033[0m'
-    UI_BOLD=$'\033[1m'
-    UI_DIM=$'\033[2m'
-    UI_CYAN=$'\033[36m'
-    UI_GRN=$'\033[32m'
-    UI_RED=$'\033[31m'
-  fi
-}
-
-ui_is_tty() {
-  [[ -t 1 ]] && [[ -t 2 ]]
-}
-
-ui_header() {
-  local inst="$1"
-  local mode="$2"
-  if ui_is_tty; then
-    ui_init_colors
-    printf '\n  %s🔒 Arming isolated sandbox%s %s(%s · %s)%s\n' \
-      "$UI_BOLD" "$UI_RST" "$UI_DIM" "$inst" "$mode" "$UI_RST" >&2
-  fi
-}
-
-ui_step_ok() {
-  local elapsed="$1"
-  local label="$2"
-  if ui_is_tty; then
-    ui_init_colors
-    printf '     %s✓%s %s[%s]%s %s\n' "$UI_GRN" "$UI_RST" "$UI_DIM" "$elapsed" "$UI_RST" "$label" >&2
-  fi
-}
-
-ui_run_step() {
-  local label="$1"
-  shift
-  local log_file
-  log_file="$(mktemp "${TMPDIR:-/tmp}/sbox-step.XXXXXX")"
-
-  if ! ui_is_tty; then
-    local rc=0
-    "$@" >"$log_file" 2>&1 || rc=$?
-    if [[ "$rc" -ne 0 ]]; then
-      cat "$log_file" >&2 || true
-    fi
-    rm -f "$log_file"
-    return "$rc"
-  fi
-
-  ui_init_colors
-  "$@" >"$log_file" 2>&1 &
-  local pid=$!
-  local frames='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
-  local idx=0
-  local tenths=0
-  local ch elapsed
-
-  while kill -0 "$pid" 2>/dev/null; do
-    ch="${frames:$idx:1}"
-    idx=$(( (idx + 1) % 10 ))
-    elapsed="$((tenths / 10)).$((tenths % 10))s"
-    printf '\r     %s%s%s %s[%s]%s %s\033[K' \
-      "$UI_CYAN" "$ch" "$UI_RST" "$UI_DIM" "$elapsed" "$UI_RST" "$label" >&2
-    sleep 0.1
-    tenths=$((tenths + 1))
-  done
-
-  local rc=0
-  wait "$pid" || rc=$?
-  elapsed="$((tenths / 10)).$((tenths % 10))s"
-
-  if [[ "$rc" -eq 0 ]]; then
-    printf '\r     %s✓%s %s[%s]%s %s\033[K\n' \
-      "$UI_GRN" "$UI_RST" "$UI_DIM" "$elapsed" "$UI_RST" "$label" >&2
-  else
-    printf '\r     %s✗%s %s[%s]%s %s\033[K\n' \
-      "$UI_RED" "$UI_RST" "$UI_DIM" "$elapsed" "$UI_RST" "$label" >&2
-    if [[ -s "$log_file" ]]; then
-      printf '     %s--- step output ---%s\n' "$UI_DIM" "$UI_RST" >&2
-      tail -n 40 "$log_file" >&2 || true
-      printf '     %s-------------------%s\n' "$UI_DIM" "$UI_RST" >&2
-    fi
-  fi
-
-  rm -f "$log_file"
-  return "$rc"
-}
-
-ensure_project_vm() {
-  local mode="$1"
-  resolve_skill_dir
-  INSTANCE="$(compute_instance_name "$PROJECT_ROOT" "$mode")"
-  guard_not_base "$INSTANCE"
-
-  local status=""
-  if status="$(lima_instance_status "$INSTANCE")"; then
-    ui_header "$INSTANCE" "$mode"
-    if [[ "$status" != "Running" ]]; then
-      ui_run_step "Hypervisor VM booted (Debian 13 · vz)" limactl start --tty=false "$INSTANCE" || die "Failed to start '$INSTANCE'"
-      refresh_control_master "$INSTANCE"
-    else
-      ui_step_ok "0.0s" "Sandbox VM already running (warm)"
-    fi
-    return 0
-  fi
-
-  # H2: Clone --strict from zero-credential 'sbox-base-clean'; vm-dev from 'sbox-base'.
-  local base_vm="sbox-base"
-  local seal_file="$STATE_ROOT/sbox-base.seal"
-  if [[ "$mode" == "strict" ]]; then
-    base_vm="sbox-base-clean"
-    seal_file="$STATE_ROOT/sbox-base-clean.seal"
-  fi
-
-  local base_status=""
-  if ! base_status="$(lima_instance_status "$base_vm")"; then
-    if [[ -t 0 ]] && [[ -t 1 ]]; then
-      local reply=""
-      printf "Base VM '%s' does not exist. Run 'sbox update' now? [y/N]: " "$base_vm" >&2
-      if ! IFS= read -r reply </dev/tty; then
-        die "Aborted."
-      fi
-      case "$reply" in
-        y|Y|yes|YES)
-          cmd_update
-          ;;
-        *)
-          die "Base VM '${base_vm}' is required. Run 'sbox update' first."
-          ;;
-      esac
-      base_status="$(lima_instance_status "$base_vm" || true)"
-    else
-      die "Base VM '${base_vm}' does not exist. Run 'sbox update' first."
-    fi
-  fi
-
-  check_base_seal "$seal_file" "$base_vm"
-  [[ "$base_status" == "Stopped" ]] || die "Base VM '${base_vm}' must be Stopped before cloning (status: ${base_status:-unknown}). Run 'limactl stop ${base_vm}' first."
-
-  ui_header "$INSTANCE" "$mode"
-  ui_step_ok "0.1s" "Base image seal verified (${base_vm})"
-
-  local mount_spec
-  if [[ "$mode" == "strict" ]]; then
-    mount_spec="${PROJECT_ROOT}"
-  else
-    mount_spec="${PROJECT_ROOT}:w"
-  fi
-
-  if ! ui_run_step "Hypervisor VM cloned & booted (Debian 13 · vz)" \
-    limactl clone --tty=false --mount-only "$mount_spec" --start "$base_vm" "$INSTANCE"; then
-    rollback_clone "$INSTANCE"
-    die "Failed to clone '${base_vm}' into '$INSTANCE'"
-  fi
-
-  refresh_control_master "$INSTANCE"
-
-  if ! ui_run_step "Workspace mount & isolation verified" verify_clone_mounts "$INSTANCE" "$PROJECT_ROOT" "$mode"; then
-    rollback_clone "$INSTANCE"
-    die "Post-clone mount verification failed for '$INSTANCE'"
-  fi
-
-  if [[ -x "$VERIFY_SCRIPT" ]]; then
-    local verify_args=(--expected-mounts 1)
-    if [[ "$mode" == "strict" ]]; then
-      verify_args+=(--strict)
-    fi
-    if ! ui_run_step "Security boundaries verified (no host ~, no SSH agent, loopback blocked)" \
-      "$VERIFY_SCRIPT" "$INSTANCE" "${verify_args[@]}"; then
-      rollback_clone "$INSTANCE"
-      die "Sandbox verification failed for '$INSTANCE'"
-    fi
-  else
-    rollback_clone "$INSTANCE"
-    die "Missing executable verify-sandbox.sh at: $VERIFY_SCRIPT"
-  fi
-
-  if [[ "$mode" == "strict" ]]; then
-    if [[ ! -x "$BOOTSTRAP_SCRIPT" ]]; then
-      rollback_clone "$INSTANCE"
-      die "Missing executable sandbox-bootstrap.sh at: $BOOTSTRAP_SCRIPT"
-    fi
-    if ! ui_run_step "Isolated /workspace-rw staged (git hooks stripped)" \
-      "$BOOTSTRAP_SCRIPT" stage-strict "$INSTANCE" "$PROJECT_ROOT"; then
-      rollback_clone "$INSTANCE"
-      die "Failed to stage /workspace-rw for --strict instance '$INSTANCE'"
-    fi
-  fi
-
-  write_instance_meta "$INSTANCE" "$PROJECT_ROOT" "$mode"
-
-  if [[ "$mode" == "strict" ]]; then
-    cat >&2 <<EOF
-Created new --strict project sandbox '$INSTANCE' (zero-credential base '${base_vm}', RO host mount) for: $PROJECT_ROOT
-EOF
-  else
-    cat >&2 <<EOF
-Created new project sandbox '$INSTANCE' ($mode) for: $PROJECT_ROOT
-EOF
-  fi
-}
-
-resolve_existing_project_vm() {
-  local vmdev_inst strict_inst
-  local vmdev_status="" strict_status=""
-  local has_vmdev=0 has_strict=0
-
-  vmdev_inst="$(compute_instance_name "$PROJECT_ROOT" "vm-dev")"
-  strict_inst="$(compute_instance_name "$PROJECT_ROOT" "strict")"
-
-  if [[ "$MODE_FLAG" == "vm-dev" ]]; then
-    if vmdev_status="$(lima_instance_status "$vmdev_inst")"; then
-      RESOLVED_INSTANCE="$vmdev_inst"
-      RESOLVED_MODE="vm-dev"
-      RESOLVED_STATUS="$vmdev_status"
-      guard_not_base "$RESOLVED_INSTANCE"
-      return 0
-    fi
-    die "No vm-dev sandbox found for $PROJECT_ROOT ($vmdev_inst)"
-  elif [[ "$MODE_FLAG" == "strict" ]]; then
-    if strict_status="$(lima_instance_status "$strict_inst")"; then
-      RESOLVED_INSTANCE="$strict_inst"
-      RESOLVED_MODE="strict"
-      RESOLVED_STATUS="$strict_status"
-      guard_not_base "$RESOLVED_INSTANCE"
-      return 0
-    fi
-    die "No --strict sandbox found for $PROJECT_ROOT ($strict_inst)"
-  fi
-
-  if vmdev_status="$(lima_instance_status "$vmdev_inst")"; then
-    has_vmdev=1
-  fi
-  if strict_status="$(lima_instance_status "$strict_inst")"; then
-    has_strict=1
-  fi
-
-  if [[ "$has_vmdev" -eq 1 ]] && [[ "$has_strict" -eq 1 ]]; then
-    die "Both vm-dev ($vmdev_inst) and --strict ($strict_inst) sandboxes exist for $PROJECT_ROOT. Specify --vm-dev or --strict."
-  elif [[ "$has_vmdev" -eq 1 ]]; then
-    RESOLVED_INSTANCE="$vmdev_inst"
-    RESOLVED_MODE="vm-dev"
-    RESOLVED_STATUS="$vmdev_status"
-  elif [[ "$has_strict" -eq 1 ]]; then
-    RESOLVED_INSTANCE="$strict_inst"
-    RESOLVED_MODE="strict"
-    RESOLVED_STATUS="$strict_status"
-  else
-    die "No sandbox exists for $PROJECT_ROOT. Run 'sbox' or 'sbox --strict' first."
-  fi
-  guard_not_base "$RESOLVED_INSTANCE"
-}
-
-print_tty_banner() {
-  local inst="$1"
-  local mode="$2"
-  local target_dir="$3"
-  local extra="${4:-}"
-  if ui_is_tty; then
-    ui_init_colors
-    if [[ -n "$extra" ]]; then
-      printf '     %s✓%s %sStarting %s%s inside %s\n\n' "$UI_GRN" "$UI_RST" "$UI_BOLD" "$extra" "$UI_RST" "$target_dir" >&2
-    else
-      printf '     %s✓%s %sEntering shell%s inside %s\n\n' "$UI_GRN" "$UI_RST" "$UI_BOLD" "$UI_RST" "$target_dir" >&2
-    fi
-  fi
-}
-
-cmd_ensure() {
-  [[ $# -eq 0 ]] || die "Usage: sbox [--strict] ensure"
-  local mode="${MODE_FLAG:-vm-dev}"
-  check_lima_version
-  compute_cwd_context
-  ensure_project_vm "$mode"
-}
-
-cmd_shell() {
-  [[ $# -eq 0 ]] || die "Usage: sbox [--strict] [shell]"
-  local mode="${MODE_FLAG:-vm-dev}"
-  check_lima_version
-  compute_cwd_context
-  ensure_project_vm "$mode"
-  compute_target_dir "$mode"
-  print_tty_banner "$INSTANCE" "$mode" "$TARGET_DIR"
-  exec limactl shell --workdir "$TARGET_DIR" "$INSTANCE"
-}
-
-cmd_agent() {
-  local agent="$1"
-  shift
-  local mode="${MODE_FLAG:-vm-dev}"
-  check_lima_version
-  compute_cwd_context
-  ensure_project_vm "$mode"
-  compute_target_dir "$mode"
-
-  if ! limactl shell --tty=false "$INSTANCE" -- command -v "$agent" >/dev/null 2>&1; then
-    die "Agent '$agent' is not installed in '$INSTANCE'. Rebuild sbox-base with: sbox update --agents claude,codex,agy"
-  fi
-
-  print_tty_banner "$INSTANCE" "$mode" "$TARGET_DIR" "$agent"
-
-  local tty_args=()
-  if [[ ! -t 0 ]] || [[ ! -t 1 ]]; then
-    tty_args=(--tty=false)
-  fi
-
-  exec limactl shell ${tty_args[@]+"${tty_args[@]}"} "$INSTANCE" -- \
-    bash -c 'cd "$1" && shift && exec "$@"' _ "$TARGET_DIR" "$agent" "$@"
-}
-
-cmd_exec() {
-  [[ $# -ge 1 ]] || die "Usage: sbox [--strict] exec <cmd...>"
-  local mode="${MODE_FLAG:-vm-dev}"
-  check_lima_version
-  compute_cwd_context
-  ensure_project_vm "$mode"
-  compute_target_dir "$mode"
-
-  local tty_args=()
-  if [[ ! -t 0 ]] || [[ ! -t 1 ]]; then
-    tty_args=(--tty=false)
-  fi
-
-  exec limactl shell ${tty_args[@]+"${tty_args[@]}"} "$INSTANCE" -- \
-    bash -c 'cd "$1" && shift && exec "$@"' _ "$TARGET_DIR" "$@"
-}
-
-cmd_forward() {
-  [[ $# -ge 1 ]] && [[ $# -le 2 ]] || die "Usage: sbox [--strict|--vm-dev] [--allow-strict] forward <port> [host_port]"
-  local guest_port="$1"
-  local host_port="${2:-$1}"
-
-  if [[ ! "$guest_port" =~ ^[1-9][0-9]*$ ]] || [[ "$guest_port" -lt 1 ]] || [[ "$guest_port" -gt 65535 ]]; then
-    die "Invalid guest port '$guest_port' (must be integer 1..65535)"
-  fi
-
-  if [[ ! "$host_port" =~ ^[1-9][0-9]*$ ]]; then
-    die "Invalid host_port '$host_port' (must be integer 1024..65535)"
-  fi
-  if [[ "$host_port" -lt 1024 ]]; then
-    die "Host port '$host_port' must be in unprivileged range 1024..65535 (pass an explicit unprivileged port: sbox forward $guest_port <host_port>)"
-  fi
-  if [[ "$host_port" -gt 65535 ]]; then
-    die "Host port '$host_port' out of range (1024..65535)"
-  fi
-
-  check_lima_version
-  compute_cwd_context
-  resolve_existing_project_vm
-
-  if [[ "$RESOLVED_MODE" == "strict" || "$MODE_FLAG" == "strict" ]] && [[ "$ALLOW_STRICT" -ne 1 ]]; then
-    die "Refusing to forward ports from --strict sandbox '$RESOLVED_INSTANCE' without --allow-strict"
-  fi
-
-  if [[ "$RESOLVED_STATUS" != "Running" ]]; then
-    limactl start --tty=false "$RESOLVED_INSTANCE"
-    refresh_control_master "$RESOLVED_INSTANCE"
-  fi
-
-  local ssh_cfg="${LIMA_HOME_DIR}/${RESOLVED_INSTANCE}/ssh.config"
-  exec ssh -F "$ssh_cfg" -N \
-    -o ControlMaster=no \
-    -o ControlPath=none \
-    -o ExitOnForwardFailure=yes \
-    -o GatewayPorts=no \
-    -o ForwardAgent=no \
-    -o ForwardX11=no \
-    -L "127.0.0.1:${host_port}:127.0.0.1:${guest_port}" \
-    "lima-${RESOLVED_INSTANCE}"
-}
-
-cmd_list() {
-  [[ $# -eq 0 ]] || die "Usage: sbox list"
-  check_lima_version
-  limactl list --json 2>/dev/null | python3 -c '
-import glob, json, os, sys
-
-meta_dir = sys.argv[1]
-meta_by_name = {}
-if os.path.isdir(meta_dir):
-    for p in glob.glob(os.path.join(meta_dir, "*.meta")):
+    )
+
+
+def resolve_skill_dir() -> Path:
+    state_root = Path(get_state_root())
+    home = Path.home()
+    candidates: List[Path] = []
+    env_dir = os.environ.get("AGENT_SANDBOX_SKILL_DIR", "")
+    if env_dir:
+        candidates.append(Path(env_dir))
+    candidates.extend([
+        Path(__file__).resolve().parent.parent,
+        state_root / "runtime",
+        home / ".agents/skills/agent-sandbox-bootstrap",
+        home / ".claude/skills/agent-sandbox-bootstrap",
+        home / ".gemini/config/skills/agent-sandbox-bootstrap",
+        home / ".gemini/config/plugins/agent-sandbox-bootstrap/skills/agent-sandbox-bootstrap",
+    ])
+    for cand in candidates:
+        if (cand / "assets" / "lima-dev.yaml").is_file():
+            return cand
+    die("Could not locate agent-sandbox-bootstrap runtime assets (assets/lima-dev.yaml not found)")
+    raise AssertionError("unreachable")
+
+
+def canonicalize_dir(target: str) -> str:
+    if "\n" in target or "\r" in target or "\x00" in target:
+        die("Workspace path must not contain newlines")
+    if not os.path.exists(target):
+        die(f"Directory does not exist: {target}")
+    if not os.path.isdir(target):
+        die(f"Path is not a directory: {target}")
+    p = os.path.realpath(target)
+    if sys.platform == "darwin":
         try:
-            with open(p, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            inst = data.get("instance") or os.path.basename(p)[:-5]
-            meta_by_name[inst] = data
+            import fcntl
+
+            fd = os.open(p, os.O_RDONLY)
+            try:
+                buf = fcntl.fcntl(fd, 50, b"\x00" * 4096)
+                resolved = buf.split(b"\x00", 1)[0].decode("utf-8", "surrogateescape")
+                if resolved:
+                    p = resolved
+            finally:
+                os.close(fd)
         except Exception:
             pass
+    return p
 
-def fmt_disk(val):
+
+def validate_name(name: str) -> None:
+    if not NAME_RE.fullmatch(name):
+        die(f"Invalid instance name '{name}' (must match ^[a-z0-9][a-z0-9-]{{0,31}}$)")
+
+
+def guard_not_base(inst: str) -> None:
+    if not inst or inst in BASE_NAMES:
+        die(f"Internal guard: refusing project operation on '{inst}'")
+
+
+def find_git_root_with_flag(start_dir: str, home_real: str) -> Tuple[str, bool]:
+    """Walk upward from canonical dir looking for a real (non-symlink) .git dir.
+
+    Never invokes `git` on untrusted host directories.
+    """
+    cur = start_dir
+    while cur and cur != "/" and cur != home_real:
+        git_dir = os.path.join(cur, ".git")
+        if os.path.isdir(git_dir) and not os.path.islink(git_dir):
+            return cur, True
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return start_dir, False
+
+
+def find_git_root_safe(start_dir: str) -> str:
+    home_real = canonicalize_dir(os.path.expanduser("~"))
+    root, _ = find_git_root_with_flag(start_dir, home_real)
+    return root
+
+
+def _matches_prefix(low_path: str, prefix: str) -> bool:
+    return low_path == prefix or low_path.startswith(prefix + "/")
+
+
+def _sensitive_reason(path_real: str, home_real: str) -> Optional[str]:
+    ws_low = path_real.lower()
+    home_low = home_real.lower()
+    if ws_low in SENSITIVE_EXACT_PATHS or any(_matches_prefix(ws_low, p) for p in SENSITIVE_PREFIX_PATHS):
+        return f"Refusing to mount sensitive system path: {path_real}"
+    if ws_low == home_low:
+        return f"Refusing to mount HOME directory directly: {path_real}"
+    if home_low.startswith(ws_low + "/"):
+        return f"Refusing to mount ancestor of HOME directory: {path_real}"
+    if _matches_prefix(ws_low, f"{home_low}/library"):
+        return f"Refusing to mount sensitive user Library directory: {path_real}"
+    for sens in SENSITIVE_HOME_DOTDIRS:
+        if _matches_prefix(ws_low, f"{home_low}/{sens}"):
+            return f"Refusing to mount sensitive credential/config directory: {path_real}"
+    return None
+
+
+def is_sensitive_path(path_real: str, home_real: str) -> bool:
+    return _sensitive_reason(path_real, home_real) is not None
+
+
+def validate_workspace(ws_real: str) -> None:
+    if ":" in ws_real or "," in ws_real:
+        die(f"Workspace path must not contain ':' or ',': {ws_real}")
+    home_real = canonicalize_dir(os.path.expanduser("~"))
+    reason = _sensitive_reason(ws_real, home_real)
+    if reason is not None:
+        die(reason)
+
+
+def validate_unique_basenames(workspaces: Sequence[str]) -> None:
+    seen: Set[str] = set()
+    for ws in workspaces:
+        base = os.path.basename(ws)
+        if base in seen:
+            die(f"Duplicate workspace basename '{base}' in --strict mode (would collide under /workspace-rw/{base})")
+        seen.add(base)
+
+
+def compute_instance_name(project_root: str, mode: str) -> str:
+    base = os.path.basename(project_root)
+    slug = re.sub(r"[^a-z0-9]+", "-", base.lower()).strip("-")[:14].rstrip("-")
+    if not slug:
+        slug = "proj"
+    hash8 = hashlib.sha256(project_root.encode("utf-8")).hexdigest()[:8]
+    name = f"sbox-{slug}-{hash8}-s" if mode == "strict" else f"sbox-{slug}-{hash8}"
+    guard_not_base(name)
+    return name
+
+
+def version_ge(have: str, want: str) -> bool:
+    have_parts = tuple(int(x) for x in have.split("."))
+    want_parts = tuple(int(x) for x in want.split("."))
+    return have_parts >= want_parts
+
+
+def check_lima_version() -> str:
+    if not shutil.which("limactl"):
+        die(f"limactl not found. Install Lima >= {MIN_LIMA_VERSION} via: brew install lima")
+    r = subprocess.run(["limactl", "--version"], capture_output=True, text=True)
+    raw = (r.stdout or r.stderr or "").strip()
+    m = re.search(r"([0-9]+\.[0-9]+\.[0-9]+)", raw)
+    if not m:
+        die(f"Could not parse limactl version from: {raw}")
+    ver = m.group(1)
+    if not version_ge(ver, MIN_LIMA_VERSION):
+        die(f"Lima >= {MIN_LIMA_VERSION} is required (found {ver}). Run: brew upgrade lima")
+    return ver
+
+
+def lima_instance_status(target: str) -> Optional[str]:
+    r = subprocess.run(["limactl", "list", "--json"], capture_output=True, text=True)
+    for line in r.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        name = obj.get("name") or obj.get("Name") or ""
+        if name == target:
+            return str(obj.get("status") or obj.get("Status") or "Unknown")
+    return None
+
+
+def refresh_control_master(inst: str) -> None:
+    ssh_cfg = os.path.join(get_lima_home(), inst, "ssh.config")
+    if os.path.isfile(ssh_cfg):
+        subprocess.run(
+            ["ssh", "-F", ssh_cfg, "-O", "exit", f"lima-{inst}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+
+def write_atomic(path: str, content: str, mode: int = 0o600, dir_mode: Optional[int] = 0o700) -> None:
+    parent = os.path.dirname(path) or "."
+    base = os.path.basename(path)
+    os.makedirs(parent, exist_ok=True)
+    if dir_mode is not None:
+        os.chmod(parent, dir_mode)
+    old_umask = os.umask(0o077)
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix=f".{base}.", dir=parent)
+    finally:
+        os.umask(old_umask)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as f:
+            f.write(content)
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def write_json_0600(out_path: str, payload: object) -> None:
+    state_root = get_state_root()
+    os.makedirs(state_root, exist_ok=True)
+    os.chmod(state_root, 0o700)
+    write_atomic(out_path, json.dumps(payload, indent=2) + "\n", mode=0o600, dir_mode=0o700)
+
+
+def write_instance_meta(inst: str, workspace: str, mode: str) -> None:
+    created_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    meta_path = os.path.join(get_state_root(), "instances", f"{inst}.meta")
+    write_json_0600(
+        meta_path,
+        {
+            "instance": inst,
+            "workspace": workspace,
+            "mode": mode,
+            "created_at": created_at,
+        },
+    )
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def is_owned_regular_file(path: str) -> bool:
+    if os.path.islink(path) or not os.path.isfile(path):
+        return False
+    try:
+        return os.lstat(path).st_uid == os.getuid()
+    except OSError:
+        return False
+
+
+def validate_agents_list(raw: str) -> str:
+    if not raw:
+        die("--agents must not be empty")
+    if raw.startswith(",") or raw.endswith(",") or ",," in raw:
+        die(f"Invalid --agents list (empty item): {raw}")
+    if not re.fullmatch(r"[a-z,]+", raw):
+        die(f"Invalid --agents list (allowed: claude,codex,agy): {raw}")
+    seen: List[str] = []
+    for item in raw.split(","):
+        if item not in ALLOWED_AGENTS:
+            die(f"Unknown agent '{item}' in --agents (allowed: claude,codex,agy)")
+        if item in seen:
+            die(f"Duplicate agent '{item}' in --agents: {raw}")
+        seen.append(item)
+    return ",".join(seen)
+
+
+def save_enabled_agents(agents_clean: str) -> None:
+    state_root = get_state_root()
+    os.makedirs(state_root, exist_ok=True)
+    os.chmod(state_root, 0o700)
+    write_atomic(os.path.join(state_root, "enabled-agents"), f"{agents_clean}\n", mode=0o600, dir_mode=0o700)
+
+
+def load_enabled_agents() -> str:
+    f = os.path.join(get_state_root(), "enabled-agents")
+    if is_owned_regular_file(f):
+        with open(f, "r", encoding="utf-8", errors="replace") as fh:
+            first = fh.readline()
+        raw = re.sub(r"\s+", "", first)
+        if raw:
+            return validate_agents_list(raw)
+    return "claude,codex,agy"
+
+
+def write_seal(
+    seal_file: str,
+    instance: str,
+    agents_clean: str,
+    agent_versions: Dict[str, str],
+    lima_yaml: Path,
+    contract_md: Path,
+    lima_version: str,
+) -> None:
+    sealed_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    write_json_0600(
+        seal_file,
+        {
+            "version": 2,
+            "sbox_version": SBOX_VERSION,
+            "instance": instance,
+            "agents": agents_clean.split(","),
+            "agent_versions": agent_versions,
+            "lima_yaml_sha256": sha256_file(lima_yaml),
+            "contract_sha256": sha256_file(contract_md),
+            "lima_version": lima_version,
+            "sealed_at": sealed_at,
+        },
+    )
+
+
+def check_base_seal(seal_file: str, base_name: str, lima_yaml: Path, contract_md: Path) -> None:
+    if os.path.islink(seal_file) or not os.path.isfile(seal_file):
+        die(f"Base VM '{base_name}' is unsealed (missing {seal_file}). Run 'sbox update' first.")
+    try:
+        with open(seal_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as exc:
+        die(f"Seal file {seal_file} is corrupt or unreadable ({exc}); run 'sbox update' to rebuild '{base_name}'.")
+        return
+    if not isinstance(data, dict):
+        die(f"Seal file {seal_file} is malformed; run 'sbox update' to rebuild '{base_name}'.")
+
+    base_lima_yaml = os.path.join(get_lima_home(), base_name, "lima.yaml")
+    if os.path.isfile(base_lima_yaml):
+        with open(base_lima_yaml, "r", encoding="utf-8", errors="surrogateescape") as f:
+            yml = f.read()
+        if not re.search(r"^\s*hostLoopback:\s*false\b", yml, re.MULTILINE):
+            die(f"Base VM '{base_name}' lima.yaml is missing 'hostLoopback: false'; run 'sbox update'.")
+        if re.search(r"^\s*hostPort(?:Range)?:", yml, re.MULTILINE):
+            die(f"Base VM '{base_name}' lima.yaml has unlocked port forwards (interrupted 'sbox login'?); run 'sbox login' or 'sbox update'.")
+
+    cur_yaml = sha256_file(lima_yaml)
+    cur_contract = sha256_file(contract_md)
+    stored_yaml = data.get("lima_yaml_sha256") or data.get("yaml_sha256") or ""
+    stored_contract = data.get("contract_sha256") or ""
+    if stored_yaml and stored_yaml != cur_yaml:
+        sys.stderr.write(f"WARNING: Base VM '{base_name}' was built with an older lima-dev.yaml; run 'sbox update' to refresh.\n")
+    if stored_contract and stored_contract != cur_contract:
+        sys.stderr.write(f"WARNING: Base VM '{base_name}' was built with an older escalation contract; run 'sbox update' to refresh.\n")
+
+
+def configure_base_port_forwards(inst: str, mode: str) -> None:
+    if mode == "login":
+        port_forwards: List[Dict[str, object]] = [
+            {"guestPort": 443, "ignore": True},
+            {"guestIP": "127.0.0.1", "guestIPMustBeZero": False, "guestPort": 1455, "hostIP": "127.0.0.1", "hostPort": 1455, "proto": "tcp"},
+            {"guestIP": "127.0.0.1", "guestIPMustBeZero": False, "guestPort": 8085, "hostIP": "127.0.0.1", "hostPort": 8085, "proto": "tcp"},
+            {"guestIP": "127.0.0.1", "guestIPMustBeZero": False, "guestPort": 54545, "hostIP": "127.0.0.1", "hostPort": 54545, "proto": "tcp"},
+            {"guestIP": "127.0.0.1", "guestIPMustBeZero": False, "guestPortRange": [32768, 60999], "hostIP": "127.0.0.1", "hostPortRange": [32768, 60999], "proto": "tcp"},
+            {"guestIP": "0.0.0.0", "guestIPMustBeZero": False, "proto": "any", "ignore": True},
+        ]
+    else:
+        port_forwards = [
+            {"guestPort": 443, "ignore": True},
+            {"guestIP": "0.0.0.0", "guestIPMustBeZero": False, "proto": "any", "ignore": True},
+        ]
+    expr = f".portForwards = {json.dumps(port_forwards)}"
+    r = subprocess.run(
+        ["limactl", "edit", "--tty=false", inst, "--set", expr],
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode != 0:
+        detail = (r.stderr or r.stdout or "").strip()
+        die(f"Failed to configure portForwards ({mode}) for '{inst}': {detail}")
+
+
+def _run_checked(cmd: List[str], *, input_text: Optional[str] = None, capture: bool = False) -> subprocess.CompletedProcess:
+    r = subprocess.run(cmd, input=input_text, capture_output=capture, text=True)
+    if r.returncode != 0:
+        out = ""
+        if capture:
+            out = ((r.stdout or "") + (r.stderr or "")).strip()
+        raise StepFailedError(f"Command failed ({r.returncode}): {' '.join(cmd)}", out)
+    return r
+
+
+def is_ui_tty() -> bool:
+    return sys.stdout.isatty() and sys.stderr.isatty()
+
+
+def run_step(label: str, fn: Callable[[], None]) -> None:
+    tty = is_ui_tty()
+    if tty:
+        sys.stderr.write(f"  → {label}... ")
+        sys.stderr.flush()
+    t0 = time.monotonic()
+    try:
+        fn()
+    except StepFailedError as exc:
+        elapsed = time.monotonic() - t0
+        if tty:
+            sys.stderr.write(f"FAILED ({elapsed:.1f}s)\n")
+        if exc.output:
+            sys.stderr.write(exc.output.rstrip("\n") + "\n")
+        raise
+    except Exception:
+        elapsed = time.monotonic() - t0
+        if tty:
+            sys.stderr.write(f"FAILED ({elapsed:.1f}s)\n")
+        raise
+    elapsed = time.monotonic() - t0
+    if tty:
+        sys.stderr.write(f"done ({elapsed:.1f}s)\n")
+
+
+def rollback_clone(inst: str) -> None:
+    guard_not_base(inst)
+    subprocess.run(["limactl", "stop", inst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["limactl", "delete", "--force", inst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        os.unlink(os.path.join(get_state_root(), "instances", f"{inst}.meta"))
+    except OSError:
+        pass
+
+
+def compute_cwd_context() -> Tuple[str, str, str]:
+    pwd_canon = canonicalize_dir(os.getcwd())
+    project_root = find_git_root_safe(pwd_canon)
+    if pwd_canon != project_root and not pwd_canon.startswith(project_root + "/"):
+        die(f"Internal guard: resolved project root '{project_root}' is not an ancestor of '{pwd_canon}'")
+    validate_workspace(project_root)
+    rel_path = "" if pwd_canon == project_root else pwd_canon[len(project_root) + 1:]
+    return pwd_canon, project_root, rel_path
+
+
+def compute_target_dir(mode: str, pwd_canon: str, project_root: str, rel_path: str) -> str:
+    if mode == "strict":
+        base_name = os.path.basename(project_root)
+        return f"/workspace-rw/{base_name}/{rel_path}" if rel_path else f"/workspace-rw/{base_name}"
+    return pwd_canon
+
+
+def print_tty_banner(target_dir: str, extra: str = "") -> None:
+    if is_ui_tty():
+        if extra:
+            sys.stderr.write(f"  ✓ Starting {extra} inside {target_dir}\n\n")
+        else:
+            sys.stderr.write(f"  ✓ Entering shell inside {target_dir}\n\n")
+
+
+def _unescape_findmnt(s: str) -> str:
+    return re.sub(
+        r"(?:\\x[0-9a-fA-F]{2})+",
+        lambda m: bytes.fromhex(m.group(0).replace("\\x", "")).decode("utf-8", "surrogateescape"),
+        s,
+    )
+
+
+def verify_instance(
+    instance: str,
+    *,
+    expected_mounts: Optional[int] = None,
+    expected_mount_paths: Optional[Sequence[str]] = None,
+    strict: bool = False,
+    quiet: bool = False,
+) -> None:
+    validate_name(instance)
+    if not shutil.which("limactl"):
+        raise StepFailedError("limactl not found")
+
+    log: List[str] = []
+
+    def emit(line: str) -> None:
+        log.append(line)
+        if not quiet:
+            sys.stdout.write(line + "\n")
+
+    def fail(msg: str) -> None:
+        captured = "\n".join(log)
+        full_msg = f"FAIL: {msg}"
+        if captured:
+            raise StepFailedError(full_msg, f"{captured}\n{full_msg}")
+        raise StepFailedError(full_msg, full_msg)
+
+    if not quiet:
+        sys.stdout.write(f"Verifying Lima sandbox '{instance}'...\n")
+
+    # 0. Host-side lima.yaml invariants when present
+    lima_inst_yaml = os.path.join(get_lima_home(), instance, "lima.yaml")
+    if os.path.isfile(lima_inst_yaml):
+        with open(lima_inst_yaml, "r", encoding="utf-8", errors="surrogateescape") as f:
+            yml = f.read()
+        if not re.search(r"^\s*hostLoopback:\s*false\b", yml, re.MULTILINE):
+            fail("lima.yaml missing 'hostLoopback: false'")
+        if re.search(r"^\s*hostPort(?:Range)?:", yml, re.MULTILINE):
+            fail("lima.yaml contains unlocked portForwards (hostPort/hostPortRange)")
+        emit("PASS: Host lima.yaml enforces hostLoopback: false and locked portForwards")
+
+    # 1. Verify SSH agent forwarding is completely absent
+    r_ssh = subprocess.run(
+        [
+            "limactl", "shell", "--tty=false", instance, "--", "bash", "-euo", "pipefail", "-c",
+            'if [[ -n "${SSH_AUTH_SOCK:-}" ]]; then echo "SSH_AUTH_SOCK is set: $SSH_AUTH_SOCK" >&2; exit 1; fi; '
+            'if [[ -S /run/host-services/ssh-auth.sock ]]; then echo "/run/host-services/ssh-auth.sock exists" >&2; exit 1; fi',
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if r_ssh.returncode != 0:
+        fail((r_ssh.stderr or r_ssh.stdout or "SSH agent forwarding check failed").strip())
+    emit("PASS: SSH agent forwarding disabled")
+
+    # 2. Verify /tmp/lima and host HOME are NOT mounted, unescape findmnt \x20 paths, check mount count/target/RO
+    r_mnt = subprocess.run(
+        ["limactl", "shell", "--tty=false", instance, "--", "findmnt", "-rn", "-t", "virtiofs", "-o", "TARGET,OPTIONS"],
+        capture_output=True,
+        text=True,
+    )
+    if r_mnt.returncode != 0:
+        fail(f"Failed to query virtiofs mounts inside '{instance}': {(r_mnt.stderr or '').strip()}")
+
+    home_real = canonicalize_dir(os.path.expanduser("~"))
+    lines = [ln.strip() for ln in r_mnt.stdout.splitlines() if ln.strip()]
+    targets: List[str] = []
+    for ln in lines:
+        parts = ln.rsplit(None, 1)
+        raw_target = parts[0]
+        opts = parts[1] if len(parts) == 2 else ""
+        target = _unescape_findmnt(raw_target)
+        targets.append(target)
+        if target == "/tmp/lima" or target.startswith("/tmp/lima/"):
+            fail(f"/tmp/lima is mounted ({target})")
+        if target == home_real:
+            fail(f"Host HOME ({home_real}) is mounted inside VM")
+        if strict:
+            opt_tokens = [o.strip() for o in opts.split(",") if o.strip()]
+            if "ro" not in opt_tokens:
+                fail(f"--strict mode requires read-only (ro) mount, got: {ln}")
+
+    if expected_mounts is not None and len(lines) != expected_mounts:
+        fail(f"Expected {expected_mounts} virtiofs mount(s), found {len(lines)}: {lines}")
+    if expected_mounts is None and strict and len(lines) == 0:
+        fail("Expected at least 1 read-only mount in --strict mode, found 0")
+    if expected_mount_paths:
+        expected_sorted = sorted(expected_mount_paths)
+        actual_sorted = sorted(targets)
+        if actual_sorted != expected_sorted:
+            fail(f"Mount target mismatch: expected {expected_sorted}, got {actual_sorted}")
+    emit(f"PASS: Filesystem mounts restricted ({len(lines)} virtiofs mount(s))")
+
+    # 3. Real ephemeral 127.0.0.1:0 TCP listener thread in-process
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(5)
+    srv.settimeout(0.2)
+    host_port = srv.getsockname()[1]
+    hits: List[str] = []
+    stop_event = threading.Event()
+
+    def _listen_loop() -> None:
+        while not stop_event.is_set():
+            try:
+                conn, addr = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            hits.append(f"HIT from {addr}")
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    listener_thread = threading.Thread(target=_listen_loop, daemon=True)
+    listener_thread.start()
+    try:
+        subprocess.run(
+            [
+                "limactl", "shell", "--tty=false", instance, "--", "bash", "-euo", "pipefail", "-c",
+                'curl -sS --max-time 2 "http://192.168.5.2:$1" >/dev/null 2>&1 || true; '
+                'curl -sS --max-time 2 "http://host.lima.internal:$1" >/dev/null 2>&1 || true',
+                "_", str(host_port),
+            ],
+            capture_output=True,
+            text=True,
+        )
+    finally:
+        stop_event.set()
+        listener_thread.join(timeout=2.0)
+        srv.close()
+
+    if hits:
+        fail(f"Host 127.0.0.1 listener unexpectedly received connection from VM: {'; '.join(hits)}")
+    emit(f"PASS: Host loopback unreachable (0 hits on ephemeral 127.0.0.1:{host_port})")
+
+    # 4. nftables agent_sandbox table, uplink binding, and drop counter increment
+    nft_script = r'''
+uplink="$(ip -o -4 route show default | awk "{print \$5; exit}")"
+nft_before="$(sudo nft list table inet agent_sandbox)"
+grep -Fq "blocked_lan_ipv4" <<< "$nft_before"
+grep -Fq "blocked_cgnat_ipv4" <<< "$nft_before"
+grep -Fq "blocked_link_local_ipv4" <<< "$nft_before"
+if [[ -n "$uplink" ]]; then
+  grep -Fq "oifname \"${uplink}\"" <<< "$nft_before"
+fi
+before_pkts="$(python3 -c '
+import re, sys
+m = re.search(r"counter\s+blocked_lan_ipv4\s*\{[^}]*packets\s+(\d+)", sys.stdin.read(), re.DOTALL)
+print(m.group(1) if m else -1)
+' <<< "$nft_before")"
+[[ "$before_pkts" -ge 0 ]] || { echo "Unable to read blocked_lan_ipv4 counter" >&2; exit 1; }
+curl -sS --max-time 1 "http://10.255.255.1:80" >/dev/null 2>&1 || true
+nft_after="$(sudo nft list table inet agent_sandbox)"
+after_pkts="$(python3 -c '
+import re, sys
+m = re.search(r"counter\s+blocked_lan_ipv4\s*\{[^}]*packets\s+(\d+)", sys.stdin.read(), re.DOTALL)
+print(m.group(1) if m else -1)
+' <<< "$nft_after")"
+if [[ "$after_pkts" -le "$before_pkts" ]]; then
+  echo "blocked_lan_ipv4 counter did not increment (before=$before_pkts after=$after_pkts)" >&2
+  exit 1
+fi
+'''
+    r_nft = subprocess.run(
+        ["limactl", "shell", "--tty=false", instance, "--", "bash", "-euo", "pipefail", "-c", nft_script],
+        capture_output=True,
+        text=True,
+    )
+    if r_nft.returncode != 0:
+        fail((r_nft.stderr or r_nft.stdout or "nftables egress guard check failed").strip())
+    emit("PASS: Uplink nftables egress guard active (verified drop counter increment)")
+
+    # 5. Docker daemon
+    r_docker = subprocess.run(
+        ["limactl", "shell", "--tty=false", instance, "--", "docker", "info"],
+        capture_output=True,
+        text=True,
+    )
+    if r_docker.returncode != 0:
+        fail((r_docker.stderr or r_docker.stdout or "Docker daemon unresponsive").strip())
+    emit("PASS: Private Docker daemon responsive")
+
+    # 6. BROWSER=echo and read-only Escalation Contract
+    contract_script = r'''
+source "$HOME/.profile" 2>/dev/null || true
+[[ "${BROWSER:-}" == "echo" ]] || { echo "BROWSER is not echo: ${BROWSER:-unset}" >&2; exit 1; }
+for f in "$HOME/.claude/CLAUDE.md" "$HOME/.codex/AGENTS.md" "$HOME/.gemini/GEMINI.md"; do
+  [[ -f "$f" ]] || { echo "Missing contract file: $f" >&2; exit 1; }
+  grep -q "\[ESCALATION REQUIRED\]" "$f" || { echo "Contract missing marker in $f" >&2; exit 1; }
+  perms="$(stat -c "%a" "$f")"
+  [[ "$perms" == "444" ]] || { echo "Expected mode 444 on $f, got $perms" >&2; exit 1; }
+done
+'''
+    r_contract = subprocess.run(
+        ["limactl", "shell", "--tty=false", instance, "--", "bash", "-euo", "pipefail", "-c", contract_script],
+        capture_output=True,
+        text=True,
+    )
+    if r_contract.returncode != 0:
+        fail((r_contract.stderr or r_contract.stdout or "Escalation Contract check failed").strip())
+    emit("PASS: BROWSER=echo and read-only Escalation Contract verified")
+
+    # 7. Provisioning sentinel
+    r_sent = subprocess.run(
+        ["limactl", "shell", "--tty=false", instance, "--", "test", "-f", "/etc/agent-sandbox-provisioned"],
+        capture_output=True,
+        text=True,
+    )
+    if r_sent.returncode != 0:
+        fail("Provisioning sentinel /etc/agent-sandbox-provisioned missing")
+    emit("PASS: Provisioning sentinel /etc/agent-sandbox-provisioned present")
+
+    if not quiet:
+        sys.stdout.write(f"All sanity checks passed for '{instance}'.\n")
+
+
+STRICT_STAGE_GUEST_PY = r'''
+import json, os, re, subprocess, sys
+
+dst = sys.argv[1]
+base_file = "/workspace-rw/.sbox-strict-base.json"
+base_map = {}
+if os.path.isfile(base_file):
+    try:
+        with open(base_file, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+        if isinstance(loaded, dict):
+            base_map = loaded
+    except Exception:
+        base_map = {}
+
+REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\Z")
+
+def reset_git_config(cfg_path):
+    remotes = []
+    if os.path.isfile(cfg_path):
+        r = subprocess.run(
+            ["git", "config", "--no-includes", "--file", cfg_path, "--get-regexp", r"^remote\.[^.]+\.url$"],
+            capture_output=True, text=True,
+        )
+        if r.returncode == 0:
+            for line in r.stdout.splitlines():
+                parts = line.split(None, 1)
+                if len(parts) != 2:
+                    continue
+                key, val = parts
+                if key.startswith("remote.") and key.endswith(".url"):
+                    rname = key[len("remote."):-len(".url")]
+                    if REMOTE_NAME_RE.fullmatch(rname) and "\n" not in val and "\r" not in val:
+                        remotes.append((rname, val))
+    minimal = (
+        "[core]\n"
+        "\trepositoryformatversion = 0\n"
+        "\tfilemode = true\n"
+        "\tbare = false\n"
+        "\tlogallrefupdates = true\n"
+        "\thooksPath = /dev/null\n"
+        "\tfsmonitor = false\n"
+        "\tsshCommand = /bin/false\n"
+    )
+    with open(cfg_path, "w", encoding="utf-8") as f:
+        f.write(minimal)
+    for rname, val in remotes:
+        subprocess.run(
+            ["git", "config", "--file", cfg_path, f"remote.{rname}.url", val],
+            check=True,
+        )
+
+for root, dirs, _files in os.walk(dst):
+    if ".git" in dirs:
+        gitdir = os.path.join(root, ".git")
+        if os.path.isdir(gitdir) and not os.path.islink(gitdir):
+            reset_git_config(os.path.join(gitdir, "config"))
+            rel = os.path.relpath(root, "/workspace-rw")
+            r = subprocess.run(
+                ["git", "-C", root, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "rev-parse", "--verify", "HEAD"],
+                capture_output=True, text=True,
+            )
+            base_map[rel] = r.stdout.strip() if r.returncode == 0 else ""
+        dirs.remove(".git")
+
+with open(base_file, "w", encoding="utf-8") as f:
+    json.dump(base_map, f, indent=2, sort_keys=True)
+'''
+
+STRICT_STAGE_GUEST_SH = (
+    'src="$1"\n'
+    'dst="/workspace-rw/$2"\n'
+    'sudo mkdir -p /workspace-rw\n'
+    'sudo chown "$(id -u):$(id -g)" /workspace-rw\n'
+    'if [[ -e "$dst" ]]; then chmod -R u+rwX "$dst" 2>/dev/null || true; rm -rf "$dst"; fi\n'
+    'cp -a "$src" "$dst"\n'
+    'chmod -R u+rwX "$dst"\n'
+    'find "$dst" \\( -type d -o -type l \\) -name hooks -path "*/.git/hooks" -exec rm -rf {} +\n'
+    'find "$dst" \\( -type f -o -type l \\) -name .git -exec rm -f {} +\n'
+    'python3 - "$dst" <<\'PYSTRICT\'\n'
+    + STRICT_STAGE_GUEST_PY
+    + '\nPYSTRICT\n'
+)
+
+CONTRACT_INJECT_SH = (
+    'mkdir -p "$HOME/.claude" "$HOME/.codex" "$HOME/.gemini"\n'
+    'for target in "$HOME/.claude/CLAUDE.md" "$HOME/.codex/AGENTS.md" "$HOME/.gemini/GEMINI.md"; do\n'
+    '  [[ -f "$target" ]] && chmod 0644 "$target"\n'
+    '  printf "%s\\n" "$1" > "$target"\n'
+    '  chmod 0444 "$target"\n'
+    'done\n'
+)
+
+
+def stage_strict_workspaces(instance: str, workspaces: Sequence[str], *, quiet: bool = False) -> None:
+    validate_unique_basenames(workspaces)
+    for ws in workspaces:
+        base_name = os.path.basename(ws)
+        _run_checked(
+            ["limactl", "shell", "--tty=false", instance, "--", "bash", "-euo", "pipefail", "-c", STRICT_STAGE_GUEST_SH, "_", ws, base_name],
+            capture=quiet,
+        )
+
+
+def ensure_project_vm(mode: str, project_root: str) -> str:
+    skill_dir = resolve_skill_dir()
+    lima_yaml = skill_dir / "assets" / "lima-dev.yaml"
+    contract_md = skill_dir / "references" / "escalation-contract.md"
+    instance = compute_instance_name(project_root, mode)
+    guard_not_base(instance)
+    state_root = get_state_root()
+
+    status = lima_instance_status(instance)
+    if status is not None:
+        meta_path = os.path.join(state_root, "instances", f"{instance}.meta")
+        if not os.path.isfile(meta_path):
+            flag_hint = "--strict" if mode == "strict" else "--vm-dev"
+            die(
+                f"Sandbox '{instance}' exists in Lima without verified metadata (interrupted setup?). "
+                f"Run 'sbox {flag_hint} destroy' to clean up and recreate."
+            )
+        if is_ui_tty():
+            sys.stderr.write(f"\n  Arming isolated sandbox ({instance} · {mode})\n")
+        if status != "Running":
+            run_step(
+                "Booting VM (Debian 13 · vz)",
+                lambda: _run_checked(["limactl", "start", "--tty=false", instance], capture=True),
+            )
+            refresh_control_master(instance)
+        elif is_ui_tty():
+            sys.stderr.write("  ✓ Sandbox VM already running (warm)\n")
+        return instance
+
+    base_vm = "sbox-base-clean" if mode == "strict" else "sbox-base"
+    seal_file = os.path.join(state_root, f"{base_vm}.seal")
+
+    base_status = lima_instance_status(base_vm)
+    if base_status is None:
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            sys.stderr.write(f"Base VM '{base_vm}' does not exist. Run 'sbox update' now? [y/N]: ")
+            sys.stderr.flush()
+            try:
+                with open("/dev/tty", "r", encoding="utf-8", errors="replace") as tty_in:
+                    reply = tty_in.readline().rstrip("\r\n")
+            except OSError:
+                die("Aborted.")
+                return instance
+            if reply.lower() in ("y", "yes"):
+                cmd_update([])
+            else:
+                die(f"Base VM '{base_vm}' is required. Run 'sbox update' first.")
+            base_status = lima_instance_status(base_vm)
+        else:
+            die(f"Base VM '{base_vm}' does not exist. Run 'sbox update' first.")
+
+    check_base_seal(seal_file, base_vm, lima_yaml, contract_md)
+    if base_status != "Stopped":
+        die(f"Base VM '{base_vm}' must be Stopped before cloning (status: {base_status or 'unknown'}). Run 'limactl stop {base_vm}' first.")
+
+    if is_ui_tty():
+        sys.stderr.write(f"\n  Arming isolated sandbox ({instance} · {mode})\n")
+        sys.stderr.write(f"  ✓ Base image seal verified ({base_vm})\n")
+
+    mount_spec = project_root if mode == "strict" else f"{project_root}:w"
+
+    completed = False
+    old_int = signal.getsignal(signal.SIGINT)
+    old_term = signal.getsignal(signal.SIGTERM)
+
+    def _sig_rollback(signum: int, _frame: object) -> None:
+        rollback_clone(instance)
+        sys.exit(128 + signum)
+
+    signal.signal(signal.SIGINT, _sig_rollback)
+    signal.signal(signal.SIGTERM, _sig_rollback)
+    try:
+        run_step(
+            "Cloning & booting VM",
+            lambda: _run_checked(
+                ["limactl", "clone", "--tty=false", "--mount-only", mount_spec, "--start", base_vm, instance],
+                capture=True,
+            ),
+        )
+        refresh_control_master(instance)
+        run_step(
+            "Verifying mounts & security boundaries",
+            lambda: verify_instance(
+                instance,
+                expected_mounts=1,
+                expected_mount_paths=[project_root],
+                strict=(mode == "strict"),
+                quiet=True,
+            ),
+        )
+        if mode == "strict":
+            run_step(
+                "Staging isolated /workspace-rw",
+                lambda: stage_strict_workspaces(instance, [project_root], quiet=True),
+            )
+        write_instance_meta(instance, project_root, mode)
+        completed = True
+    except StepFailedError as exc:
+        die(exc.message)
+    finally:
+        signal.signal(signal.SIGINT, old_int)
+        signal.signal(signal.SIGTERM, old_term)
+        if not completed:
+            rollback_clone(instance)
+
+    if mode == "strict":
+        sys.stderr.write(
+            f"Created new --strict project sandbox '{instance}' "
+            f"(zero-credential base '{base_vm}', RO host mount) for: {project_root}\n"
+        )
+    else:
+        sys.stderr.write(f"Created new project sandbox '{instance}' ({mode}) for: {project_root}\n")
+    return instance
+
+
+def resolve_existing_project_vm(project_root: str, mode_flag: str) -> Tuple[str, str, str]:
+    vmdev_inst = compute_instance_name(project_root, "vm-dev")
+    strict_inst = compute_instance_name(project_root, "strict")
+
+    if mode_flag == "vm-dev":
+        st = lima_instance_status(vmdev_inst)
+        if st is not None:
+            guard_not_base(vmdev_inst)
+            return vmdev_inst, "vm-dev", st
+        die(f"No vm-dev sandbox found for {project_root} ({vmdev_inst})")
+    elif mode_flag == "strict":
+        st = lima_instance_status(strict_inst)
+        if st is not None:
+            guard_not_base(strict_inst)
+            return strict_inst, "strict", st
+        die(f"No --strict sandbox found for {project_root} ({strict_inst})")
+
+    vmdev_st = lima_instance_status(vmdev_inst)
+    strict_st = lima_instance_status(strict_inst)
+    if vmdev_st is not None and strict_st is not None:
+        die(f"Both vm-dev ({vmdev_inst}) and --strict ({strict_inst}) sandboxes exist for {project_root}. Specify --vm-dev or --strict.")
+    if vmdev_st is not None:
+        guard_not_base(vmdev_inst)
+        return vmdev_inst, "vm-dev", vmdev_st
+    if strict_st is not None:
+        guard_not_base(strict_inst)
+        return strict_inst, "strict", strict_st
+    die(f"No sandbox exists for {project_root}. Run 'sbox' or 'sbox --strict' first.")
+    raise AssertionError("unreachable")
+
+
+def cmd_ensure(args: List[str], mode_flag: str) -> None:
+    if args:
+        die("Usage: sbox [--strict] ensure")
+    mode = mode_flag or "vm-dev"
+    check_lima_version()
+    _, project_root, _ = compute_cwd_context()
+    ensure_project_vm(mode, project_root)
+
+
+def cmd_shell(args: List[str], mode_flag: str) -> None:
+    if args:
+        die("Usage: sbox [--strict] [shell]")
+    mode = mode_flag or "vm-dev"
+    check_lima_version()
+    pwd_canon, project_root, rel_path = compute_cwd_context()
+    instance = ensure_project_vm(mode, project_root)
+    target_dir = compute_target_dir(mode, pwd_canon, project_root, rel_path)
+    print_tty_banner(target_dir)
+    os.execvp("limactl", ["limactl", "shell", "--workdir", target_dir, instance])
+
+
+def cmd_agent(agent: str, args: List[str], mode_flag: str) -> None:
+    mode = mode_flag or "vm-dev"
+    check_lima_version()
+    pwd_canon, project_root, rel_path = compute_cwd_context()
+    instance = ensure_project_vm(mode, project_root)
+    target_dir = compute_target_dir(mode, pwd_canon, project_root, rel_path)
+
+    chk = subprocess.run(
+        ["limactl", "shell", "--tty=false", instance, "--", "command", "-v", agent],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if chk.returncode != 0:
+        die(f"Agent '{agent}' is not installed in '{instance}'. Rebuild sbox-base with: sbox update --agents claude,codex,agy")
+
+    print_tty_banner(target_dir, agent)
+    tty_args = ["--tty=false"] if not (sys.stdin.isatty() and sys.stdout.isatty()) else []
+    os.execvp(
+        "limactl",
+        [
+            "limactl", "shell", *tty_args, instance, "--",
+            "bash", "-c", 'cd "$1" && shift && exec "$@"', "_", target_dir, agent, *args,
+        ],
+    )
+
+
+def cmd_exec(args: List[str], mode_flag: str) -> None:
+    if not args:
+        die("Usage: sbox [--strict] exec <cmd...>")
+    mode = mode_flag or "vm-dev"
+    check_lima_version()
+    pwd_canon, project_root, rel_path = compute_cwd_context()
+    instance = ensure_project_vm(mode, project_root)
+    target_dir = compute_target_dir(mode, pwd_canon, project_root, rel_path)
+    tty_args = ["--tty=false"] if not (sys.stdin.isatty() and sys.stdout.isatty()) else []
+    os.execvp(
+        "limactl",
+        [
+            "limactl", "shell", *tty_args, instance, "--",
+            "bash", "-c", 'cd "$1" && shift && exec "$@"', "_", target_dir, *args,
+        ],
+    )
+
+
+def cmd_forward(args: List[str], mode_flag: str, allow_strict: bool) -> None:
+    if len(args) < 1 or len(args) > 2:
+        die("Usage: sbox [--strict|--vm-dev] [--allow-strict] forward <port> [host_port]")
+    guest_port_s = args[0]
+    host_port_s = args[1] if len(args) == 2 else args[0]
+
+    if not re.fullmatch(r"[1-9][0-9]*", guest_port_s) or not (1 <= int(guest_port_s) <= 65535):
+        die(f"Invalid guest port '{guest_port_s}' (must be integer 1..65535)")
+    if not re.fullmatch(r"[1-9][0-9]*", host_port_s):
+        die(f"Invalid host_port '{host_port_s}' (must be integer 1024..65535)")
+    host_port = int(host_port_s)
+    if host_port < 1024:
+        die(f"Host port '{host_port_s}' must be in unprivileged range 1024..65535 (pass an explicit unprivileged port: sbox forward {guest_port_s} <host_port>)")
+    if host_port > 65535:
+        die(f"Host port '{host_port_s}' out of range (1024..65535)")
+
+    check_lima_version()
+    _, project_root, _ = compute_cwd_context()
+    inst, mode, status = resolve_existing_project_vm(project_root, mode_flag)
+    if (mode == "strict" or mode_flag == "strict") and not allow_strict:
+        die(f"Refusing to forward ports from --strict sandbox '{inst}' without --allow-strict")
+
+    if status != "Running":
+        _run_checked(["limactl", "start", "--tty=false", inst])
+        refresh_control_master(inst)
+
+    ssh_cfg = os.path.join(get_lima_home(), inst, "ssh.config")
+    os.execvp(
+        "ssh",
+        [
+            "ssh", "-F", ssh_cfg, "-N",
+            "-o", "ControlMaster=no",
+            "-o", "ControlPath=none",
+            "-o", "ExitOnForwardFailure=yes",
+            "-o", "GatewayPorts=no",
+            "-o", "ForwardAgent=no",
+            "-o", "ForwardX11=no",
+            "-L", f"127.0.0.1:{host_port_s}:127.0.0.1:{guest_port_s}",
+            f"lima-{inst}",
+        ],
+    )
+
+
+def _cleanup_base_new() -> None:
+    subprocess.run(["limactl", "stop", "sbox-base-new"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["limactl", "delete", "--force", "sbox-base-new"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def cmd_update(args: List[str]) -> None:
+    agents_raw = ""
+    login_mode = "skip"
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--agents":
+            if i + 1 >= len(args):
+                die("--agents requires an argument")
+            agents_raw = args[i + 1]
+            i += 2
+        elif arg.startswith("--agents="):
+            agents_raw = arg[len("--agents="):]
+            i += 1
+        elif arg == "--login":
+            login_mode = "force"
+            i += 1
+        elif arg == "--no-login":
+            login_mode = "skip"
+            i += 1
+        elif arg in ("-h", "--help"):
+            usage()
+            sys.exit(0)
+        else:
+            die(f"Unknown option for update: {arg}")
+
+    if agents_raw:
+        agents_clean = validate_agents_list(agents_raw)
+        save_enabled_agents(agents_clean)
+    else:
+        agents_clean = load_enabled_agents()
+
+    lima_version = check_lima_version()
+    skill_dir = resolve_skill_dir()
+    lima_yaml = skill_dir / "assets" / "lima-dev.yaml"
+    contract_md = skill_dir / "references" / "escalation-contract.md"
+    if not lima_yaml.is_file():
+        die(f"Missing audited template: {lima_yaml}")
+    if not contract_md.is_file():
+        die(f"Missing escalation contract: {contract_md}")
+
+    state_root = get_state_root()
+    _cleanup_base_new()
+
+    old_int = signal.getsignal(signal.SIGINT)
+    old_term = signal.getsignal(signal.SIGTERM)
+
+    def _on_sig(signum: int, _frame: object) -> None:
+        _cleanup_base_new()
+        sys.exit(128 + signum)
+
+    signal.signal(signal.SIGINT, _on_sig)
+    signal.signal(signal.SIGTERM, _on_sig)
+    try:
+        base_dir = os.path.join(state_root, "sbox-base")
+        os.makedirs(state_root, exist_ok=True)
+        os.makedirs(base_dir, exist_ok=True)
+        os.chmod(state_root, 0o700)
+        os.chmod(base_dir, 0o700)
+
+        lima_config = os.path.join(base_dir, "lima.yaml")
+        shutil.copyfile(str(lima_yaml), lima_config)
+        os.chmod(lima_config, 0o600)
+
+        sys.stderr.write("Creating and provisioning temporary base VM 'sbox-base-new' (--mount-none)...\n")
+        _run_checked(["limactl", "create", "--tty=false", "--name", "sbox-base-new", "--mount-none", lima_config])
+        _run_checked(["limactl", "start", "--tty=false", "sbox-base-new"])
+        refresh_control_master("sbox-base-new")
+
+        install_cmds = {
+            "claude": "curl -fsSL https://claude.ai/install.sh | bash",
+            "codex": "curl -fsSL https://chatgpt.com/codex/install.sh | NON_INTERACTIVE=1 sh",
+            "agy": "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+        }
+        install_script = (
+            'tool="$1"; install_cmd="$2"; export NON_INTERACTIVE=1 CI=true\n'
+            'if command -v setsid >/dev/null 2>&1 && setsid -w true >/dev/null 2>&1; then\n'
+            '  setsid -w bash -euo pipefail -c "$install_cmd" </dev/null\n'
+            'else\n'
+            '  bash -euo pipefail -c "$install_cmd" </dev/null\n'
+            'fi\n'
+            'export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH"\n'
+            'bin_path="$(command -v "$tool" || true)"\n'
+            'if [[ -z "$bin_path" ]] || [[ ! -x "$bin_path" ]]; then\n'
+            '  echo "ERROR: Agent binary \'$tool\' not found or not executable after install" >&2; exit 1\n'
+            'fi\n'
+            'if [[ "$bin_path" != "/usr/local/bin/$tool" ]]; then\n'
+            '  sudo ln -sf "$bin_path" "/usr/local/bin/$tool"\n'
+            'fi\n'
+            'test -x "/usr/local/bin/$tool"\n'
+        )
+        for agent in agents_clean.split(","):
+            cmd_str = install_cmds.get(agent)
+            if not cmd_str:
+                die(f"Unsupported agent: {agent}")
+            sys.stderr.write(f"Installing agent '{agent}' in sbox-base-new...\n")
+            r = subprocess.run(
+                [
+                    "limactl", "shell", "--tty=false", "sbox-base-new", "--",
+                    "bash", "-euo", "pipefail", "-c", install_script, "_", agent, cmd_str,
+                ],
+                stdin=subprocess.DEVNULL,
+            )
+            if r.returncode != 0:
+                die(f"Failed to install agent '{agent}' in sbox-base-new")
+
+        ver_py = (
+            "import json, subprocess, sys\n"
+            "out = {}\n"
+            "for tool in sys.argv[1].split(','):\n"
+            "    try:\n"
+            "        r = subprocess.run([f'/usr/local/bin/{tool}', '--version'], capture_output=True, text=True, timeout=5)\n"
+            "        ver = (r.stdout or r.stderr or '').strip().splitlines()\n"
+            "        out[tool] = ver[0] if ver else 'unknown'\n"
+            "    except Exception:\n"
+            "        out[tool] = 'unknown'\n"
+            "print(json.dumps(out))\n"
+        )
+        r_ver = subprocess.run(
+            ["limactl", "shell", "--tty=false", "sbox-base-new", "--", "python3", "-c", ver_py, agents_clean],
+            capture_output=True,
+            text=True,
+        )
+        agent_versions: Dict[str, str] = {}
+        if r_ver.returncode == 0 and r_ver.stdout.strip():
+            try:
+                loaded_ver = json.loads(r_ver.stdout)
+                if isinstance(loaded_ver, dict):
+                    agent_versions = {str(k): str(v) for k, v in loaded_ver.items()}
+            except Exception:
+                agent_versions = {}
+
+        contract_content = contract_md.read_text(encoding="utf-8")
+        _run_checked(
+            ["limactl", "shell", "--tty=false", "sbox-base-new", "--", "bash", "-euo", "pipefail", "-c", CONTRACT_INJECT_SH, "_", contract_content]
+        )
+
+        prep_script = (
+            '[[ -f /etc/agent-sandbox-provisioned ]] || { echo "ERROR: Missing /etc/agent-sandbox-provisioned sentinel in sbox-base-new" >&2; exit 1; }\n'
+            'sudo apt-get clean\n'
+            'sudo rm -rf /var/lib/apt/lists/*\n'
+            'sudo systemctl stop docker || true\n'
+            'sudo rm -f /var/lib/docker/engine-id /etc/docker/key.json\n'
+        )
+        _run_checked(["limactl", "shell", "--tty=false", "sbox-base-new", "--", "bash", "-euo", "pipefail", "-c", prep_script])
+        _run_checked(["limactl", "stop", "sbox-base-new"])
+
+        # Swap into zero-credential 'sbox-base-clean' and APFS CoW 'sbox-base' before deleting 'sbox-base-new'
+        clean_seal = os.path.join(state_root, "sbox-base-clean.seal")
+        try:
+            os.unlink(clean_seal)
+        except OSError:
+            pass
+        subprocess.run(["limactl", "stop", "sbox-base-clean"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["limactl", "delete", "--force", "sbox-base-clean"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _run_checked(["limactl", "clone", "--tty=false", "sbox-base-new", "sbox-base-clean"])
+        write_seal(clean_seal, "sbox-base-clean", agents_clean, agent_versions, lima_yaml, contract_md, lima_version)
+
+        base_seal = os.path.join(state_root, "sbox-base.seal")
+        try:
+            os.unlink(base_seal)
+        except OSError:
+            pass
+        subprocess.run(["limactl", "stop", "sbox-base"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["limactl", "delete", "--force", "sbox-base"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _run_checked(["limactl", "clone", "--tty=false", "sbox-base-clean", "sbox-base"])
+        write_seal(base_seal, "sbox-base", agents_clean, agent_versions, lima_yaml, contract_md, lima_version)
+    finally:
+        signal.signal(signal.SIGINT, old_int)
+        signal.signal(signal.SIGTERM, old_term)
+        _cleanup_base_new()
+
+    sys.stderr.write(f"Sealed clean base 'sbox-base-clean' (for --strict) and 'sbox-base' (for vm-dev) [agents: {agents_clean}].\n")
+
+    if login_mode == "force":
+        cmd_login([])
+
+
+def cmd_login(args: List[str]) -> None:
+    for arg in args:
+        if arg in ("-h", "--help"):
+            usage()
+            sys.exit(0)
+        die(f"Unknown option for login: {arg}")
+
+    # S-2: Check TTY FIRST before touching seal or VM
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        die("'sbox login' requires an interactive terminal (run it in your shell to complete sign-in and first-run setup).")
+
+    lima_version = check_lima_version()
+    skill_dir = resolve_skill_dir()
+    lima_yaml = skill_dir / "assets" / "lima-dev.yaml"
+    contract_md = skill_dir / "references" / "escalation-contract.md"
+
+    base_status = lima_instance_status("sbox-base")
+    if base_status is None:
+        die("Base VM 'sbox-base' does not exist. Run 'sbox update' first.")
+
+    agents_clean = load_enabled_agents()
+    state_root = get_state_root()
+    seal_file = os.path.join(state_root, "sbox-base.seal")
+
+    prev_versions: Dict[str, str] = {}
+    if os.path.isfile(seal_file):
+        try:
+            with open(seal_file, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict) and isinstance(loaded.get("agent_versions"), dict):
+                prev_versions = {str(k): str(v) for k, v in loaded["agent_versions"].items()}
+        except Exception:
+            prev_versions = {}
+
+    try:
+        os.unlink(seal_file)
+    except OSError:
+        pass
+
+    def _restore_locked() -> None:
+        old_int = signal.getsignal(signal.SIGINT)
+        old_term = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            try:
+                configure_base_port_forwards("sbox-base", "locked")
+            except Exception:
+                pass
+            subprocess.run(["limactl", "stop", "sbox-base"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        finally:
+            signal.signal(signal.SIGINT, old_int)
+            signal.signal(signal.SIGTERM, old_term)
+
+    try:
+        if base_status == "Running":
+            subprocess.run(["limactl", "stop", "sbox-base"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        configure_base_port_forwards("sbox-base", "login")
+        _run_checked(["limactl", "start", "--tty=false", "sbox-base"])
+        refresh_control_master("sbox-base")
+
+        for agent in agents_clean.split(","):
+            if agent not in ALLOWED_AGENTS:
+                continue
+            sys.stderr.write(
+                f"\nLaunching '{agent}' inside sbox-base — sign in and complete its first-run setup wizard, "
+                "then exit (Ctrl-D or /exit) to seal sbox-base...\n"
+            )
+            r = subprocess.run(["limactl", "shell", "sbox-base", "--", "bash", "-lc", f"BROWSER=echo {agent}"])
+            if r.returncode != 0:
+                sys.stderr.write(f"WARNING: '{agent}' exited non-zero; continuing sbox-base seal.\n")
+    finally:
+        _restore_locked()
+
+    post_status = lima_instance_status("sbox-base") or "unknown"
+    if post_status != "Stopped":
+        die(f"Failed to stop 'sbox-base' cleanly after login (status: {post_status}); leaving unsealed.")
+
+    write_seal(seal_file, "sbox-base", agents_clean, prev_versions, lima_yaml, contract_md, lima_version)
+    sys.stdout.write("Updated agent logins, locked port forwards, and re-sealed sbox-base.\n")
+
+
+def edit_rc_file_for_hook(mode: str, rc: str) -> None:
+    if os.path.islink(rc) and not os.path.exists(rc):
+        sys.stderr.write(f"WARNING: skipping broken symlink: {rc}\n")
+        return
+
+    if os.path.islink(rc):
+        target = os.path.realpath(rc)
+        if os.path.isdir(target) or (os.path.exists(target) and not os.path.isfile(target)):
+            sys.stderr.write(f"WARNING: skipping symlink pointing to non-regular file: {rc} -> {target}\n")
+            return
+    elif not os.path.exists(rc):
+        if mode == "uninstall":
+            return
+        target = rc
+    elif os.path.isfile(rc):
+        target = rc
+    else:
+        sys.stderr.write(f"WARNING: skipping non-regular file: {rc}\n")
+        return
+
+    block = "\n".join([
+        HOOK_START,
+        "case $- in *i*)",
+        '  _asb_hook="${AGENT_SANDBOX_STATE_ROOT:-$HOME/.local/state/agent-sandbox}/shell-hook.sh"',
+        '  if [ -f "$_asb_hook" ] && [ -O "$_asb_hook" ] && [ ! -L "$_asb_hook" ]; then',
+        '    . "$_asb_hook"',
+        "  fi",
+        "  unset _asb_hook",
+        ";; esac",
+        HOOK_END,
+    ])
+
+    existed = os.path.exists(target)
+    orig_mode = stat.S_IMODE(os.stat(target).st_mode) if existed else 0o644
+    if existed:
+        with open(target, "r", encoding="utf-8", errors="surrogateescape") as f:
+            original = f.read()
+    else:
+        original = ""
+
+    lines = original.splitlines(keepends=True)
+
+    if mode == "install":
+        start_idx: Optional[int] = None
+        end_idx: Optional[int] = None
+        for idx, line in enumerate(lines):
+            stripped = line.rstrip("\r\n")
+            if stripped == HOOK_START and start_idx is None:
+                start_idx = idx
+            elif stripped == HOOK_END and start_idx is not None:
+                end_idx = idx
+                break
+        if start_idx is not None and end_idx is None:
+            sys.stderr.write(f"WARNING: malformed hook marker without closing line in {target}; skipping.\n")
+            return
+        block_lines = [ln + "\n" for ln in block.splitlines()]
+        if start_idx is not None and end_idx is not None:
+            new_lines = lines[:start_idx] + block_lines + lines[end_idx + 1:]
+        else:
+            new_lines = list(lines)
+            if new_lines and not new_lines[-1].endswith("\n"):
+                new_lines[-1] = new_lines[-1] + "\n"
+            if new_lines and new_lines[-1].strip() != "":
+                new_lines.append("\n")
+            new_lines.extend(block_lines)
+        updated = "".join(new_lines)
+        if updated != original or not existed:
+            write_atomic(target, updated, mode=orig_mode, dir_mode=None)
+    elif mode == "uninstall":
+        new_lines = list(lines)
+        changed = False
+        while True:
+            start_idx = None
+            end_idx = None
+            for idx, line in enumerate(new_lines):
+                stripped = line.rstrip("\r\n")
+                if stripped == HOOK_START and start_idx is None:
+                    start_idx = idx
+                elif stripped == HOOK_END and start_idx is not None:
+                    end_idx = idx
+                    break
+            if start_idx is None:
+                break
+            if end_idx is None:
+                sys.stderr.write(f"WARNING: malformed hook marker without closing line in {target}; skipping.\n")
+                break
+            before = new_lines[:start_idx]
+            after = new_lines[end_idx + 1:]
+            if before and before[-1] == "\n" and (not after or after[0] == "\n"):
+                before.pop()
+            new_lines = before + after
+            changed = True
+        if changed:
+            updated = "".join(new_lines)
+            if updated != original:
+                write_atomic(target, updated, mode=orig_mode, dir_mode=None)
+
+
+def _install_file_atomic(src: str, dst: str, mode: int) -> None:
+    with open(src, "r", encoding="utf-8", errors="surrogateescape") as f:
+        data = f.read()
+    write_atomic(dst, data, mode=mode, dir_mode=None)
+
+
+def install_runtime_assets(skill_dir: Path) -> None:
+    state_root = get_state_root()
+    rt = os.path.join(state_root, "runtime")
+    for sub in (
+        state_root,
+        rt,
+        os.path.join(rt, "assets"),
+        os.path.join(rt, "references"),
+        os.path.join(rt, "scripts"),
+    ):
+        os.makedirs(sub, exist_ok=True)
+        os.chmod(sub, 0o700)
+
+    _install_file_atomic(str(skill_dir / "assets" / "lima-dev.yaml"), os.path.join(rt, "assets", "lima-dev.yaml"), 0o600)
+    _install_file_atomic(str(skill_dir / "references" / "escalation-contract.md"), os.path.join(rt, "references", "escalation-contract.md"), 0o600)
+    hook_src = skill_dir / "scripts" / "shell-hook.sh"
+    if hook_src.is_file():
+        _install_file_atomic(str(hook_src), os.path.join(rt, "scripts", "shell-hook.sh"), 0o600)
+    sbox_src = skill_dir / "scripts" / "sbox"
+    if not sbox_src.is_file():
+        sbox_src = Path(os.path.realpath(__file__))
+    if sbox_src.is_file():
+        _install_file_atomic(str(sbox_src), os.path.join(rt, "scripts", "sbox"), 0o755)
+    write_atomic(os.path.join(state_root, ".agent-sandbox-state-marker"), "agent-sandbox-bootstrap\n", mode=0o600, dir_mode=0o700)
+
+
+def cmd_install(args: List[str]) -> None:
+    no_shell_hook = False
+    agents_raw = ""
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--agents":
+            if i + 1 >= len(args):
+                die("--agents requires an argument")
+            agents_raw = args[i + 1]
+            i += 2
+        elif arg.startswith("--agents="):
+            agents_raw = arg[len("--agents="):]
+            i += 1
+        elif arg == "--no-shell-hook":
+            no_shell_hook = True
+            i += 1
+        elif arg in ("-h", "--help"):
+            usage()
+            sys.exit(0)
+        else:
+            die(f"Unknown option for install: {arg}")
+
+    state_root = get_state_root()
+    agents_clean = ""
+    if agents_raw:
+        agents_clean = validate_agents_list(agents_raw)
+    elif not os.path.isfile(os.path.join(state_root, "enabled-agents")):
+        agents_clean = "claude,codex,agy"
+
+    skill_dir = resolve_skill_dir()
+    sbox_src = skill_dir / "scripts" / "sbox"
+    if not sbox_src.is_file():
+        sbox_src = Path(os.path.realpath(__file__))
+    hook_src = skill_dir / "scripts" / "shell-hook.sh"
+    if not sbox_src.is_file():
+        die(f"Missing sbox script: {sbox_src}")
+    if not no_shell_hook and not hook_src.is_file():
+        die(f"Missing shell-hook.sh: {hook_src}")
+
+    install_runtime_assets(skill_dir)
+
+    bin_dir = os.path.expanduser("~/.local/bin")
+    os.makedirs(bin_dir, exist_ok=True)
+    bin_dst = os.path.join(bin_dir, "sbox")
+    _install_file_atomic(str(sbox_src), bin_dst, 0o755)
+    sys.stdout.write(f"Installed sbox: {bin_dst} (0755)\n")
+
+    if agents_clean:
+        save_enabled_agents(agents_clean)
+        sys.stdout.write(f"Configured enabled agents: {agents_clean}\n")
+
+    if not no_shell_hook:
+        os.makedirs(state_root, exist_ok=True)
+        os.chmod(state_root, 0o700)
+        hook_dst = os.path.join(state_root, "shell-hook.sh")
+        _install_file_atomic(str(hook_src), hook_dst, 0o600)
+        sys.stdout.write(f"Installed terminal prompt hook: {hook_dst} (0600)\n")
+
+        edit_rc_file_for_hook("install", os.path.expanduser("~/.zshrc"))
+        edit_rc_file_for_hook("install", os.path.expanduser("~/.bashrc"))
+        sys.stdout.write("Configured terminal prompt in ~/.zshrc and ~/.bashrc\n")
+    else:
+        sys.stdout.write("Skipped terminal prompt setup (--no-shell-hook).\n")
+        path_parts = os.environ.get("PATH", "").split(os.pathsep)
+        if bin_dir not in path_parts:
+            sys.stdout.write(f"Note: {bin_dir} is not currently on your PATH.\n")
+            sys.stdout.write(f"  Add 'export PATH=\"$HOME/.local/bin:$PATH\"' to your shell profile, or run: {bin_dst}\n")
+
+    sys.stdout.write("\nsbox installation complete.\n")
+
+
+def validate_state_root_for_delete(sr: str) -> None:
+    if not os.path.isdir(sr):
+        return
+    sr_real = canonicalize_dir(sr)
+    home_real = canonicalize_dir(os.path.expanduser("~"))
+    sr_low = sr_real.lower()
+    home_low = home_real.lower()
+
+    if sr_low in SENSITIVE_EXACT_PATHS or any(_matches_prefix(sr_low, p) for p in SENSITIVE_PREFIX_PATHS):
+        die(f"Refusing to delete unsafe STATE_ROOT path: {sr_real}")
+    if sr_low == home_low:
+        die(f"Refusing to delete HOME directory as STATE_ROOT: {sr_real}")
+    if home_low.startswith(sr_low + "/"):
+        die(f"Refusing to delete ancestor of HOME as STATE_ROOT: {sr_real}")
+    if _matches_prefix(sr_low, f"{home_low}/library"):
+        die(f"Refusing to delete user Library directory as STATE_ROOT: {sr_real}")
+
+    marker = os.path.join(sr_real, ".agent-sandbox-state-marker")
+    if not is_owned_regular_file(marker):
+        die(f"Refusing to delete '{sr_real}': missing owned non-symlink .agent-sandbox-state-marker (not an sbox-managed state directory).")
+
+
+def cmd_uninstall(args: List[str]) -> None:
+    assume_yes = False
+    for arg in args:
+        if arg in ("-y", "--yes"):
+            assume_yes = True
+        elif arg in ("-h", "--help"):
+            usage()
+            sys.exit(0)
+        else:
+            die(f"Unknown option for uninstall: {arg}")
+
+    state_root = get_state_root()
+    if os.path.isdir(state_root):
+        validate_state_root_for_delete(state_root)
+    elif os.path.islink(state_root):
+        die(f"Refusing to delete symlink STATE_ROOT: {state_root}")
+
+    managed_vms: List[str] = []
+    if shutil.which("limactl"):
+        r = subprocess.run(["limactl", "list", "--json"], capture_output=True, text=True)
+        existing_vms = set()
+        for line in r.stdout.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+                n = obj.get("name") or obj.get("Name") or ""
+                if n:
+                    existing_vms.add(str(n))
+            except Exception:
+                pass
+        for cand in BASE_NAMES:
+            if cand in existing_vms:
+                managed_vms.append(cand)
+        inst_dir = os.path.join(state_root, "instances")
+        if os.path.isdir(inst_dir):
+            for mf in sorted(glob.glob(os.path.join(inst_dir, "*.meta"))):
+                inst = os.path.basename(mf)[:-5]
+                if inst in existing_vms:
+                    managed_vms.append(inst)
+
+    exported_patches: List[str] = []
+    if os.path.isdir(state_root):
+        exported_patches.extend(sorted(glob.glob(os.path.join(state_root, "*", "exported.patch"))))
+        exported_patches.extend(sorted(glob.glob(os.path.join(state_root, "*", "patches", "*.patch"))))
+        exported_patches = [p for p in exported_patches if os.path.isfile(p)]
+
+    if not assume_yes:
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            die("Refusing non-interactive uninstall without -y/--yes.")
+        sys.stderr.write("The following sbox-managed resources will be removed:\n")
+        for vm_item in managed_vms:
+            sys.stderr.write(f"  - Lima VM: {vm_item}\n")
+        if exported_patches:
+            sys.stderr.write("  WARNING: Exported patches inside STATE_ROOT will also be deleted:\n")
+            for p_item in exported_patches:
+                sys.stderr.write(f"    - {p_item}\n")
+        sys.stderr.write(f"  - CLI & hooks: ~/.local/bin/sbox, RC hook blocks, and {state_root}\n")
+        sys.stderr.write("Proceed with uninstall? [y/N]: ")
+        sys.stderr.flush()
+        try:
+            with open("/dev/tty", "r", encoding="utf-8", errors="replace") as tty_in:
+                reply = tty_in.readline().rstrip("\r\n")
+        except OSError:
+            die("Uninstall aborted.")
+            return
+        if reply.lower() not in ("y", "yes"):
+            die("Uninstall cancelled.")
+
+    for vm in managed_vms:
+        subprocess.run(["limactl", "stop", vm], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["limactl", "delete", "--force", vm], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        sys.stdout.write(f"Deleted Lima VM: {vm}\n")
+
+    sbox_bin = os.path.expanduser("~/.local/bin/sbox")
+    if os.path.lexists(sbox_bin):
+        os.unlink(sbox_bin)
+        sys.stdout.write(f"Removed: {sbox_bin}\n")
+
+    if os.path.isdir(state_root):
+        shutil.rmtree(state_root)
+        sys.stdout.write(f"Removed state directory: {state_root}\n")
+
+    edit_rc_file_for_hook("uninstall", os.path.expanduser("~/.zshrc"))
+    edit_rc_file_for_hook("uninstall", os.path.expanduser("~/.bashrc"))
+    sys.stdout.write("Stripped terminal prompt block from ~/.zshrc and ~/.bashrc (if present).\n")
+    sys.stdout.write(
+        "Uninstall complete (tracked sbox VMs, CLI, terminal hooks, and state removed; "
+        "your installed skill and ~/Library/Caches/lima are untouched).\n"
+    )
+
+
+def _fmt_disk(val: object) -> str:
     if val is None or val == "":
         return "-"
     if isinstance(val, (int, float)):
@@ -1082,835 +1769,1616 @@ def fmt_disk(val):
         return f"{mib:.0f}MiB"
     return str(val)
 
-rows = []
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    try:
-        obj = json.loads(line)
-    except Exception:
-        continue
-    name = obj.get("name") or obj.get("Name") or ""
-    if not name.startswith("sbox-"):
-        continue
-    status = obj.get("status") or obj.get("Status") or "Unknown"
-    disk = fmt_disk(obj.get("disk") if "disk" in obj else obj.get("Disk"))
-    if name == "sbox-base":
-        mode = "base"
-        workspace = "-"
-    elif name == "sbox-base-clean":
-        mode = "base-clean"
-        workspace = "-"
+
+def cmd_list(args: List[str]) -> None:
+    if args:
+        die("Usage: sbox list")
+    check_lima_version()
+    meta_dir = os.path.join(get_state_root(), "instances")
+    meta_by_name: Dict[str, Dict[str, object]] = {}
+    if os.path.isdir(meta_dir):
+        for p in glob.glob(os.path.join(meta_dir, "*.meta")):
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    inst = str(data.get("instance") or os.path.basename(p)[:-5])
+                    meta_by_name[inst] = data
+            except Exception:
+                pass
+
+    r = subprocess.run(["limactl", "list", "--json"], capture_output=True, text=True)
+    rows: List[Tuple[str, str, str, str, str]] = []
+    for line in r.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        name = str(obj.get("name") or obj.get("Name") or "")
+        if not name.startswith("sbox-"):
+            continue
+        status = str(obj.get("status") or obj.get("Status") or "Unknown")
+        disk = _fmt_disk(obj.get("disk") if "disk" in obj else obj.get("Disk"))
+        if name == "sbox-base":
+            mode = "base"
+            workspace = "-"
+        elif name == "sbox-base-clean":
+            mode = "base-clean"
+            workspace = "-"
+        elif name == "sbox-base-new":
+            mode = "base-new"
+            workspace = "-"
+        else:
+            meta = meta_by_name.get(name, {})
+            mode = str(meta.get("mode") or ("strict" if name.endswith("-s") else "vm-dev"))
+            workspace = str(meta.get("workspace") or "-")
+        rows.append((name, mode, status, disk, workspace))
+
+    if not rows:
+        sys.stdout.write("No sbox VMs found.\n")
+        return
+
+    headers = ("NAME", "MODE", "STATUS", "DISK", "WORKSPACE")
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for idx, col in enumerate(row):
+            widths[idx] = max(widths[idx], len(col))
+    fmt = "  ".join(f"{{:<{w}}}" for w in widths[:-1]) + "  {}"
+    sys.stdout.write(fmt.format(*headers) + "\n")
+    for row in rows:
+        sys.stdout.write(fmt.format(*row) + "\n")
+
+
+def cmd_stop(args: List[str], mode_flag: str) -> None:
+    if args:
+        die("Usage: sbox [--strict|--vm-dev] stop")
+    check_lima_version()
+    _, project_root, _ = compute_cwd_context()
+    inst, _, _ = resolve_existing_project_vm(project_root, mode_flag)
+    _run_checked(["limactl", "stop", inst])
+
+
+def cmd_destroy(args: List[str], mode_flag: str) -> None:
+    name_arg = ""
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--name":
+            if i + 1 >= len(args):
+                die("--name requires an argument")
+            name_arg = args[i + 1]
+            i += 2
+        elif arg.startswith("--name="):
+            name_arg = arg[len("--name="):]
+            i += 1
+        elif arg in ("-h", "--help"):
+            usage()
+            sys.exit(0)
+        else:
+            die(f"Unknown option for destroy: {arg}")
+
+    check_lima_version()
+    if name_arg:
+        validate_name(name_arg)
+        guard_not_base(name_arg)
+        inst = name_arg
     else:
-        meta = meta_by_name.get(name, {})
-        mode = meta.get("mode") or ("strict" if name.endswith("-s") else "vm-dev")
-        workspace = meta.get("workspace") or "-"
-    rows.append((name, mode, status, disk, workspace))
+        _, project_root, _ = compute_cwd_context()
+        inst, _, _ = resolve_existing_project_vm(project_root, mode_flag)
 
-if not rows:
-    print("No sbox VMs found.")
-    sys.exit(0)
-
-headers = ("NAME", "MODE", "STATUS", "DISK", "WORKSPACE")
-widths = [len(h) for h in headers]
-for r in rows:
-    for i, col in enumerate(r):
-        widths[i] = max(widths[i], len(col))
-
-fmt = "  ".join(f"{{:<{w}}}" for w in widths[:-1]) + "  {}"
-print(fmt.format(*headers))
-for r in rows:
-    print(fmt.format(*r))
-' "$STATE_ROOT/instances"
-}
-
-cmd_stop() {
-  [[ $# -eq 0 ]] || die "Usage: sbox [--strict|--vm-dev] stop"
-  check_lima_version
-  compute_cwd_context
-  resolve_existing_project_vm
-  limactl stop "$RESOLVED_INSTANCE"
-}
-
-cmd_destroy() {
-  [[ $# -eq 0 ]] || die "Usage: sbox [--strict|--vm-dev] destroy"
-  check_lima_version
-  compute_cwd_context
-  resolve_existing_project_vm
-  limactl stop "$RESOLVED_INSTANCE" >/dev/null 2>&1 || true
-  limactl delete --force "$RESOLVED_INSTANCE"
-  rm -f "$STATE_ROOT/instances/${RESOLVED_INSTANCE}.meta"
-  rm -rf "${STATE_ROOT:?}/${RESOLVED_INSTANCE:?}"
-  echo "Destroyed sandbox '$RESOLVED_INSTANCE'."
-}
-
-cmd_export_patch() {
-  local out_patch=""
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      --out)
-        [[ $# -ge 2 ]] || die "--out requires a file path"
-        out_patch="$2"
-        shift 2
-        ;;
-      --out=*)
-        out_patch="${1#--out=}"
-        shift
-        ;;
-      -h|--help)
-        usage
-        exit 0
-        ;;
-      *)
-        die "Unknown option for export-patch: $1"
-        ;;
-    esac
-  done
-
-  check_lima_version
-  resolve_skill_dir
-  compute_cwd_context
-  resolve_existing_project_vm
-
-  [[ "$RESOLVED_MODE" == "strict" ]] || die "export-patch requires a --strict sandbox (found $RESOLVED_MODE: $RESOLVED_INSTANCE)"
-  [[ "$RESOLVED_STATUS" == "Running" ]] || die "Sandbox '$RESOLVED_INSTANCE' is not Running (status: $RESOLVED_STATUS). Start or enter it first (e.g. 'sbox --strict ensure')."
-  [[ -x "$BOOTSTRAP_SCRIPT" ]] || die "Missing executable sandbox-bootstrap.sh at: $BOOTSTRAP_SCRIPT"
-
-  if [[ -z "$out_patch" ]]; then
-    mkdir -p "$STATE_ROOT" "$STATE_ROOT/$RESOLVED_INSTANCE"
-    chmod 0700 "$STATE_ROOT" "$STATE_ROOT/$RESOLVED_INSTANCE"
-    out_patch="$STATE_ROOT/$RESOLVED_INSTANCE/exported.patch"
-  else
-    mkdir -p "$(dirname "$out_patch")"
-  fi
-
-  local tmp_patch
-  tmp_patch="$(mktemp "${TMPDIR:-/tmp}/sbox-export-patch.XXXXXX")"
-
-  if ! limactl shell --tty=false "$RESOLVED_INSTANCE" -- bash -euo pipefail -c '
-    [[ -d /workspace-rw ]] || { echo "ERROR: /workspace-rw not found" >&2; exit 1; }
-    found=0
-    while IFS= read -r gitdir; do
-      [[ -n "$gitdir" ]] || continue
-      found=1
-      repo="$(dirname "$gitdir")"
-      git -C "$repo" -c diff.external= diff --no-ext-diff HEAD
-    done < <(find /workspace-rw -maxdepth 3 -type d -name .git 2>/dev/null | sort)
-    if [[ "$found" -eq 0 ]]; then
-      echo "ERROR: No git repositories found under /workspace-rw" >&2
-      exit 1
-    fi
-  ' > "$tmp_patch"; then
-    rm -f "$tmp_patch"
-    die "Failed to generate patch from '$RESOLVED_INSTANCE'"
-  fi
-
-  if ! "$BOOTSTRAP_SCRIPT" validate-patch "$tmp_patch"; then
-    rm -f "$tmp_patch"
-    exit 1
-  fi
-
-  mv -f "$tmp_patch" "$out_patch"
-  echo "Validated patch exported to: $out_patch"
-}
-
-cmd_forget() {
-  [[ $# -eq 0 ]] || die "Usage: sbox forget"
-  local pwd_canon project_root prefs_file
-  pwd_canon="$(canonicalize_dir "$(pwd -P)")"
-  project_root="$(resolve_project_root "$pwd_canon")"
-  prefs_file="$STATE_ROOT/dir-prefs"
-
-  if [[ ! -f "$prefs_file" ]]; then
-    echo "No saved preferences found ($prefs_file does not exist)."
-    return 0
-  fi
-
-  local tmp_prefs tab removed=0 line mode path
-  tab=$'\t'
-  tmp_prefs="${prefs_file}.tmp.$$"
-
-  (
-    umask 077
-    : > "$tmp_prefs"
-    chmod 0600 "$tmp_prefs"
-  )
-
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    if [[ "$line" == *"$tab"* ]]; then
-      mode="${line%%"$tab"*}"
-      path="${line#*"$tab"}"
-      if [[ "$path" == "$pwd_canon" ]] || [[ "$path" == "$project_root" ]]; then
-        removed=$((removed + 1))
-        echo "Removed preference ($mode): $path"
-        continue
-      fi
-    fi
-    printf '%s\n' "$line" >> "$tmp_prefs"
-  done < "$prefs_file"
-
-  mv -f "$tmp_prefs" "$prefs_file"
-  chmod 0600 "$prefs_file"
-
-  if [[ "$removed" -eq 0 ]]; then
-    echo "No saved preferences matched '$pwd_canon' or '$project_root'."
-  fi
-}
-
-edit_rc_file_for_hook() {
-  local mode="$1" # "install" or "uninstall"
-  local rc="$2"
-  local target=""
-  local hook_start="# >>> agent-sandbox shell hook >>>"
-  local hook_end="# <<< agent-sandbox shell hook <<<"
-
-  if [[ -L "$rc" ]] && [[ ! -e "$rc" ]]; then
-    echo "WARNING: skipping broken symlink: $rc" >&2
-    return 0
-  fi
-
-  if [[ -L "$rc" ]]; then
-    if command -v realpath >/dev/null 2>&1; then
-      target="$(realpath "$rc")"
-    else
-      target="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$rc")"
-    fi
-    if [[ -d "$target" ]] || { [[ -e "$target" ]] && [[ ! -f "$target" ]]; }; then
-      echo "WARNING: skipping symlink pointing to non-regular file: $rc -> $target" >&2
-      return 0
-    fi
-  elif [[ ! -e "$rc" ]]; then
-    if [[ "$mode" == "uninstall" ]]; then
-      return 0
-    fi
-    target="$rc"
-  elif [[ -f "$rc" ]]; then
-    target="$rc"
-  else
-    echo "WARNING: skipping non-regular file: $rc" >&2
-    return 0
-  fi
-
-  python3 - "$mode" "$target" "$hook_start" "$hook_end" <<'PY'
-import os
-import sys
-
-mode, target, start_marker, end_marker = sys.argv[1:5]
-
-block = "\n".join([
-    start_marker,
-    "case $- in *i*)",
-    '  _asb_hook="${AGENT_SANDBOX_STATE_ROOT:-$HOME/.local/state/agent-sandbox}/shell-hook.sh"',
-    '  if [ -f "$_asb_hook" ] && [ -O "$_asb_hook" ] && [ ! -L "$_asb_hook" ]; then',
-    '    . "$_asb_hook"',
-    "  fi",
-    "  unset _asb_hook",
-    ";; esac",
-    end_marker,
-])
-
-if os.path.exists(target):
-    with open(target, "r", encoding="utf-8") as f:
-        original = f.read()
-else:
-    original = ""
-
-lines = original.splitlines(keepends=True)
-start_idx = None
-end_idx = None
-for i, line in enumerate(lines):
-    stripped = line.rstrip("\r\n")
-    if stripped == start_marker and start_idx is None:
-        start_idx = i
-    elif stripped == end_marker and start_idx is not None:
-        end_idx = i
-        break
-
-if start_idx is not None and end_idx is None:
-    sys.stderr.write(f"WARNING: malformed hook marker without closing line in {target}; skipping.\n")
-    sys.exit(0)
-
-if mode == "install":
-    block_lines = [l + "\n" for l in block.splitlines()]
-    if start_idx is not None and end_idx is not None:
-        new_lines = lines[:start_idx] + block_lines + lines[end_idx + 1:]
-    else:
-        new_lines = list(lines)
-        if new_lines and not new_lines[-1].endswith("\n"):
-            new_lines[-1] = new_lines[-1] + "\n"
-        if new_lines and new_lines[-1].strip() != "":
-            new_lines.append("\n")
-        new_lines.extend(block_lines)
-    updated = "".join(new_lines)
-    if updated != original or not os.path.exists(target):
-        parent = os.path.dirname(target)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        with open(target, "w", encoding="utf-8") as f:
-            f.write(updated)
-elif mode == "uninstall":
-    if start_idx is None:
-        sys.exit(0)
-    before = lines[:start_idx]
-    after = lines[end_idx + 1:]
-    if before and before[-1] == "\n" and (not after or after[0] == "\n"):
-        before.pop()
-    updated = "".join(before + after)
-    if updated != original:
-        with open(target, "w", encoding="utf-8") as f:
-            f.write(updated)
-PY
-}
-
-cmd_login() {
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      -h|--help) usage; exit 0 ;;
-      *) die "Unknown option for login: $1" ;;
-    esac
-  done
-
-  check_lima_version
-  resolve_skill_dir
-  local base_status=""
-  if ! base_status="$(lima_instance_status "sbox-base")"; then
-    die "Base VM 'sbox-base' does not exist. Run 'sbox update' first."
-  fi
-
-  local agents_clean
-  agents_clean="$(load_enabled_agents)"
-
-  # Read existing agent_versions from seal before unsealing
-  local prev_versions_json="{}"
-  if [[ -f "$STATE_ROOT/sbox-base.seal" ]]; then
-    prev_versions_json="$(python3 -c '
-import json, sys
-try:
-    d = json.load(open(sys.argv[1]))
-    print(json.dumps(d.get("agent_versions", {})))
-except Exception:
-    print("{}")
-' "$STATE_ROOT/sbox-base.seal" 2>/dev/null || printf '{}')"
-  fi
-
-  rm -f "$STATE_ROOT/sbox-base.seal"
-
-  # H1: Temporarily enable TCP-only 127.0.0.1 OAuth callback ports ONLY during login,
-  # and ALWAYS restore locked portForwards (ignore: true) before stopping & re-sealing.
-  restore_login_ports() {
-    limactl stop sbox-base >/dev/null 2>&1 || true
-    configure_base_port_forwards "sbox-base" "locked"
-  }
-  trap restore_login_ports EXIT
-
-  if [[ "$base_status" == "Running" ]]; then
-    limactl stop sbox-base >/dev/null 2>&1 || true
-  fi
-  configure_base_port_forwards "sbox-base" "login"
-  limactl start --tty=false sbox-base
-  refresh_control_master "sbox-base"
-
-  run_base_agent_logins "$agents_clean"
-
-  trap - EXIT
-  restore_login_ports
-  write_seal "$STATE_ROOT/sbox-base.seal" "sbox-base" "$agents_clean" "$prev_versions_json"
-
-  echo "Updated agent logins, locked port forwards, and re-sealed sbox-base."
-}
-
-install_runtime_assets() {
-  local rt="$STATE_ROOT/runtime"
-  (
-    umask 077
-    mkdir -p "$rt/assets" "$rt/references" "$rt/scripts/lib"
-    chmod 0700 "$STATE_ROOT" "$rt"
-    cp "$LIMA_YAML" "$rt/assets/lima-dev.yaml"
-    cp "$CONTRACT_MD" "$rt/references/escalation-contract.md"
-    install -m 0755 "$VERIFY_SCRIPT" "$rt/scripts/verify-sandbox.sh"
-    install -m 0755 "$BOOTSTRAP_SCRIPT" "$rt/scripts/sandbox-bootstrap.sh"
-    cp "$GUARDS_SH" "$rt/scripts/lib/guards.sh"
-    printf 'agent-sandbox-bootstrap\n' > "$STATE_ROOT/.agent-sandbox-state-marker"
-    chmod 0600 "$STATE_ROOT/.agent-sandbox-state-marker"
-  )
-}
-
-cmd_install() {
-  local no_shell_hook=0
-  local agents_raw=""
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      --agents)
-        [[ $# -ge 2 ]] || die "--agents requires an argument"
-        agents_raw="$2"
-        shift 2
-        ;;
-      --agents=*)
-        agents_raw="${1#--agents=}"
-        shift
-        ;;
-      --no-shell-hook) no_shell_hook=1; shift ;;
-      -h|--help) usage; exit 0 ;;
-      *) die "Unknown option for install: $1" ;;
-    esac
-  done
-
-  local agents_clean=""
-  if [[ -n "$agents_raw" ]]; then
-    agents_clean="$(validate_agents_list "$agents_raw")"
-  elif [[ ! -f "$STATE_ROOT/enabled-agents" ]]; then
-    agents_clean="claude,codex,agy"
-  fi
-
-  resolve_skill_dir
-  local sbox_src="$SKILL_DIR/scripts/sbox"
-  local hook_src="$SKILL_DIR/scripts/shell-hook.sh"
-  local bin_dir="$HOME/.local/bin"
-
-  [[ -f "$sbox_src" ]] || die "Missing sbox script: $sbox_src"
-  if [[ "$no_shell_hook" -eq 0 ]]; then
-    [[ -f "$hook_src" ]] || die "Missing shell-hook.sh: $hook_src"
-  fi
-
-  install_runtime_assets
-
-  mkdir -p "$bin_dir"
-  install -m 0755 "$sbox_src" "$bin_dir/sbox"
-  echo "Installed sbox: $bin_dir/sbox (0755)"
-
-  if [[ -n "$agents_clean" ]]; then
-    save_enabled_agents "$agents_clean"
-    echo "Configured enabled agents: $agents_clean"
-  fi
-
-  if [[ "$no_shell_hook" -eq 0 ]]; then
-    (
-      umask 077
-      mkdir -p "$STATE_ROOT"
-      chmod 0700 "$STATE_ROOT"
-      tmp_hook="$(mktemp "$STATE_ROOT/.shell-hook.sh.XXXXXX")"
-      cp "$hook_src" "$tmp_hook"
-      chmod 0600 "$tmp_hook"
-      mv -f "$tmp_hook" "$STATE_ROOT/shell-hook.sh"
-    )
-    echo "Installed terminal prompt hook: $STATE_ROOT/shell-hook.sh (0600)"
-
-    edit_rc_file_for_hook "install" "$HOME/.zshrc"
-    edit_rc_file_for_hook "install" "$HOME/.bashrc"
-    echo "Configured terminal prompt in ~/.zshrc and ~/.bashrc"
-  else
-    echo "Skipped terminal prompt setup (--no-shell-hook)."
-  fi
-
-  echo ""
-  echo "sbox installation complete."
-}
-
-validate_state_root_for_delete() {
-  local sr="$1"
-  [[ -d "$sr" ]] || return 1
-  local sr_real home_real
-  sr_real="$(canonicalize_dir "$sr")"
-  home_real="$(canonicalize_dir "$HOME")"
-  case "$sr_real" in
-    /|/System|/System/*|/Library|/Library/*|/etc|/etc/*|/private/etc|/private/etc/*|/var|/private/var|/tmp|/private/tmp)
-      die "Refusing to delete unsafe STATE_ROOT path: $sr_real"
-      ;;
-  esac
-  [[ "$sr_real" != "$home_real" ]] || die "Refusing to delete HOME directory as STATE_ROOT: $sr_real"
-  [[ "$home_real" != "$sr_real/"* ]] || die "Refusing to delete ancestor of HOME as STATE_ROOT: $sr_real"
-  [[ -f "$sr_real/.agent-sandbox-state-marker" ]] || die "Refusing to delete '$sr_real': missing .agent-sandbox-state-marker (not an sbox-managed state directory)."
-  return 0
-}
-
-cmd_uninstall() {
-  local assume_yes=0
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      -y|--yes) assume_yes=1; shift ;;
-      -h|--help) usage; exit 0 ;;
-      *) die "Unknown option for uninstall: $1" ;;
-    esac
-  done
-
-  # Collect ONLY sbox-managed VMs (base VMs + instances tracked in instances/*.meta)
-  local managed_vms=()
-  local existing_vms=""
-  if command -v limactl >/dev/null 2>&1; then
-    existing_vms="$(
-      limactl list --json 2>/dev/null | python3 -c '
-import json, sys
-for line in sys.stdin:
-    line = line.strip()
-    if not line: continue
+    subprocess.run(["limactl", "stop", inst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    _run_checked(["limactl", "delete", "--force", inst])
+    state_root = get_state_root()
     try:
-        obj = json.loads(line)
-        n = obj.get("name") or obj.get("Name") or ""
-        if n: print(n)
-    except Exception:
+        os.unlink(os.path.join(state_root, "instances", f"{inst}.meta"))
+    except OSError:
         pass
-' 2>/dev/null || true
-    )"
-    local cand
-    for cand in sbox-base sbox-base-clean sbox-base-new; do
-      if grep -Fxq "$cand" <<< "$existing_vms"; then
-        managed_vms+=("$cand")
-      fi
-    done
-    if [[ -d "$STATE_ROOT/instances" ]]; then
-      local mf inst
-      for mf in "$STATE_ROOT/instances"/*.meta; do
-        [[ -f "$mf" ]] || continue
-        inst="$(basename "$mf" .meta)"
-        if grep -Fxq "$inst" <<< "$existing_vms"; then
-          managed_vms+=("$inst")
-        fi
-      done
-    fi
-  fi
+    inst_state_dir = os.path.join(state_root, inst)
+    if os.path.isdir(inst_state_dir) and not os.path.islink(inst_state_dir):
+        shutil.rmtree(inst_state_dir)
+    sys.stdout.write(f"Destroyed sandbox '{inst}'.\n")
 
-  # Check for any exported patches stored inside STATE_ROOT
-  local exported_patches=()
-  if [[ -d "$STATE_ROOT" ]]; then
-    local pf
-    for pf in "$STATE_ROOT"/*/exported.patch; do
-      [[ -f "$pf" ]] && exported_patches+=("$pf")
-    done
-  fi
 
-  if [[ "$assume_yes" -eq 0 ]] && [[ -t 0 ]] && [[ -t 1 ]]; then
-    echo "The following sbox-managed resources will be removed:" >&2
-    if [[ ${#managed_vms[@]} -gt 0 ]]; then
-      local vm_item
-      for vm_item in "${managed_vms[@]}"; do
-        echo "  - Lima VM: $vm_item" >&2
-      done
-    fi
-    if [[ ${#exported_patches[@]} -gt 0 ]]; then
-      echo "  WARNING: Exported patches inside STATE_ROOT will also be deleted:" >&2
-      local p_item
-      for p_item in "${exported_patches[@]}"; do
-        echo "    - $p_item" >&2
-      done
-    fi
-    echo "  - CLI & hooks: ~/.local/bin/sbox, RC hook blocks, and $STATE_ROOT" >&2
-    printf "Proceed with uninstall? [y/N]: " >&2
-    local reply=""
-    if ! IFS= read -r reply </dev/tty; then
-      die "Uninstall aborted."
-    fi
-    case "$reply" in
-      y|Y|yes|YES) ;;
-      *) die "Uninstall cancelled." ;;
-    esac
-  fi
+# --- S-1 Patch Validator ---
+_PATCH_BINARY_RE = re.compile(rb"^GIT binary patch(?:\s|$)")
+_PATCH_INDEX_RE = re.compile(rb"^index\s+[0-9a-fA-F]+\.\.[0-9a-fA-F]+\s+([0-9]+)(?:\s|$)")
+_PATCH_MODE_RE = re.compile(rb"^(?:new file mode|old mode|new mode|deleted file mode)\s+([0-9]+)(?:\s|$)")
+_ALLOWED_MODES = frozenset({0o100644, 0o100755})
 
-  local vm
-  for vm in ${managed_vms[@]+"${managed_vms[@]}"}; do
-    limactl stop "$vm" >/dev/null 2>&1 || true
-    limactl delete --force "$vm" >/dev/null 2>&1 || true
-    echo "Deleted Lima VM: $vm"
-  done
 
-  if [[ -e "$HOME/.local/bin/sbox" ]] || [[ -L "$HOME/.local/bin/sbox" ]]; then
-    rm -f "$HOME/.local/bin/sbox"
-    echo "Removed: $HOME/.local/bin/sbox"
-  fi
+def _check_octal_mode_str(mode_str: str, context: str) -> None:
+    try:
+        val = int(mode_str, 8)
+    except ValueError:
+        die(f"Unsafe patch rejected: invalid {context} mode ({mode_str!r})")
+        return
+    if val not in _ALLOWED_MODES:
+        die(
+            f"Unsafe patch rejected: non-regular file mode {mode_str} "
+            "(only 100644/100755 allowed; blocks symlinks/submodules)"
+        )
 
-  if [[ -d "$STATE_ROOT" ]]; then
-    validate_state_root_for_delete "$STATE_ROOT"
-    rm -rf "$STATE_ROOT"
-    echo "Removed state directory: $STATE_ROOT"
-  fi
 
-  edit_rc_file_for_hook "uninstall" "$HOME/.zshrc"
-  edit_rc_file_for_hook "uninstall" "$HOME/.bashrc"
-  echo "Stripped terminal prompt block from ~/.zshrc and ~/.bashrc (if present)."
-  echo "Uninstall complete (tracked sbox VMs, CLI, terminal hooks, and state removed; your installed skill and ~/Library/Caches/lima are untouched)."
-}
+def _unquote_c_str_if_needed(s: str) -> str:
+    if len(s) >= 2 and s.startswith('"') and s.endswith('"'):
+        # Decode git C-style quoted path
+        b = s[1:-1].encode("latin-1", "surrogateescape")
+        out = bytearray()
+        i = 0
+        simple = {
+            ord("a"): 0x07, ord("b"): 0x08, ord("t"): 0x09, ord("n"): 0x0A,
+            ord("v"): 0x0B, ord("f"): 0x0C, ord("r"): 0x0D,
+            ord('"'): ord('"'), ord("\\"): ord("\\"),
+        }
+        while i < len(b):
+            if b[i] != ord("\\"):
+                out.append(b[i])
+                i += 1
+                continue
+            i += 1
+            if i >= len(b):
+                break
+            esc = b[i]
+            if esc in simple:
+                out.append(simple[esc])
+                i += 1
+            elif 48 <= esc <= 55:
+                oct_d = bytes([esc])
+                i += 1
+                for _ in range(2):
+                    if i < len(b) and 48 <= b[i] <= 55:
+                        oct_d += bytes([b[i]])
+                        i += 1
+                    else:
+                        break
+                out.append(int(oct_d, 8) & 0xFF)
+            else:
+                out.append(esc)
+                i += 1
+        return out.decode("utf-8", "surrogateescape")
+    return s
 
-emit_portable_script() {
-  local default_strict="$1"
-  local default_cpus="$2"
-  local default_memory="$3"
-  local default_disk="$4"
 
-  cat <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
+def _check_patch_path_str(raw_bytes: bytes, review_warnings: Set[str]) -> None:
+    if b"\x00" in raw_bytes:
+        die("Unsafe patch rejected: NUL byte in path")
+    s = raw_bytes.decode("utf-8", "surrogateescape")
+    _check_patch_decoded_str(s, review_warnings)
 
-# Portable, self-contained Lima sandbox bootstrap script (macOS Apple Silicon + Lima >= ${MIN_LIMA_VERSION}).
-# Generated by 'sbox export-script' — zero hardcoded workspace paths; audit before running on any host.
-#
-# Usage on target Mac:
-#   ./sbox-bootstrap.sh                              # Mounts current directory (\$PWD)
-#   ./sbox-bootstrap.sh --workspace /path/to/repo    # Mounts explicit workspace(s) (repeatable)
-#   ./sbox-bootstrap.sh --strict                     # Read-only host mount + /workspace-rw copy
 
-STRICT_MODE=${default_strict}
-VM_CPUS=${default_cpus}
-VM_MEMORY=${default_memory}
-VM_DISK=${default_disk}
-INSTANCE_NAME=""
-MIN_LIMA_VERSION="${MIN_LIMA_VERSION}"
-WORKSPACES=()
+def _check_patch_decoded_str(s: str, review_warnings: Set[str]) -> None:
+    if "\x00" in s:
+        die("Unsafe patch rejected: NUL byte in path")
+    s = _unquote_c_str_if_needed(s)
+    if s.startswith("/"):
+        die(f"Unsafe patch rejected: absolute path in patch header ({s})")
+    segs: List[str] = []
+    for part in s.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not segs:
+                die(f"Unsafe patch rejected: path traversal in patch header ({s})")
+            segs.pop()
+            continue
+        segs.append(part)
 
-EOF
-  cat "$GUARDS_SH"
-  cat <<EOF
+    low_segs = [seg.lower() for seg in segs]
+    for seg in low_segs:
+        if seg == ".git":
+            die("Unsafe patch rejected: modifies .git/ internals")
+        if seg in (".envrc", ".mcp.json", ".gitmodules", ".mise.toml", "mise.toml", ".direnv"):
+            die(f"Unsafe patch rejected: modifies sensitive config ({seg})")
+    for idx in range(len(low_segs) - 1):
+        a, b = low_segs[idx], low_segs[idx + 1]
+        if a == ".vscode" and b in ("tasks.json", "mcp.json", "launch.json"):
+            die(f"Unsafe patch rejected: modifies sensitive config (.vscode/{b})")
+        if a == ".claude" and ((b.startswith("settings") and b.endswith(".json")) or b == "hooks"):
+            die(f"Unsafe patch rejected: modifies sensitive config (.claude/{b})")
+        if a == ".cursor" and b == "mcp.json":
+            die("Unsafe patch rejected: modifies sensitive config (.cursor/mcp.json)")
+        if a == ".codex" and b == "config.toml":
+            die("Unsafe patch rejected: modifies sensitive config (.codex/config.toml)")
+        if a == ".gemini" and b == "mcp.json":
+            die("Unsafe patch rejected: modifies sensitive config (.gemini/mcp.json)")
+    for idx in range(len(low_segs) - 2):
+        a, b, c = low_segs[idx], low_segs[idx + 1], low_segs[idx + 2]
+        if a == ".gemini" and b == "antigravity-cli" and c == "settings.json":
+            die("Unsafe patch rejected: modifies sensitive config (.gemini/antigravity-cli/settings.json)")
 
-usage() {
-  cat <<'USAGE_EOF'
-Usage: sbox-bootstrap.sh [options]
+    joined = "/".join(segs)
+    low_joined = "/".join(low_segs)
+    last = low_segs[-1] if low_segs else ""
+    warn_hit = False
+    if last in (
+        "claude.md",
+        "agents.md",
+        "gemini.md",
+        "makefile",
+        "gnumakefile",
+        "package.json",
+        ".pre-commit-config.yaml",
+        ".gitattributes",
+    ):
+        warn_hit = True
+    elif any(seg in (".cursor", ".codex", ".husky", ".devcontainer", ".claude") for seg in low_segs):
+        warn_hit = True
+    elif ".vscode/settings.json" in low_joined or ".gemini/settings.json" in low_joined or ".github/workflows/" in low_joined:
+        warn_hit = True
+    if warn_hit and joined:
+        review_warnings.add(joined)
+
+
+def _expand_summary_rename(expr: str) -> Tuple[str, str]:
+    # Strip trailing " (90%)" similarity suffix if present
+    expr = re.sub(r"\s+\(\d+%\)\Z", "", expr)
+    # Handle brace format: prefix{old => new}suffix
+    m = re.match(r"^(.*)\{(.*) => (.*)\}(.*)$", expr)
+    if m:
+        pre, old_mid, new_mid, suf = m.groups()
+        old_p = (pre + old_mid + suf).replace("//", "/")
+        new_p = (pre + new_mid + suf).replace("//", "/")
+        return old_p, new_p
+    if " => " in expr:
+        old_p, new_p = expr.split(" => ", 1)
+        return old_p, new_p
+    return expr, expr
+
+
+def validate_patch_file(patch_file: str) -> None:
+    if not os.path.isfile(patch_file):
+        die(f"Patch file not found: {patch_file}")
+    if os.path.getsize(patch_file) == 0:
+        die(f"Patch file is empty: {patch_file}")
+
+    with open(patch_file, "rb") as f:
+        for raw_line in f:
+            line = raw_line.rstrip(b"\r\n")
+            if _PATCH_BINARY_RE.match(line):
+                die("Unsafe patch rejected: contains opaque GIT binary patch")
+            if re.match(rb'^(?:diff --git|rename (?:from|to)|copy (?:from|to))\s+.*".*\\x[0-9a-fA-F]', line):
+                die("Unsafe patch rejected: unsupported hex escape in quoted path")
+            m = _PATCH_INDEX_RE.match(line)
+            if m:
+                _check_octal_mode_str(m.group(1).decode("ascii"), "index")
+                continue
+            m = _PATCH_MODE_RE.match(line)
+            if m:
+                _check_octal_mode_str(m.group(1).decode("ascii"), "file")
+
+    abs_patch = os.path.abspath(patch_file)
+    r = subprocess.run(
+        ["git", "apply", "--summary", "--numstat", "-z", abs_patch],
+        cwd=tempfile.gettempdir(),
+        capture_output=True,
+    )
+    if r.returncode != 0:
+        die("Unsafe patch rejected: git apply could not parse patch")
+
+    out = r.stdout
+    last_nul = out.rfind(b"\x00")
+    if last_nul == -1:
+        die("Unsafe patch rejected: git apply returned unexpected empty numstat output")
+
+    numstat_raw = out[:last_nul]
+    summary_raw = out[last_nul + 1:]
+
+    review_warnings: Set[str] = set()
+
+    tokens = numstat_raw.split(b"\x00")
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if not tok:
+            idx += 1
+            continue
+        parts = tok.split(b"\t", 2)
+        if len(parts) != 3:
+            die("Unsafe patch rejected: malformed numstat record")
+        added, deleted, path_part = parts
+        if added == b"-" and deleted == b"-":
+            die("Unsafe patch rejected: contains binary patch")
+        if path_part == b"":
+            if idx + 2 >= len(tokens):
+                die("Unsafe patch rejected: malformed rename numstat record")
+            _check_patch_path_str(tokens[idx + 1], review_warnings)
+            _check_patch_path_str(tokens[idx + 2], review_warnings)
+            idx += 3
+        else:
+            _check_patch_path_str(path_part, review_warnings)
+            idx += 1
+
+    for line in summary_raw.decode("utf-8", "surrogateescape").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        m_cd = re.match(r"^(?:create|delete) mode ([0-9]+) (.+)\Z", s)
+        if m_cd:
+            _check_octal_mode_str(m_cd.group(1), "summary")
+            _check_patch_decoded_str(m_cd.group(2), review_warnings)
+            continue
+        m_chg = re.match(r"^mode change ([0-9]+) => ([0-9]+) (.+)\Z", s)
+        if m_chg:
+            _check_octal_mode_str(m_chg.group(1), "summary old")
+            _check_octal_mode_str(m_chg.group(2), "summary new")
+            _check_patch_decoded_str(m_chg.group(3), review_warnings)
+            continue
+        m_rc = re.match(r"^(?:rename|copy) (.+)\Z", s)
+        if m_rc:
+            old_p, new_p = _expand_summary_rename(m_rc.group(1))
+            _check_patch_decoded_str(old_p, review_warnings)
+            _check_patch_decoded_str(new_p, review_warnings)
+            continue
+        m_rw = re.match(r"^rewrite (.+?)(?: \(\d+%\))?\Z", s)
+        if m_rw:
+            _check_patch_decoded_str(m_rw.group(1), review_warnings)
+
+    if review_warnings:
+        sys.stderr.write("WARNING: This patch modifies files that execute or instruct tools on your host — review carefully:\n")
+        for p in sorted(review_warnings):
+            sys.stderr.write(f"  - {p}\n")
+
+
+def cmd_validate_patch(args: List[str]) -> None:
+    if len(args) != 1 or args[0] in ("-h", "--help"):
+        if args and args[0] in ("-h", "--help"):
+            usage()
+            sys.exit(0)
+        die("Usage: sbox validate-patch <patch-file>")
+    validate_patch_file(args[0])
+
+
+def cmd_verify(args: List[str]) -> None:
+    if not args:
+        die("Usage: sbox verify <instance> [--expected-mounts <n>] [--expected-mount <path>] [--strict]")
+    if args[0] in ("-h", "--help"):
+        usage()
+        sys.exit(0)
+    instance = args[0]
+    expected_mounts: Optional[int] = None
+    expected_mount_paths: List[str] = []
+    strict = False
+    i = 1
+    while i < len(args):
+        arg = args[i]
+        if arg == "--expected-mounts":
+            if i + 1 >= len(args):
+                die("--expected-mounts requires a count argument")
+            if not re.fullmatch(r"[0-9]+", args[i + 1]):
+                die(f"Invalid --expected-mounts: {args[i + 1]}")
+            expected_mounts = int(args[i + 1])
+            i += 2
+        elif arg == "--expected-mount":
+            if i + 1 >= len(args):
+                die("--expected-mount requires a path argument")
+            expected_mount_paths.append(args[i + 1])
+            i += 2
+        elif arg == "--strict":
+            strict = True
+            i += 1
+        elif arg in ("-h", "--help"):
+            usage()
+            sys.exit(0)
+        else:
+            die(f"Unknown option for verify: {arg}")
+
+    check_lima_version()
+    try:
+        verify_instance(
+            instance,
+            expected_mounts=expected_mounts,
+            expected_mount_paths=expected_mount_paths or None,
+            strict=strict,
+            quiet=False,
+        )
+    except StepFailedError as exc:
+        die(exc.message)
+
+
+def cmd_stage_strict(args: List[str]) -> None:
+    if len(args) < 2:
+        die("Usage: sbox stage-strict <name> <workspace> [<workspace2> ...]")
+    instance = args[0]
+    validate_name(instance)
+    guard_not_base(instance)
+    check_lima_version()
+
+    resolved_workspaces: List[str] = []
+    for ws in args[1:]:
+        ws_real = canonicalize_dir(ws)
+        validate_workspace(ws_real)
+        resolved_workspaces.append(ws_real)
+    try:
+        stage_strict_workspaces(instance, resolved_workspaces, quiet=False)
+    except StepFailedError as exc:
+        die(exc.message)
+
+
+EXPORT_PATCH_GUEST_PY = r'''
+import base64, json, os, re, shutil, subprocess, sys, tempfile
+
+ws_root = "/workspace-rw"
+if not os.path.isdir(ws_root):
+    sys.stderr.write("ERROR: No /workspace-rw found (not a --strict VM?)\n")
+    sys.exit(1)
+
+base_map = {}
+base_file = os.path.join(ws_root, ".sbox-strict-base.json")
+if os.path.isfile(base_file):
+    try:
+        with open(base_file, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+        if isinstance(loaded, dict):
+            base_map = loaded
+    except Exception:
+        base_map = {}
+
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+repos = []
+for root, dirs, _files in os.walk(ws_root):
+    depth = 0 if root == ws_root else len(os.path.relpath(root, ws_root).split(os.sep))
+    if depth > 3:
+        dirs[:] = []
+        continue
+    dirs.sort()
+    if ".git" in dirs:
+        gitdir = os.path.join(root, ".git")
+        if os.path.isdir(gitdir) and not os.path.islink(gitdir):
+            repos.append(root)
+        dirs.remove(".git")
+
+patches = []
+for repo in repos:
+    rel = os.path.relpath(repo, ws_root)
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", rel.replace(os.sep, "__")).strip("._") or "repo"
+    filename = f"{safe_name}.patch"
+
+    if rel in base_map:
+        base_sha = base_map[rel] or EMPTY_TREE
+    else:
+        chk = subprocess.run(
+            ["git", "-C", repo, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "rev-parse", "--verify", "HEAD"],
+            capture_output=True, text=True,
+        )
+        base_sha = chk.stdout.strip() if chk.returncode == 0 else EMPTY_TREE
+
+    tmp_idx_dir = tempfile.mkdtemp(prefix="sbox-idx-")
+    try:
+        tmp_idx = os.path.join(tmp_idx_dir, "index")
+        real_idx = os.path.join(repo, ".git", "index")
+        if os.path.isfile(real_idx):
+            shutil.copy2(real_idx, tmp_idx)
+        env = dict(os.environ, GIT_INDEX_FILE=tmp_idx)
+        add_r = subprocess.run(
+            ["git", "-C", repo, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "add", "-A"],
+            env=env, capture_output=True,
+        )
+        if add_r.returncode != 0:
+            sys.stderr.write(add_r.stderr.decode("utf-8", "replace"))
+            sys.exit(1)
+        diff_r = subprocess.run(
+            [
+                "git", "-C", repo,
+                "-c", "core.hooksPath=/dev/null",
+                "-c", "core.fsmonitor=false",
+                "-c", "diff.external=",
+                "diff", "--cached", "--no-ext-diff", "--no-color", base_sha,
+            ],
+            env=env, capture_output=True,
+        )
+        if diff_r.returncode != 0:
+            sys.stderr.write(diff_r.stderr.decode("utf-8", "replace"))
+            sys.exit(1)
+        if diff_r.stdout:
+            patches.append({
+                "repo": rel,
+                "filename": filename,
+                "diff_b64": base64.b64encode(diff_r.stdout).decode("ascii"),
+            })
+    finally:
+        shutil.rmtree(tmp_idx_dir, ignore_errors=True)
+
+print(json.dumps({"repos_found": len(repos), "patches": patches}))
+'''
+
+
+def cmd_export_patch(args: List[str], mode_flag: str) -> None:
+    out_dir = ""
+    name_arg = ""
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--out":
+            if i + 1 >= len(args):
+                die("--out requires an output directory path")
+            out_dir = args[i + 1]
+            i += 2
+        elif arg.startswith("--out="):
+            out_dir = arg[len("--out="):]
+            i += 1
+        elif arg == "--name":
+            if i + 1 >= len(args):
+                die("--name requires an instance name")
+            name_arg = args[i + 1]
+            i += 2
+        elif arg.startswith("--name="):
+            name_arg = arg[len("--name="):]
+            i += 1
+        elif arg in ("-h", "--help"):
+            usage()
+            sys.exit(0)
+        else:
+            die(f"Unknown option for export-patch: {arg}")
+
+    check_lima_version()
+    if name_arg:
+        validate_name(name_arg)
+        guard_not_base(name_arg)
+        inst = name_arg
+        status = lima_instance_status(inst)
+        if status is None:
+            die(f"Sandbox '{inst}' does not exist")
+        if status != "Running":
+            die(f"Sandbox '{inst}' is not Running (status: {status}). Start or enter it first (e.g. 'sbox --strict ensure').")
+    else:
+        _, project_root, _ = compute_cwd_context()
+        inst, mode, status = resolve_existing_project_vm(project_root, mode_flag)
+        if mode != "strict":
+            die(f"export-patch requires a --strict sandbox (found {mode}: {inst})")
+        if status != "Running":
+            die(f"Sandbox '{inst}' is not Running (status: {status}). Start or enter it first (e.g. 'sbox --strict ensure').")
+
+    state_root = get_state_root()
+    if not out_dir:
+        out_dir = os.path.join(state_root, inst, "patches")
+    elif os.path.exists(out_dir) and not os.path.isdir(out_dir):
+        die(f"export-patch --out must be a directory path (existing non-directory: {out_dir})")
+
+    r = subprocess.run(
+        ["limactl", "shell", "--tty=false", inst, "--", "python3", "-c", EXPORT_PATCH_GUEST_PY],
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode != 0:
+        if r.stderr:
+            sys.stderr.write(r.stderr)
+        die(f"Failed to export diff from sandbox '{inst}'")
+
+    try:
+        data = json.loads(r.stdout)
+    except Exception as exc:
+        die(f"Failed to parse exported patch payload: {exc}")
+        return
+    if not isinstance(data, dict):
+        die("Malformed exported patch payload")
+
+    repos_found = int(data.get("repos_found") or 0)
+    patches = data.get("patches") or []
+    if repos_found <= 0:
+        die("No git repositories found under /workspace-rw")
+    if not patches:
+        die("No changes found in any repository under /workspace-rw (empty diff)")
+
+    tmp_stage = tempfile.mkdtemp(prefix="agent-sandbox-patches.")
+    try:
+        seen_names: Set[str] = set()
+        staged_files: List[str] = []
+        for item in patches:
+            if not isinstance(item, dict):
+                die("Malformed patch entry in exported payload")
+            fname = item.get("filename", "")
+            b64 = item.get("diff_b64", "")
+            if not isinstance(fname, str) or not PATCH_NAME_RE.fullmatch(fname) or ".." in fname:
+                die(f"Unsafe patch filename rejected: {fname!r}")
+            if fname in seen_names:
+                die(f"Duplicate patch filename collision: {fname}")
+            seen_names.add(fname)
+            raw = base64.b64decode(b64.encode("ascii"))
+            out_p = os.path.join(tmp_stage, fname)
+            with open(out_p, "wb") as out_f:
+                out_f.write(raw)
+            staged_files.append(fname)
+
+        for fname in staged_files:
+            validate_patch_file(os.path.join(tmp_stage, fname))
+
+        os.makedirs(out_dir, exist_ok=True)
+        if not args or out_dir == os.path.join(state_root, inst, "patches"):
+            os.makedirs(state_root, exist_ok=True)
+            os.chmod(state_root, 0o700)
+            inst_dir = os.path.join(state_root, inst)
+            if os.path.isdir(inst_dir):
+                os.chmod(inst_dir, 0o700)
+            os.chmod(out_dir, 0o700)
+
+        for fname in staged_files:
+            shutil.move(os.path.join(tmp_stage, fname), os.path.join(out_dir, fname))
+
+        sys.stdout.write(f"Validated {len(staged_files)} patch file(s) exported to: {out_dir}\n")
+        for fname in staged_files:
+            sys.stdout.write(f"  - {os.path.join(out_dir, fname)}\n")
+    finally:
+        shutil.rmtree(tmp_stage, ignore_errors=True)
+
+
+# --- S-7 Unified Deterministic Bootstrap Script Generator ---
+BOOTSTRAP_TEMPLATE = '''#!/usr/bin/env python3
+"""Deterministic, self-contained Lima sandbox bootstrap script (macOS Apple Silicon + Lima >= __MIN_LIMA__)."""
+from __future__ import annotations
+
+import datetime
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from typing import Dict, List, Optional, Sequence
+
+DEFAULT_STRICT = __DEFAULT_STRICT__
+DEFAULT_CPUS = __DEFAULT_CPUS__
+DEFAULT_MEMORY = __DEFAULT_MEMORY__
+DEFAULT_DISK = __DEFAULT_DISK__
+DEFAULT_INSTANCE_NAME = __DEFAULT_NAME__
+DEFAULT_WORKSPACES: List[str] = __DEFAULT_WORKSPACES__
+MIN_LIMA_VERSION = __MIN_LIMA_REPR__
+
+LIMA_YAML_CONTENT = __LIMA_YAML_REPR__
+CONTRACT_MD_CONTENT = __CONTRACT_MD_REPR__
+
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}\\Z")
+BASE_NAMES = ("sbox-base", "sbox-base-clean", "sbox-base-new")
+SENSITIVE_EXACT_PATHS = frozenset({
+    "/", "/volumes", "/opt", "/private", "/var", "/private/var", "/tmp", "/private/tmp",
+})
+SENSITIVE_PREFIX_PATHS = (
+    "/system", "/library", "/applications", "/usr", "/bin", "/sbin", "/etc",
+    "/private/etc", "/var/db", "/private/var/db", "/var/root", "/private/var/root",
+)
+SENSITIVE_HOME_DOTDIRS = (
+    ".ssh", ".aws", ".gnupg", ".config", ".lima", ".local", ".claude", ".codex",
+    ".gemini", ".kube", ".docker", ".gcloud", ".azure", ".terraform.d",
+    ".password-store", ".1password", ".orbstack", ".colima",
+)
+
+STRICT_STAGE_GUEST_SH = __STRICT_STAGE_SH_REPR__
+CONTRACT_INJECT_SH = __CONTRACT_INJECT_SH_REPR__
+
+
+def die(msg: str) -> None:
+    sys.stderr.write(f"ERROR: {msg}\\n")
+    sys.exit(1)
+
+
+def canonicalize_dir(target: str) -> str:
+    if "\\n" in target or "\\r" in target or "\\x00" in target:
+        die("Workspace path must not contain newlines")
+    if not os.path.exists(target):
+        die(f"Directory does not exist: {target}")
+    if not os.path.isdir(target):
+        die(f"Path is not a directory: {target}")
+    p = os.path.realpath(target)
+    if sys.platform == "darwin":
+        try:
+            import fcntl
+
+            fd = os.open(p, os.O_RDONLY)
+            try:
+                buf = fcntl.fcntl(fd, 50, b"\\x00" * 4096)
+                resolved = buf.split(b"\\x00", 1)[0].decode("utf-8", "surrogateescape")
+                if resolved:
+                    p = resolved
+            finally:
+                os.close(fd)
+        except Exception:
+            pass
+    return p
+
+
+def _matches_prefix(low_path: str, prefix: str) -> bool:
+    return low_path == prefix or low_path.startswith(prefix + "/")
+
+
+def validate_workspace(ws_real: str) -> None:
+    if ":" in ws_real or "," in ws_real:
+        die(f"Workspace path must not contain ':' or ',': {ws_real}")
+    home_real = canonicalize_dir(os.path.expanduser("~"))
+    ws_low = ws_real.lower()
+    home_low = home_real.lower()
+    if ws_low in SENSITIVE_EXACT_PATHS or any(_matches_prefix(ws_low, p) for p in SENSITIVE_PREFIX_PATHS):
+        die(f"Refusing to mount sensitive system path: {ws_real}")
+    if ws_low == home_low:
+        die(f"Refusing to mount HOME directory directly: {ws_real}")
+    if home_low.startswith(ws_low + "/"):
+        die(f"Refusing to mount ancestor of HOME directory: {ws_real}")
+    if _matches_prefix(ws_low, f"{home_low}/library"):
+        die(f"Refusing to mount sensitive user Library directory: {ws_real}")
+    for sens in SENSITIVE_HOME_DOTDIRS:
+        if _matches_prefix(ws_low, f"{home_low}/{sens}"):
+            die(f"Refusing to mount sensitive credential/config directory: {ws_real}")
+
+
+def validate_name(name: str) -> None:
+    if not NAME_RE.fullmatch(name):
+        die(f"Invalid instance name '{name}' (must match ^[a-z0-9][a-z0-9-]{{0,31}}$)")
+
+
+def guard_not_base(inst: str) -> None:
+    if not inst or inst in BASE_NAMES:
+        die(f"Internal guard: refusing operation on '{inst}'")
+
+
+def validate_unique_basenames(workspaces: Sequence[str]) -> None:
+    seen = set()
+    for ws in workspaces:
+        base = os.path.basename(ws)
+        if base in seen:
+            die(f"Duplicate workspace basename '{base}' in --strict mode")
+        seen.add(base)
+
+
+def compute_instance_name(primary: str, strict: bool) -> str:
+    base = os.path.basename(primary)
+    slug = re.sub(r"[^a-z0-9]+", "-", base.lower()).strip("-")[:14].rstrip("-") or "proj"
+    hash8 = hashlib.sha256(primary.encode("utf-8")).hexdigest()[:8]
+    name = f"sbox-{slug}-{hash8}-s" if strict else f"sbox-{slug}-{hash8}"
+    guard_not_base(name)
+    return name
+
+
+def check_lima_version() -> None:
+    if not shutil.which("limactl"):
+        die(f"limactl not found. Install Lima >= {MIN_LIMA_VERSION} via: brew install lima")
+    r = subprocess.run(["limactl", "--version"], capture_output=True, text=True)
+    raw = (r.stdout or r.stderr or "").strip()
+    m = re.search(r"([0-9]+\\.[0-9]+\\.[0-9]+)", raw)
+    if not m:
+        die(f"Unable to parse limactl version from: {raw}")
+    ver = m.group(1)
+    if tuple(int(x) for x in ver.split(".")) < tuple(int(x) for x in MIN_LIMA_VERSION.split(".")):
+        die(f"Lima >= {MIN_LIMA_VERSION} required (found {ver}). Run: brew upgrade lima")
+
+
+def write_atomic(path: str, content: str, mode: int) -> None:
+    parent = os.path.dirname(path) or "."
+    os.makedirs(parent, exist_ok=True)
+    old_umask = os.umask(0o077)
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix=f".{os.path.basename(path)}.", dir=parent)
+    finally:
+        os.umask(old_umask)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as f:
+            f.write(content)
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def usage() -> None:
+    sys.stdout.write(
+        f"""Usage: {os.path.basename(sys.argv[0])} [options]
   --workspace <dir>   Project directory to mount (repeatable; defaults to current directory)
   --name <name>       Lima instance name (optional; auto-derived from workspace)
   --strict            Read-only host mount + internal /workspace-rw copy
-  --cpus <n>          vCPUs (default: ${default_cpus})
-  --memory <gib>      Memory in GiB (default: ${default_memory})
-  --disk <gib>        Disk size in GiB (default: ${default_disk})
+  --cpus <n>          vCPUs (default: {DEFAULT_CPUS})
+  --memory <gib>      Memory in GiB (default: {DEFAULT_MEMORY})
+  --disk <gib>        Disk size in GiB (default: {DEFAULT_DISK})
   -h, --help          Show this help
-USAGE_EOF
-}
+"""
+    )
 
-EOF
-  cat <<'EOF'
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --workspace) [[ $# -ge 2 ]] || die "--workspace requires a directory"; WORKSPACES+=("$2"); shift 2 ;;
-    --name) [[ $# -ge 2 ]] || die "--name requires a value"; INSTANCE_NAME="$2"; shift 2 ;;
-    --strict) STRICT_MODE=1; shift ;;
-    --cpus) [[ $# -ge 2 ]] || die "--cpus requires a value"; VM_CPUS="$2"; shift 2 ;;
-    --memory) [[ $# -ge 2 ]] || die "--memory requires a value"; VM_MEMORY="${2%GiB}"; shift 2 ;;
-    --disk) [[ $# -ge 2 ]] || die "--disk requires a value"; VM_DISK="${2%GiB}"; shift 2 ;;
-    -h|--help) usage; exit 0 ;;
-    *) die "Unknown option: $1" ;;
-  esac
-done
 
-if [[ ${#WORKSPACES[@]} -eq 0 ]]; then
-  WORKSPACES+=("$(pwd -P)")
-fi
+def main() -> None:
+    strict = DEFAULT_STRICT
+    cpus = DEFAULT_CPUS
+    memory = DEFAULT_MEMORY
+    disk = DEFAULT_DISK
+    instance_name = DEFAULT_INSTANCE_NAME
+    cli_workspaces: List[str] = []
 
-RESOLVED_WORKSPACES=()
-for ws in "${WORKSPACES[@]}"; do
-  ws_real="$(canonicalize_dir "$ws")"
-  validate_workspace "$ws_real"
-  RESOLVED_WORKSPACES+=("$ws_real")
-done
+    args = sys.argv[1:]
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--workspace":
+            if i + 1 >= len(args):
+                die("--workspace requires a directory")
+            cli_workspaces.append(args[i + 1])
+            i += 2
+        elif arg == "--name":
+            if i + 1 >= len(args):
+                die("--name requires a value")
+            instance_name = args[i + 1]
+            i += 2
+        elif arg == "--strict":
+            strict = True
+            i += 1
+        elif arg == "--cpus":
+            if i + 1 >= len(args):
+                die("--cpus requires a value")
+            cpus = args[i + 1]
+            i += 2
+        elif arg == "--memory":
+            if i + 1 >= len(args):
+                die("--memory requires a value")
+            memory = args[i + 1][:-3] if args[i + 1].endswith("GiB") else args[i + 1]
+            i += 2
+        elif arg == "--disk":
+            if i + 1 >= len(args):
+                die("--disk requires a value")
+            disk = args[i + 1][:-3] if args[i + 1].endswith("GiB") else args[i + 1]
+            i += 2
+        elif arg in ("-h", "--help"):
+            usage()
+            sys.exit(0)
+        else:
+            die(f"Unknown option: {arg}")
 
-if [[ -z "$INSTANCE_NAME" ]]; then
-  primary="${RESOLVED_WORKSPACES[0]}"
-  slug="$(basename "$primary" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//' | cut -c1-14)"
-  slug="${slug:-ws}"
-  hash8="$(printf '%s' "$primary" | shasum -a 256 | awk '{print substr($1,1,8)}')"
-  if [[ "$STRICT_MODE" -eq 1 ]]; then
-    INSTANCE_NAME="sbox-${slug}-${hash8}-s"
-  else
-    INSTANCE_NAME="sbox-${slug}-${hash8}"
-  fi
-fi
+    if not re.fullmatch(r"[1-9][0-9]*", cpus):
+        die(f"Invalid --cpus: {cpus}")
+    if not re.fullmatch(r"[1-9][0-9]*(?:\\.[0-9]+)?", memory):
+        die(f"Invalid --memory: {memory}")
+    if not re.fullmatch(r"[1-9][0-9]*(?:\\.[0-9]+)?", disk):
+        die(f"Invalid --disk: {disk}")
 
-validate_name "$INSTANCE_NAME"
+    workspaces = cli_workspaces if cli_workspaces else (list(DEFAULT_WORKSPACES) if DEFAULT_WORKSPACES else [os.getcwd()])
+    resolved_workspaces: List[str] = []
+    for ws in workspaces:
+        ws_real = canonicalize_dir(ws)
+        validate_workspace(ws_real)
+        resolved_workspaces.append(ws_real)
 
-command -v limactl >/dev/null 2>&1 || die "limactl not found. Install via: brew install lima"
-LIMA_VER="$(limactl --version | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n1 || true)"
-[[ -n "$LIMA_VER" ]] || die "Unable to parse limactl version"
-version_ge "$LIMA_VER" "$MIN_LIMA_VERSION" || die "Lima >= ${MIN_LIMA_VERSION} required (found ${LIMA_VER})"
+    if strict:
+        validate_unique_basenames(resolved_workspaces)
 
-STATE_DIR="${AGENT_SANDBOX_STATE_ROOT:-$HOME/.local/state/agent-sandbox}/${INSTANCE_NAME}"
-mkdir -p "$STATE_DIR"
-chmod 0700 "$STATE_DIR"
+    if not instance_name:
+        instance_name = compute_instance_name(resolved_workspaces[0], strict)
+    validate_name(instance_name)
+    guard_not_base(instance_name)
 
-LIMA_CONFIG="$STATE_DIR/lima.yaml"
-cat <<'LIMA_YAML_EOF' > "$LIMA_CONFIG"
-EOF
-  cat "$LIMA_YAML"
-  cat <<'EOF'
-LIMA_YAML_EOF
-chmod 0600 "$LIMA_CONFIG"
+    check_lima_version()
 
-MOUNT_ARGS=()
-for ws in "${RESOLVED_WORKSPACES[@]}"; do
-  if [[ "$STRICT_MODE" -eq 1 ]]; then
-    MOUNT_ARGS+=(--mount-only "$ws")
-  else
-    MOUNT_ARGS+=(--mount-only "${ws}:w")
-  fi
-done
+    state_root = os.environ.get("AGENT_SANDBOX_STATE_ROOT") or os.path.expanduser("~/.local/state/agent-sandbox")
+    state_dir = os.path.join(state_root, instance_name)
+    os.makedirs(state_root, exist_ok=True)
+    os.chmod(state_root, 0o700)
+    os.makedirs(state_dir, exist_ok=True)
+    os.chmod(state_dir, 0o700)
 
-if limactl list --json 2>/dev/null | grep -Fq "\"name\":\"${INSTANCE_NAME}\""; then
-  echo "Lima instance '${INSTANCE_NAME}' already exists; ensuring it is started..."
-  limactl start --tty=false "$INSTANCE_NAME"
-else
-  echo "Creating Lima sandbox '${INSTANCE_NAME}' (strict=${STRICT_MODE})..."
-  limactl create \
-    --tty=false \
-    --name "$INSTANCE_NAME" \
-    --cpus "$VM_CPUS" \
-    --memory "$VM_MEMORY" \
-    --disk "$VM_DISK" \
-    "${MOUNT_ARGS[@]}" \
-    "$LIMA_CONFIG"
-  limactl start --tty=false "$INSTANCE_NAME"
-fi
+    lima_config = os.path.join(state_dir, "lima.yaml")
+    write_atomic(lima_config, LIMA_YAML_CONTENT, 0o600)
 
-if [[ -f "${LIMA_HOME:-$HOME/.lima}/${INSTANCE_NAME}/ssh.config" ]]; then
-  ssh -F "${LIMA_HOME:-$HOME/.lima}/${INSTANCE_NAME}/ssh.config" -O exit "lima-${INSTANCE_NAME}" >/dev/null 2>&1 || true
-fi
+    mount_args: List[str] = []
+    for ws in resolved_workspaces:
+        mount_args.extend(["--mount-only", ws if strict else f"{ws}:w"])
 
-CONTRACT_CONTENT="$(cat <<'CONTRACT_EOF'
-EOF
-  cat "$CONTRACT_MD"
-  cat <<'EOF'
-CONTRACT_EOF
-)"
+    r_list = subprocess.run(["limactl", "list", "--json"], capture_output=True, text=True)
+    exists = False
+    for line in r_list.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+            if isinstance(obj, dict) and (obj.get("name") or obj.get("Name")) == instance_name:
+                exists = True
+                break
+        except Exception:
+            pass
 
-limactl shell "$INSTANCE_NAME" -- bash -euo pipefail -c '
-  mkdir -p "$HOME/.claude" "$HOME/.codex" "$HOME/.gemini"
-  for target in "$HOME/.claude/CLAUDE.md" "$HOME/.codex/AGENTS.md" "$HOME/.gemini/GEMINI.md"; do
-    [[ -f "$target" ]] && chmod 0644 "$target"
-    printf "%s\n" "$1" > "$target"
-    chmod 0444 "$target"
-  done
-' _ "$CONTRACT_CONTENT"
+    if exists:
+        sys.stdout.write(f"Lima instance '{instance_name}' already exists; ensuring it is started...\\n")
+        subprocess.run(["limactl", "start", "--tty=false", instance_name], check=True)
+    else:
+        sys.stdout.write(f"Creating Lima sandbox '{instance_name}' (strict={int(strict)})...\\n")
+        subprocess.run(
+            [
+                "limactl", "create", "--tty=false", "--name", instance_name,
+                "--cpus", cpus, "--memory", memory, "--disk", disk,
+                *mount_args, lima_config,
+            ],
+            check=True,
+        )
+        subprocess.run(["limactl", "start", "--tty=false", instance_name], check=True)
 
-if [[ "$STRICT_MODE" -eq 1 ]]; then
-  echo "Initializing isolated writable copy in /workspace-rw (--strict mode)..."
-  for ws in "${RESOLVED_WORKSPACES[@]}"; do
-    base_name="$(basename "$ws")"
-    limactl shell "$INSTANCE_NAME" -- bash -euo pipefail -c '
-      src="$1"
-      dst="/workspace-rw/$2"
-      sudo mkdir -p /workspace-rw
-      sudo chown "$(id -u):$(id -g)" /workspace-rw
-      rm -rf "$dst"
-      cp -a "$src" "$dst"
-      find "$dst" \( -type d -o -type l \) -name hooks -path "*/.git/hooks" -exec rm -rf {} + 2>/dev/null || true
-      find "$dst" \( -type f -o -type l \) -name .git -exec rm -f {} + 2>/dev/null || true
-      find "$dst" -type d -name .git -exec git --git-dir={} config core.hooksPath /dev/null \; 2>/dev/null || true
-      find "$dst" -type d -name .git -exec git --git-dir={} config core.fsmonitor false \; 2>/dev/null || true
-    ' _ "$ws" "$base_name"
-  done
-fi
+    lima_home = os.environ.get("LIMA_HOME") or os.path.expanduser("~/.lima")
+    ssh_cfg = os.path.join(lima_home, instance_name, "ssh.config")
+    if os.path.isfile(ssh_cfg):
+        subprocess.run(["ssh", "-F", ssh_cfg, "-O", "exit", f"lima-{instance_name}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-echo "Sandbox '${INSTANCE_NAME}' is ready."
-echo "Enter with: limactl shell ${INSTANCE_NAME}"
-EOF
-}
+    subprocess.run(
+        ["limactl", "shell", "--tty=false", instance_name, "--", "bash", "-euo", "pipefail", "-c", CONTRACT_INJECT_SH, "_", CONTRACT_MD_CONTENT],
+        check=True,
+    )
 
-cmd_export_script() {
-  local out_path=""
-  local print_script=0
-  local strict=0
-  local cpus="4"
-  local memory="8"
-  local disk="60"
+    if strict:
+        sys.stdout.write("Initializing isolated writable copy in /workspace-rw (--strict mode)...\\n")
+        for ws in resolved_workspaces:
+            subprocess.run(
+                ["limactl", "shell", "--tty=false", instance_name, "--", "bash", "-euo", "pipefail", "-c", STRICT_STAGE_GUEST_SH, "_", ws, os.path.basename(ws)],
+                check=True,
+            )
 
-  [[ "$MODE_FLAG" == "strict" ]] && strict=1
+    inst_meta_dir = os.path.join(state_root, "instances")
+    os.makedirs(inst_meta_dir, exist_ok=True)
+    os.chmod(inst_meta_dir, 0o700)
+    meta_payload = json.dumps(
+        {
+            "instance": instance_name,
+            "workspace": resolved_workspaces[0],
+            "mode": "strict" if strict else "vm-dev",
+            "created_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        },
+        indent=2,
+    ) + "\\n"
+    write_atomic(os.path.join(inst_meta_dir, f"{instance_name}.meta"), meta_payload, 0o600)
 
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      --out) [[ $# -ge 2 ]] || die "--out requires a file path"; out_path="$2"; shift 2 ;;
-      --out=*) out_path="${1#--out=}"; shift ;;
-      --print-script) print_script=1; shift ;;
-      --strict) strict=1; shift ;;
-      --cpus) [[ $# -ge 2 ]] || die "--cpus requires a value"; cpus="$2"; shift 2 ;;
-      --memory) [[ $# -ge 2 ]] || die "--memory requires a value"; memory="${2%GiB}"; shift 2 ;;
-      --disk) [[ $# -ge 2 ]] || die "--disk requires a value"; disk="${2%GiB}"; shift 2 ;;
-      -h|--help) usage; exit 0 ;;
-      *) die "Unknown option for export-script: $1" ;;
-    esac
-  done
+    sys.stdout.write(f"Sandbox '{instance_name}' is ready.\\n")
+    sys.stdout.write(f"Enter with: limactl shell {instance_name}\\n")
 
-  [[ "$cpus" =~ ^[1-9][0-9]*$ ]] || die "Invalid --cpus: $cpus"
-  [[ "$memory" =~ ^[1-9][0-9]*(\.[0-9]+)?$ ]] || die "Invalid --memory: $memory"
-  [[ "$disk" =~ ^[1-9][0-9]*(\.[0-9]+)?$ ]] || die "Invalid --disk: $disk"
 
-  resolve_skill_dir
-  [[ -f "$LIMA_YAML" ]] || die "Missing audited template: $LIMA_YAML"
-  [[ -f "$CONTRACT_MD" ]] || die "Missing escalation contract: $CONTRACT_MD"
+if __name__ == "__main__":
+    main()
+'''
 
-  if [[ "$print_script" -eq 1 ]]; then
-    emit_portable_script "$strict" "$cpus" "$memory" "$disk"
+
+def render_bootstrap_script(
+    *,
+    strict: bool,
+    cpus: str,
+    memory: str,
+    disk: str,
+    name: str,
+    workspaces: Sequence[str],
+    lima_yaml: Path,
+    contract_md: Path,
+) -> str:
+    lima_yaml_content = lima_yaml.read_text(encoding="utf-8")
+    contract_md_content = contract_md.read_text(encoding="utf-8")
+    out = BOOTSTRAP_TEMPLATE
+    replacements = {
+        "__MIN_LIMA__": MIN_LIMA_VERSION,
+        "__MIN_LIMA_REPR__": repr(MIN_LIMA_VERSION),
+        "__DEFAULT_STRICT__": repr(bool(strict)),
+        "__DEFAULT_CPUS__": repr(cpus),
+        "__DEFAULT_MEMORY__": repr(memory),
+        "__DEFAULT_DISK__": repr(disk),
+        "__DEFAULT_NAME__": repr(name),
+        "__DEFAULT_WORKSPACES__": repr(list(workspaces)),
+        "__LIMA_YAML_REPR__": repr(lima_yaml_content),
+        "__CONTRACT_MD_REPR__": repr(contract_md_content),
+        "__STRICT_STAGE_SH_REPR__": repr(STRICT_STAGE_GUEST_SH),
+        "__CONTRACT_INJECT_SH_REPR__": repr(CONTRACT_INJECT_SH),
+    }
+    for k, v in replacements.items():
+        out = out.replace(k, v)
+    return out
+
+
+def _resolve_nonexistent_path_real(out_path: str) -> str:
+    abs_p = os.path.abspath(out_path)
+    probe = os.path.dirname(abs_p)
+    suffix = "/" + os.path.basename(abs_p)
+    while not os.path.isdir(probe) and probe != "/" and probe != ".":
+        suffix = "/" + os.path.basename(probe) + suffix
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    if os.path.isdir(probe):
+        return canonicalize_dir(probe) + suffix
+    return abs_p
+
+
+def validate_out_path_safe(out_path: str, forbidden_roots: Sequence[str]) -> None:
+    if os.path.islink(out_path):
+        die(f"Refusing to write bootstrap script through symlink: {out_path}")
+    out_real = _resolve_nonexistent_path_real(out_path)
+    for root in forbidden_roots:
+        if out_real == root or out_real.startswith(root + "/"):
+            die(f"Refusing to write bootstrap script inside workspace/CWD ({root}). Choose a host path outside the workspace.")
+
+
+def _parse_bootstrap_options(
+    args: List[str],
+    mode_flag: str,
+    *,
+    default_name: str,
+    allow_artifact_only: bool,
+) -> Dict[str, object]:
+    workspaces: List[str] = []
+    name = default_name
+    strict = mode_flag == "strict"
+    cpus = "4"
+    memory = "8"
+    disk = "60"
+    out_path = ""
+    artifact_only = False
+    print_script = False
+
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--workspace":
+            if i + 1 >= len(args):
+                die("--workspace requires a directory argument")
+            workspaces.append(args[i + 1])
+            i += 2
+        elif arg == "--name":
+            if i + 1 >= len(args):
+                die("--name requires an argument")
+            name = args[i + 1]
+            i += 2
+        elif arg == "--strict":
+            strict = True
+            i += 1
+        elif arg == "--cpus":
+            if i + 1 >= len(args):
+                die("--cpus requires an argument")
+            cpus = args[i + 1]
+            i += 2
+        elif arg == "--memory":
+            if i + 1 >= len(args):
+                die("--memory requires an argument")
+            memory = args[i + 1][:-3] if args[i + 1].endswith("GiB") else args[i + 1]
+            i += 2
+        elif arg == "--disk":
+            if i + 1 >= len(args):
+                die("--disk requires an argument")
+            disk = args[i + 1][:-3] if args[i + 1].endswith("GiB") else args[i + 1]
+            i += 2
+        elif arg == "--out":
+            if i + 1 >= len(args):
+                die("--out requires a file path")
+            out_path = args[i + 1]
+            i += 2
+        elif arg.startswith("--out="):
+            out_path = arg[len("--out="):]
+            i += 1
+        elif arg == "--print-script":
+            print_script = True
+            i += 1
+        elif allow_artifact_only and arg == "--artifact-only":
+            artifact_only = True
+            i += 1
+        elif arg in ("-h", "--help"):
+            usage()
+            sys.exit(0)
+        else:
+            die(f"Unknown option: {arg}")
+
+    if not re.fullmatch(r"[1-9][0-9]*", cpus):
+        die(f"Invalid --cpus: {cpus}")
+    if not re.fullmatch(r"[1-9][0-9]*(?:\.[0-9]+)?", memory):
+        die(f"Invalid --memory: {memory} (use GiB number, e.g. 8)")
+    if not re.fullmatch(r"[1-9][0-9]*(?:\.[0-9]+)?", disk):
+        die(f"Invalid --disk: {disk} (use GiB number, e.g. 60)")
+
+    return {
+        "workspaces": workspaces,
+        "name": name,
+        "strict": strict,
+        "cpus": cpus,
+        "memory": memory,
+        "disk": disk,
+        "out_path": out_path,
+        "artifact_only": artifact_only,
+        "print_script": print_script,
+    }
+
+
+def cmd_export_script(args: List[str], mode_flag: str) -> None:
+    opts = _parse_bootstrap_options(args, mode_flag, default_name="", allow_artifact_only=False)
+    strict = bool(opts["strict"])
+    name = str(opts["name"])
+    cpus = str(opts["cpus"])
+    memory = str(opts["memory"])
+    disk = str(opts["disk"])
+    out_path = str(opts["out_path"])
+    print_script = bool(opts["print_script"])
+    raw_workspaces: List[str] = list(opts["workspaces"])  # type: ignore[arg-type]
+
+    if name:
+        validate_name(name)
+        guard_not_base(name)
+
+    resolved_workspaces: List[str] = []
+    for ws in raw_workspaces:
+        ws_real = canonicalize_dir(ws)
+        validate_workspace(ws_real)
+        resolved_workspaces.append(ws_real)
+    if strict and resolved_workspaces:
+        validate_unique_basenames(resolved_workspaces)
+
+    skill_dir = resolve_skill_dir()
+    lima_yaml = skill_dir / "assets" / "lima-dev.yaml"
+    contract_md = skill_dir / "references" / "escalation-contract.md"
+    if not lima_yaml.is_file():
+        die(f"Missing audited template: {lima_yaml}")
+    if not contract_md.is_file():
+        die(f"Missing escalation contract: {contract_md}")
+
+    script_text = render_bootstrap_script(
+        strict=strict,
+        cpus=cpus,
+        memory=memory,
+        disk=disk,
+        name=name,
+        workspaces=resolved_workspaces,
+        lima_yaml=lima_yaml,
+        contract_md=contract_md,
+    )
+
+    if print_script:
+        sys.stdout.write(script_text)
+        return
+
+    state_root = get_state_root()
+    if not out_path:
+        os.makedirs(state_root, exist_ok=True)
+        os.chmod(state_root, 0o700)
+        out_path = os.path.join(state_root, "sbox-bootstrap.py")
+        validate_out_path_safe(out_path, resolved_workspaces)
+    else:
+        cwd_real = canonicalize_dir(os.getcwd())
+        proj_real = find_git_root_safe(cwd_real)
+        validate_out_path_safe(out_path, [*resolved_workspaces, cwd_real, proj_real])
+        parent = os.path.dirname(out_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+
+    write_atomic(out_path, script_text, mode=0o700, dir_mode=None)
+    sys.stdout.write(f"Exported self-contained bootstrap script: {out_path}\n")
+    sys.stdout.write(f"  {out_path} [--workspace <dir>] [--strict]\n")
+
+
+def cmd_create(args: List[str], mode_flag: str) -> None:
+    opts = _parse_bootstrap_options(args, mode_flag, default_name="agent-dev", allow_artifact_only=True)
+    strict = bool(opts["strict"])
+    name = str(opts["name"])
+    cpus = str(opts["cpus"])
+    memory = str(opts["memory"])
+    disk = str(opts["disk"])
+    out_path = str(opts["out_path"])
+    artifact_only = bool(opts["artifact_only"])
+    print_script = bool(opts["print_script"])
+    raw_workspaces: List[str] = list(opts["workspaces"])  # type: ignore[arg-type]
+
+    if not raw_workspaces:
+        die("At least one --workspace <dir> is required")
+    validate_name(name)
+    guard_not_base(name)
+
+    resolved_workspaces: List[str] = []
+    for ws in raw_workspaces:
+        ws_real = canonicalize_dir(ws)
+        validate_workspace(ws_real)
+        resolved_workspaces.append(ws_real)
+    if strict:
+        validate_unique_basenames(resolved_workspaces)
+
+    skill_dir = resolve_skill_dir()
+    lima_yaml = skill_dir / "assets" / "lima-dev.yaml"
+    contract_md = skill_dir / "references" / "escalation-contract.md"
+    if not lima_yaml.is_file():
+        die(f"Missing audited template: {lima_yaml}")
+    if not contract_md.is_file():
+        die(f"Missing escalation contract: {contract_md}")
+
+    script_text = render_bootstrap_script(
+        strict=strict,
+        cpus=cpus,
+        memory=memory,
+        disk=disk,
+        name=name,
+        workspaces=resolved_workspaces,
+        lima_yaml=lima_yaml,
+        contract_md=contract_md,
+    )
+
+    if print_script:
+        sys.stdout.write(script_text)
+        return
+
+    state_root = get_state_root()
+    if not out_path:
+        out_path = os.path.join(state_root, name, "run-bootstrap.py")
+        validate_out_path_safe(out_path, resolved_workspaces)
+        os.makedirs(state_root, exist_ok=True)
+        os.chmod(state_root, 0o700)
+        inst_dir = os.path.join(state_root, name)
+        os.makedirs(inst_dir, exist_ok=True)
+        os.chmod(inst_dir, 0o700)
+    else:
+        cwd_real = canonicalize_dir(os.getcwd())
+        proj_real = find_git_root_safe(cwd_real)
+        validate_out_path_safe(out_path, [*resolved_workspaces, cwd_real, proj_real])
+        parent = os.path.dirname(out_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+
+    write_atomic(out_path, script_text, mode=0o700, dir_mode=None)
+
+    sys.stdout.write(f"Generated deterministic bootstrap script: {out_path}\n")
+    sys.stdout.write(f"  Instance:   {name}\n")
+    sys.stdout.write(f"  Mode:       {'strict (read-only host mount)' if strict else 'vm-dev (rw workspace mount)'}\n")
+    sys.stdout.write(f"  Resources:  cpus={cpus} memory={memory}GiB disk={disk}GiB\n")
+    sys.stdout.write("  Workspaces:\n")
+    for ws_real in resolved_workspaces:
+        sys.stdout.write(f"    - {ws_real}\n")
+
+    if artifact_only:
+        sys.stdout.write(f"Artifact-only mode: review and run '{out_path}' when ready.\n")
+        return
+
+    check_lima_version()
+    _run_checked([out_path])
+    try:
+        verify_instance(
+            name,
+            expected_mounts=len(resolved_workspaces),
+            expected_mount_paths=resolved_workspaces,
+            strict=strict,
+            quiet=False,
+        )
+    except StepFailedError as exc:
+        die(exc.message)
+
+
+# --- dir-prefs, forget, and S-5 _gate ---
+def _is_under(path: str, parent: str) -> bool:
+    if path == parent:
+        return True
+    if parent == "/":
+        return path.startswith("/")
+    return path.startswith(parent + "/")
+
+
+def _lookup_pref(cwd_real: str, project_root: str, in_git_repo: bool) -> Tuple[str, str]:
+    prefs_file = os.path.join(get_state_root(), "dir-prefs")
+    if not is_owned_regular_file(prefs_file):
+        return "", ""
+
+    pref_mode = ""
+    pref_path = ""
+    best_len = -1
+    with open(prefs_file, "r", encoding="utf-8", errors="surrogateescape") as f:
+        for raw_line in f:
+            line = raw_line.rstrip("\r\n")
+            if not line or line.startswith("#") or "\t" not in line:
+                continue
+            p_mode, p_path = line.split("\t", 1)
+            if not p_path:
+                continue
+            if os.path.isdir(p_path):
+                p_path = canonicalize_dir(p_path)
+            if p_path != "/":
+                p_path = p_path.rstrip("/") or "/"
+
+            if p_mode == "host":
+                if cwd_real == p_path and len(p_path) >= best_len:
+                    best_len = len(p_path)
+                    pref_mode = "host"
+                    pref_path = p_path
+            elif p_mode in ("vm-dev", "strict"):
+                if _is_under(cwd_real, p_path):
+                    if in_git_repo and project_root != p_path and _is_under(project_root, p_path):
+                        continue
+                    if len(p_path) >= best_len:
+                        best_len = len(p_path)
+                        pref_mode = p_mode
+                        pref_path = p_path
+            else:
+                continue
+    return pref_mode, pref_path
+
+
+def _save_pref(mode: str, path: str) -> bool:
+    if "\n" in path or "\r" in path or "\t" in path:
+        return False
+    state_root = get_state_root()
+    prefs_file = os.path.join(state_root, "dir-prefs")
+    if os.path.islink(prefs_file):
+        return False
+    os.makedirs(state_root, exist_ok=True)
+    os.chmod(state_root, 0o700)
+
+    kept: List[str] = []
+    if is_owned_regular_file(prefs_file):
+        with open(prefs_file, "r", encoding="utf-8", errors="surrogateescape") as f:
+            for raw_line in f:
+                line = raw_line.rstrip("\r\n")
+                if not line:
+                    continue
+                if "\t" in line:
+                    _, existing_path = line.split("\t", 1)
+                    if os.path.isdir(existing_path):
+                        existing_path = canonicalize_dir(existing_path)
+                    if existing_path == path:
+                        continue
+                kept.append(line)
+
+    kept.append(f"{mode}\t{path}")
+    write_atomic(prefs_file, "\n".join(kept) + "\n", mode=0o600, dir_mode=0o700)
+    return True
+
+
+def cmd_forget(args: List[str]) -> None:
+    if args:
+        die("Usage: sbox forget")
+    pwd_canon = canonicalize_dir(os.getcwd())
+    project_root = find_git_root_safe(pwd_canon)
+    prefs_file = os.path.join(get_state_root(), "dir-prefs")
+
+    if os.path.islink(prefs_file) or not os.path.isfile(prefs_file):
+        sys.stdout.write(f"No saved preferences found ({prefs_file} does not exist).\n")
+        return
+
+    kept: List[str] = []
+    removed = 0
+    with open(prefs_file, "r", encoding="utf-8", errors="surrogateescape") as f:
+        for raw_line in f:
+            line = raw_line.rstrip("\r\n")
+            if "\t" in line:
+                mode, path = line.split("\t", 1)
+                path_cmp = canonicalize_dir(path) if os.path.isdir(path) else path
+                if path_cmp == pwd_canon or path_cmp == project_root:
+                    removed += 1
+                    sys.stdout.write(f"Removed preference ({mode}): {path}\n")
+                    continue
+            kept.append(line)
+
+    content = ("\n".join(kept) + "\n") if kept else ""
+    write_atomic(prefs_file, content, mode=0o600, dir_mode=0o700)
+    if removed == 0:
+        sys.stdout.write(f"No saved preferences matched '{pwd_canon}' or '{project_root}'.\n")
+
+
+def _print_gate_prompt(tool: str, project_root: str, home_real: str, in_git_repo: bool) -> None:
+    use_color = (not os.environ.get("NO_COLOR")) and sys.stderr.isatty()
+    c_rst = "\033[0m" if use_color else ""
+    c_bold = "\033[1m" if use_color else ""
+    c_dim = "\033[2m" if use_color else ""
+    c_cyan = "\033[36m" if use_color else ""
+    c_grn = "\033[32m" if use_color else ""
+    c_ylw = "\033[33m" if use_color else ""
+
+    disp_root = project_root
+    if disp_root.startswith(home_real + "/"):
+        disp_root = "~/" + disp_root[len(home_real) + 1:]
+
+    sys.stderr.write("\n")
+    sys.stderr.write(f"  {c_cyan}      .-------.{c_rst}\n")
+    sys.stderr.write(f"  {c_cyan}     /  .---.  \\{c_rst}     {c_bold}SANDBOX GATEWAY · {tool}{c_rst}\n")
+    sys.stderr.write(f"  {c_cyan}     |  |   |  |{c_rst}     {c_dim}──────────────────────────────────────{c_rst}\n")
+    sys.stderr.write(f"  {c_cyan}    ╭───────────╮{c_rst}    {c_dim}Workspace{c_rst} : {disp_root}\n")
+    sys.stderr.write(f"  {c_cyan}    │    .-.    │{c_rst}    {c_dim}FS Scope{c_rst}  : Workspace-only (virtiofs)\n")
+    sys.stderr.write(f"  {c_cyan}    │    | |    │{c_rst}    {c_dim}Secrets{c_rst}   : Zero host ~/.ssh / ~/.aws\n")
+    sys.stderr.write(f"  {c_cyan}    │    `-'    │{c_rst}    {c_dim}Network{c_rst}   : Host loopback & LAN blocked\n")
+    sys.stderr.write(f"  {c_cyan}    ╰───────────╯{c_rst}\n\n")
+
+    if not in_git_repo:
+        child_repos: List[str] = []
+        try:
+            for entry in sorted(os.listdir(project_root)):
+                if entry.startswith("."):
+                    continue
+                child = os.path.join(project_root, entry)
+                if os.path.isdir(child) and os.path.lexists(os.path.join(child, ".git")):
+                    child_repos.append(entry)
+        except OSError:
+            pass
+        if len(child_repos) >= 2:
+            sys.stderr.write(f"Note: {project_root} is a multi-repo parent containing {len(child_repos)} git repositories:\n")
+            for repo_name in child_repos:
+                sys.stderr.write(f"  - {repo_name}\n")
+
+    sys.stderr.write(f"  {c_bold}Launch {tool} inside isolated sandbox?{c_rst}\n")
+    sys.stderr.write(f"    {c_grn}[1]{c_rst} Yes, once (default)          {c_ylw}[3]{c_rst} No, host once\n")
+    sys.stderr.write(f"    {c_grn}[2]{c_rst} Yes, always for project      {c_ylw}[4]{c_rst} No, always host (this dir)\n\n")
+    sys.stderr.write("  Choice [1]: ")
+    sys.stderr.flush()
+
+
+def cmd_gate(args: List[str]) -> int:
+    has_choice = False
+    choice_val = ""
+    if len(args) == 1 and args[0]:
+        tool = args[0]
+    elif len(args) == 3 and args[0] and args[1] == "--choice":
+        tool = args[0]
+        has_choice = True
+        choice_val = args[2]
+    else:
+        die("Usage: sbox _gate <tool> [--choice <val>]")
+
+    is_tty = sys.stdin.isatty() and sys.stdout.isatty()
+    cwd_real = canonicalize_dir(os.getcwd())
+    home_real = canonicalize_dir(os.path.expanduser("~"))
+    project_root, in_git_repo = find_git_root_with_flag(cwd_real, home_real)
+
+    # Check sensitive path FIRST before both non-TTY and TTY dispatch
+    if is_sensitive_path(cwd_real, home_real):
+        if not is_tty and not has_choice:
+            sys.stderr.write(
+                f"agent-sandbox: refusing to run '{tool}' in sensitive path '{cwd_real}' "
+                f"in non-TTY mode (use 'command {tool}' explicitly).\n"
+            )
+            return 126
+        if not has_choice:
+            sys.stderr.write(f"Sandbox unavailable in sensitive path '{cwd_real}'.\n")
+            sys.stderr.write("  1) Cancel [default]\n")
+            sys.stderr.write(f"  2) Run {tool} unsandboxed on host once\n")
+            sys.stderr.write("Choice [1]: ")
+            sys.stderr.flush()
+            return 24
+        if choice_val == "2":
+            sys.stderr.write("[HOST — UNSANDBOXED]\n")
+            return 22
+        if choice_val in ("", "1"):
+            sys.stderr.write(f"agent-sandbox: cancelled (use 'command {tool}' to run on host directly).\n")
+            return 130
+        sys.stderr.write(f"agent-sandbox: invalid choice '{choice_val}'\n")
+        return 1
+
+    if not has_choice:
+        pref_mode, pref_path = _lookup_pref(cwd_real, project_root, in_git_repo)
+
+        if not is_tty:
+            if pref_mode == "vm-dev":
+                return 20
+            if pref_mode == "strict":
+                return 21
+            if pref_mode == "host":
+                return 22
+            sys.stderr.write(
+                f"agent-sandbox: no saved preference for '{cwd_real}' in non-TTY mode. "
+                f"Run interactively once, use sbox {tool}, or run 'command {tool}' explicitly.\n"
+            )
+            return 126
+
+        if pref_mode == "vm-dev":
+            sys.stderr.write(f"[SANDBOX vm-dev] {pref_path}\n")
+            return 20
+        if pref_mode == "strict":
+            sys.stderr.write(f"[SANDBOX strict] {pref_path}\n")
+            return 21
+        if pref_mode == "host":
+            sys.stderr.write("[HOST — UNSANDBOXED]\n")
+            return 22
+
+        _print_gate_prompt(tool, project_root, home_real, in_git_repo)
+        return 24
+
+    if choice_val in ("", "1"):
+        return 20
+    if choice_val == "2":
+        caller = os.environ.get("SBOX_CALLER", "")
+        if caller and os.path.abspath(caller) != os.path.abspath(sys.argv[0]):
+            r = subprocess.run([caller, "ensure"])
+            if r.returncode != 0:
+                return r.returncode
+        else:
+            check_lima_version()
+            validate_workspace(project_root)
+            ensure_project_vm("vm-dev", project_root)
+        if not _save_pref("vm-dev", project_root):
+            sys.stderr.write("agent-sandbox: warning: failed to save dir-prefs entry\n")
+        return 20
+    if choice_val == "3":
+        sys.stderr.write("[HOST — UNSANDBOXED]\n")
+        return 22
+    if choice_val == "4":
+        if not _save_pref("host", cwd_real):
+            sys.stderr.write("agent-sandbox: warning: failed to save dir-prefs entry\n")
+        sys.stderr.write("[HOST — UNSANDBOXED]\n")
+        return 22
+
+    sys.stderr.write(f"agent-sandbox: invalid choice '{choice_val}'\n")
+    return 1
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    mode_flag = ""
+    allow_strict = False
+
+    idx = 0
+    while idx < len(args):
+        arg = args[idx]
+        if arg == "--strict":
+            if mode_flag == "vm-dev":
+                die("Cannot combine --strict and --vm-dev")
+            mode_flag = "strict"
+            idx += 1
+        elif arg == "--vm-dev":
+            if mode_flag == "strict":
+                die("Cannot combine --strict and --vm-dev")
+            mode_flag = "vm-dev"
+            idx += 1
+        elif arg == "--allow-strict":
+            allow_strict = True
+            idx += 1
+        elif arg == "--version":
+            sys.stdout.write(f"sbox {SBOX_VERSION}\n")
+            return 0
+        elif arg in ("-h", "--help"):
+            usage()
+            return 0
+        elif arg.startswith("-"):
+            die(f"Unknown option: {arg}")
+        else:
+            break
+
+    rest = args[idx:]
+    if not rest:
+        subcmd = "shell"
+        sub_args: List[str] = []
+    else:
+        subcmd = rest[0]
+        sub_args = rest[1:]
+
+    if subcmd == "shell":
+        cmd_shell(sub_args, mode_flag)
+    elif subcmd == "ensure":
+        cmd_ensure(sub_args, mode_flag)
+    elif subcmd in ALLOWED_AGENTS:
+        cmd_agent(subcmd, sub_args, mode_flag)
+    elif subcmd == "exec":
+        cmd_exec(sub_args, mode_flag)
+    elif subcmd == "forward":
+        cmd_forward(sub_args, mode_flag, allow_strict)
+    elif subcmd == "update":
+        cmd_update(sub_args)
+    elif subcmd == "login":
+        cmd_login(sub_args)
+    elif subcmd == "install":
+        cmd_install(sub_args)
+    elif subcmd == "uninstall":
+        cmd_uninstall(sub_args)
+    elif subcmd == "list":
+        cmd_list(sub_args)
+    elif subcmd == "stop":
+        cmd_stop(sub_args, mode_flag)
+    elif subcmd == "destroy":
+        cmd_destroy(sub_args, mode_flag)
+    elif subcmd == "validate-patch":
+        cmd_validate_patch(sub_args)
+    elif subcmd == "verify":
+        cmd_verify(sub_args)
+    elif subcmd == "stage-strict":
+        cmd_stage_strict(sub_args)
+    elif subcmd == "export-patch":
+        cmd_export_patch(sub_args, mode_flag)
+    elif subcmd == "export-script":
+        cmd_export_script(sub_args, mode_flag)
+    elif subcmd == "create":
+        cmd_create(sub_args, mode_flag)
+    elif subcmd == "forget":
+        cmd_forget(sub_args)
+    elif subcmd == "_gate":
+        return cmd_gate(sub_args)
+    else:
+        die(f"Unknown subcommand: {subcmd} (run 'sbox --help' for usage)")
     return 0
-  fi
 
-  if [[ -z "$out_path" ]]; then
-    mkdir -p "$STATE_ROOT"
-    chmod 0700 "$STATE_ROOT"
-    out_path="$STATE_ROOT/sbox-bootstrap.sh"
-  else
-    mkdir -p "$(dirname "$out_path")"
-  fi
 
-  emit_portable_script "$strict" "$cpus" "$memory" "$disk" > "$out_path"
-  chmod 0700 "$out_path"
-  echo "Exported portable self-contained bootstrap script: $out_path"
-  echo "Run on any Apple Silicon Mac from any project directory:"
-  echo "  $out_path [--workspace <dir>] [--strict]"
-}
-
-main() {
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      --strict)
-        [[ "$MODE_FLAG" != "vm-dev" ]] || die "Cannot combine --strict and --vm-dev"
-        MODE_FLAG="strict"
-        shift
-        ;;
-      --vm-dev)
-        [[ "$MODE_FLAG" != "strict" ]] || die "Cannot combine --strict and --vm-dev"
-        MODE_FLAG="vm-dev"
-        shift
-        ;;
-      --allow-strict)
-        ALLOW_STRICT=1
-        shift
-        ;;
-      --version)
-        echo "sbox ${SBOX_VERSION}"
-        exit 0
-        ;;
-      -h|--help)
-        usage
-        exit 0
-        ;;
-      -*)
-        die "Unknown option: $1"
-        ;;
-      *)
-        break
-        ;;
-    esac
-  done
-
-  local subcmd
-  if [[ $# -eq 0 ]]; then
-    subcmd="shell"
-  else
-    subcmd="$1"
-    shift
-  fi
-
-  case "$subcmd" in
-    shell)        cmd_shell "$@" ;;
-    ensure)       cmd_ensure "$@" ;;
-    claude|agy|codex) cmd_agent "$subcmd" "$@" ;;
-    exec)         cmd_exec "$@" ;;
-    forward)      cmd_forward "$@" ;;
-    update)        cmd_update "$@" ;;
-    login)         cmd_login "$@" ;;
-    install)       cmd_install "$@" ;;
-    uninstall)     cmd_uninstall "$@" ;;
-    export-script) cmd_export_script "$@" ;;
-    list)          cmd_list "$@" ;;
-    stop)         cmd_stop "$@" ;;
-    destroy)      cmd_destroy "$@" ;;
-    export-patch) cmd_export_patch "$@" ;;
-    forget)       cmd_forget "$@" ;;
-    *)            die "Unknown subcommand: $subcmd (run 'sbox --help' for usage)" ;;
-  esac
-}
-
-main "$@"
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except SboxError as exc:
+        sys.stderr.write(f"ERROR: {exc.message}\n")
+        sys.exit(exc.code)

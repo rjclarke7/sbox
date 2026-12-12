@@ -8,7 +8,7 @@
   <h1>Active Items</h1>
   <ul id="items"></ul>
   <script>
-    // BUG: fetches /items instead of /items?active=true
+    // BUG: fetches unfiltered items endpoint instead of filtering active items
     fetch("http://127.0.0.1:18000/items")
       .then((r) => r.json())
       .then((data) => {

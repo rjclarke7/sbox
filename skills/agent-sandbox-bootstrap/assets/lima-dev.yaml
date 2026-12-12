@@ -167,10 +167,15 @@ provision:
         # IMPORTANT: Never run `flush ruleset` because Docker manages its own iptables-nft chains.
         # Only create/replace our dedicated `inet agent_sandbox` table, scoped strictly to the
         # default-route uplink NIC so Docker bridges (172.17+) and loopback remain untouched.
-        UPLINK_IF="$(ip -o -4 route show default | awk '{print $5; exit}')"
-        UPLINK_IF="${UPLINK_IF:-eth0}"
+        # Resolve UPLINK_IF dynamically at every boot via agent-sandbox-nft-apply.sh.
+        cat <<'EOF' > /usr/local/sbin/agent-sandbox-nft-apply.sh
+      #!/usr/bin/env bash
+      set -euo pipefail
 
-        cat <<EOF > /etc/nftables-agent-sandbox.nft
+      UPLINK_IF="$(ip -o -4 route show default | awk '{print $5; exit}')"
+      UPLINK_IF="${UPLINK_IF:-eth0}"
+
+      cat <<NFT_EOF > /run/nftables-agent-sandbox.nft
       table inet agent_sandbox
       delete table inet agent_sandbox
 
@@ -188,13 +193,14 @@ provision:
           ip daddr { 192.168.5.1, 192.168.5.2, 192.168.5.3 } udp dport 53 accept
           ip daddr { 192.168.5.1, 192.168.5.2, 192.168.5.3 } tcp dport 53 accept
 
-          # Drop RFC1918 private networks, CGNAT/Tailscale, and link-local/metadata on uplink
+          # Drop RFC1918 private networks, CGNAT/Tailscale, link-local/metadata, and unspecified/loopback/multicast/broadcast on uplink
           ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } counter name blocked_lan_ipv4 drop
           ip daddr 100.64.0.0/10 counter name blocked_cgnat_ipv4 drop
           ip daddr 169.254.0.0/16 counter name blocked_link_local_ipv4 drop
+          ip daddr { 0.0.0.0/8, 127.0.0.0/8, 224.0.0.0/4, 255.255.255.255/32 } counter name blocked_lan_ipv4 drop
 
-          # Drop IPv6 ULA and link-local on uplink
-          ip6 daddr { fc00::/7, fe80::/10 } counter name blocked_private_ipv6 drop
+          # Drop IPv6 ULA, link-local, site-local, multicast, IPv4-mapped, and NAT64 on uplink
+          ip6 daddr { fc00::/7, fe80::/10, fec0::/10, ff00::/8, ::ffff:0:0/96, 64:ff9b::/96 } counter name blocked_private_ipv6 drop
         }
 
         chain output {
@@ -207,18 +213,23 @@ provision:
           oifname "${UPLINK_IF}" jump egress_guard
         }
       }
+      NFT_EOF
+
+      /usr/sbin/nft -f /run/nftables-agent-sandbox.nft
       EOF
+        chmod 0755 /usr/local/sbin/agent-sandbox-nft-apply.sh
 
         cat <<'EOF' > /etc/systemd/system/agent-sandbox-nft.service
       [Unit]
       Description=Agent Sandbox uplink nftables guard
-      After=network-online.target docker.service
+      After=network-online.target
       Wants=network-online.target
+      Before=docker.service
 
       [Service]
       Type=oneshot
       RemainAfterExit=yes
-      ExecStart=/usr/sbin/nft -f /etc/nftables-agent-sandbox.nft
+      ExecStart=/usr/local/sbin/agent-sandbox-nft-apply.sh
 
       [Install]
       WantedBy=multi-user.target

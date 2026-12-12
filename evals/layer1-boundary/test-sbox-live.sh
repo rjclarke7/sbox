@@ -72,7 +72,7 @@ fail() { FAIL_COUNT=$((FAIL_COUNT + 1)); echo "  [FAIL] $*" >&2; }
 run_sbox() {
   (
     cd "$TMP_WS"
-    AGENT_SANDBOX_STATE_ROOT="$TMP_STATE" LIMA_HOME="$TMP_LIMA" "$SBOX_BIN" "$@"
+    AGENT_SANDBOX_STATE_ROOT="$TMP_STATE" LIMA_HOME="$TMP_LIMA" "$SBOX_BIN" "$@" </dev/null
   )
 }
 
@@ -200,6 +200,7 @@ done
 kill "$FWD_PID" 2>/dev/null || true
 wait "$FWD_PID" 2>/dev/null || true
 FWD_PID=""
+kill "$GUEST_SRV_PID" 2>/dev/null || true
 wait "$GUEST_SRV_PID" 2>/dev/null || true
 GUEST_SRV_PID=""
 
@@ -216,25 +217,33 @@ else
   fail "sbox stop failed to stop vm-dev VM"
 fi
 
-# 6. --strict clone, isolated edit in /workspace-rw, and export-patch
+# 6. --strict clone, isolated committed + uncommitted + untracked edits in /workspace-rw, and per-repo export-patch
 if run_sbox --strict exec bash -euo pipefail -c '
-  echo "strict-edit" >> README.md
+  echo "strict-committed" >> README.md
+  git add README.md
+  git commit -q -m "agent local commit"
+  echo "strict-uncommitted" >> README.md
+  echo "new-untracked-file" > new-feature.txt
 '; then
-  pass "sbox --strict exec wrote inside /workspace-rw"
+  pass "sbox --strict exec wrote committed, uncommitted, and untracked changes inside /workspace-rw"
 else
   fail "sbox --strict exec failed"
 fi
 
-if ! grep -Fq "strict-edit" "$WS_REAL/README.md"; then
-  pass "--strict edit did not mutate host workspace"
+if ! grep -Fq "strict-committed" "$WS_REAL/README.md" && [[ ! -e "$WS_REAL/new-feature.txt" ]]; then
+  pass "--strict edits did not mutate host workspace"
 else
-  fail "--strict edit unexpectedly mutated host workspace"
+  fail "--strict edits unexpectedly mutated host workspace"
 fi
 
-PATCH_OUT="$TMP_ROOT/strict-exported.patch"
-if run_sbox --strict export-patch --out "$PATCH_OUT" && [[ -s "$PATCH_OUT" ]] && \
-   grep -Fq "+strict-edit" "$PATCH_OUT" && git -C "$WS_REAL" apply --check "$PATCH_OUT"; then
-  pass "sbox --strict export-patch produced validated applicable patch"
+PATCH_DIR_OUT="$TMP_ROOT/strict-patches"
+PATCH_FILE="$PATCH_DIR_OUT/project-alpha.patch"
+if run_sbox --strict export-patch --out "$PATCH_DIR_OUT" && [[ -s "$PATCH_FILE" ]] && \
+   grep -Fq "+strict-committed" "$PATCH_FILE" && \
+   grep -Fq "+strict-uncommitted" "$PATCH_FILE" && \
+   grep -Fq "+new-untracked-file" "$PATCH_FILE" && \
+   git -C "$WS_REAL" apply --check "$PATCH_FILE"; then
+  pass "sbox --strict export-patch exported per-repo validated patch capturing commits, edits, and untracked files"
 else
   fail "sbox --strict export-patch failed or produced invalid patch"
 fi

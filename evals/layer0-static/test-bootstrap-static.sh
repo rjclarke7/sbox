@@ -8,14 +8,15 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 SKILL_DIR="$REPO_ROOT/skills/agent-sandbox-bootstrap"
-BOOTSTRAP="$SKILL_DIR/scripts/sandbox-bootstrap.sh"
-VERIFY="$SKILL_DIR/scripts/verify-sandbox.sh"
 SBOX="$SKILL_DIR/scripts/sbox"
-GUARDS="$SKILL_DIR/scripts/lib/guards.sh"
 SHELL_HOOK="$SKILL_DIR/scripts/shell-hook.sh"
 RUN_EVALS="$REPO_ROOT/evals/run-evals.sh"
+GRADE_PY="$REPO_ROOT/evals/layer2-agentic/grade.py"
+TEST_BOOTSTRAP_STATIC="$SCRIPT_DIR/test-bootstrap-static.sh"
 TEST_SBOX_HOOK="$SCRIPT_DIR/test-sbox-and-hook.sh"
 TEST_SBOX_LIVE="$REPO_ROOT/evals/layer1-boundary/test-sbox-live.sh"
+TEST_SECURITY="$REPO_ROOT/evals/layer1-boundary/test-security.sh"
+TEST_CAPABILITIES="$REPO_ROOT/evals/layer1-boundary/test-capabilities.sh"
 LIMA_YAML="$SKILL_DIR/assets/lima-dev.yaml"
 SKILL_MD="$SKILL_DIR/SKILL.md"
 
@@ -47,8 +48,16 @@ assert_fails() {
 
 echo "=== Layer 0: Static & Deterministic Bootstrap Evals ==="
 
-# 1. Bash & POSIX shell syntax checks
-for f in "$BOOTSTRAP" "$VERIFY" "$SBOX" "$GUARDS" "$RUN_EVALS" "$TEST_SBOX_HOOK" "$TEST_SBOX_LIVE"; do
+# 1. Python, Bash, & POSIX shell syntax checks
+for pyf in "$SBOX" "$GRADE_PY"; do
+  if python3 -m py_compile "$pyf"; then
+    pass "python3 -m py_compile $(basename "$pyf")"
+  else
+    fail "python3 -m py_compile $(basename "$pyf")"
+  fi
+done
+
+for f in "$RUN_EVALS" "$TEST_BOOTSTRAP_STATIC" "$TEST_SBOX_HOOK" "$TEST_SBOX_LIVE" "$TEST_SECURITY" "$TEST_CAPABILITIES"; do
   if bash -n "$f"; then
     pass "bash -n $(basename "$f")"
   else
@@ -66,7 +75,7 @@ done
 
 # 2. Optional shellcheck
 if command -v shellcheck >/dev/null 2>&1; then
-  if shellcheck -S warning "$BOOTSTRAP" "$VERIFY" "$SBOX" "$GUARDS" "$RUN_EVALS" "$TEST_SBOX_HOOK" "$TEST_SBOX_LIVE" && \
+  if shellcheck -S warning "$RUN_EVALS" "$TEST_BOOTSTRAP_STATIC" "$TEST_SBOX_HOOK" "$TEST_SBOX_LIVE" "$TEST_SECURITY" "$TEST_CAPABILITIES" && \
      shellcheck -s sh -S warning "$SHELL_HOOK"; then
     pass "shellcheck -S warning on skill & eval scripts"
   else
@@ -91,18 +100,21 @@ for manifest in "$REPO_ROOT/plugin.json" "$REPO_ROOT/.claude-plugin/plugin.json"
   fi
 done
 
-if python3 - "$REPO_ROOT/plugin.json" "$REPO_ROOT/.claude-plugin/plugin.json" "$REPO_ROOT/.claude-plugin/marketplace.json" <<'PYEOF'
-import json, sys
+if python3 - "$REPO_ROOT/plugin.json" "$REPO_ROOT/.claude-plugin/plugin.json" "$REPO_ROOT/.claude-plugin/marketplace.json" "$SBOX" <<'PYEOF'
+import json, re, sys
 p1 = json.load(open(sys.argv[1]))
 p2 = json.load(open(sys.argv[2]))
 m  = json.load(open(sys.argv[3]))
+sbox_src = open(sys.argv[4]).read()
+ver_m = re.search(r'^SBOX_VERSION\s*=\s*"([^"]+)"', sbox_src, re.MULTILINE)
+assert ver_m, "SBOX_VERSION not found in scripts/sbox"
 assert p1["name"] == p2["name"] == m["name"] == m["plugins"][0]["name"]
-assert p1["version"] == p2["version"] == m["metadata"]["version"]
+assert p1["version"] == p2["version"] == m["metadata"]["version"] == ver_m.group(1)
 PYEOF
 then
-  pass "All 3 plugin manifests share consistent name and version"
+  pass "All 3 plugin manifests and SBOX_VERSION share consistent name and version"
 else
-  fail "Plugin manifests out of sync (name/version mismatch)"
+  fail "Plugin manifests or SBOX_VERSION out of sync (name/version mismatch)"
 fi
 
 if grep -qE '^(disable-model-invocation|allowed-tools|context):|\$\{CLAUDE_SKILL_DIR\}|\$ARGUMENTS' "$SKILL_MD"; then
@@ -118,8 +130,10 @@ for pattern in \
   '^mounts: \[\]' \
   'hostLoopback: false' \
   'forwardAgent: false' \
+  'forwardX11: false' \
   'loadDotSSHPubKeys: false' \
   'guestPort: 443' \
+  'proto: "any"' \
   'ignore: true' \
   'blocked_lan_ipv4' \
   'export BROWSER=echo' \
@@ -127,7 +141,12 @@ for pattern in \
   '\bbubblewrap\b' \
   '\bsocat\b' \
   '\bdbus-user-session\b' \
-  '\blibsecret-1-0\b'; do
+  '\blibsecret-1-0\b' \
+  'Before=docker\.service' \
+  'agent-sandbox-nft-apply\.sh' \
+  '224\.0\.0\.0/4' \
+  'ff00::/8' \
+  '::ffff:0:0/96'; do
   if grep -qE "$pattern" "$LIMA_YAML"; then
     pass "lima-dev.yaml contains invariant: $pattern"
   else
@@ -151,79 +170,82 @@ FAKE_HOME="$TMP_ROOT/fake-home"
 mkdir -p "$FAKE_HOME/.ssh" "$FAKE_HOME/.aws" "$FAKE_HOME/.config" "$FAKE_HOME/projects/repo-a" "$FAKE_HOME/projects/repo-b"
 FAKE_STATE="$TMP_ROOT/state"
 
-assert_fails "Rejects / workspace" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$BOOTSTRAP" create --workspace / --artifact-only
-assert_fails "Rejects HOME workspace" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$BOOTSTRAP" create --workspace "$FAKE_HOME" --artifact-only
-assert_fails "Rejects ancestor of HOME" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$BOOTSTRAP" create --workspace "$TMP_ROOT" --artifact-only
-assert_fails "Rejects /etc workspace" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$BOOTSTRAP" create --workspace /etc --artifact-only
-assert_fails "Rejects /tmp workspace" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$BOOTSTRAP" create --workspace /tmp --artifact-only
-assert_fails "Rejects ~/.ssh workspace" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$BOOTSTRAP" create --workspace "$FAKE_HOME/.ssh" --artifact-only
-assert_fails "Rejects ~/.aws workspace" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$BOOTSTRAP" create --workspace "$FAKE_HOME/.aws" --artifact-only
-assert_fails "Rejects ~/.config workspace" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$BOOTSTRAP" create --workspace "$FAKE_HOME/.config" --artifact-only
+assert_fails "Rejects / workspace" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$SBOX" create --workspace / --artifact-only
+assert_fails "Rejects HOME workspace" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$SBOX" create --workspace "$FAKE_HOME" --artifact-only
+assert_fails "Rejects ancestor of HOME" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$SBOX" create --workspace "$TMP_ROOT" --artifact-only
+assert_fails "Rejects /etc workspace" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$SBOX" create --workspace /etc --artifact-only
+assert_fails "Rejects /tmp workspace" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$SBOX" create --workspace /tmp --artifact-only
+assert_fails "Rejects ~/.ssh workspace" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$SBOX" create --workspace "$FAKE_HOME/.ssh" --artifact-only
+assert_fails "Rejects ~/.aws workspace" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$SBOX" create --workspace "$FAKE_HOME/.aws" --artifact-only
+assert_fails "Rejects ~/.config workspace" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$SBOX" create --workspace "$FAKE_HOME/.config" --artifact-only
 COLON_WS="$FAKE_HOME/projects/bad:colon"
 COMMA_WS="$FAKE_HOME/projects/bad,comma"
 mkdir -p "$COLON_WS" "$COMMA_WS"
-assert_fails "Rejects ':' in workspace path" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$BOOTSTRAP" create --workspace "$COLON_WS" --artifact-only
-assert_fails "Rejects ',' in workspace path" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$BOOTSTRAP" create --workspace "$COMMA_WS" --artifact-only
-assert_fails "Rejects invalid instance name (../evil)" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$BOOTSTRAP" create --workspace "$FAKE_HOME/projects/repo-a" --name "../evil" --artifact-only
-assert_fails "Rejects invalid instance name (-flag)" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$BOOTSTRAP" create --workspace "$FAKE_HOME/projects/repo-a" --name "-flag" --artifact-only
-assert_fails "Rejects invalid instance name (UPPER)" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$BOOTSTRAP" create --workspace "$FAKE_HOME/projects/repo-a" --name "UPPER" --artifact-only
-assert_fails "Rejects --out inside mounted workspace" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$BOOTSTRAP" create --workspace "$FAKE_HOME/projects/repo-a" --out "$FAKE_HOME/projects/repo-a/bootstrap.sh" --artifact-only
+assert_fails "Rejects ':' in workspace path" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$SBOX" create --workspace "$COLON_WS" --artifact-only
+assert_fails "Rejects ',' in workspace path" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$SBOX" create --workspace "$COMMA_WS" --artifact-only
+assert_fails "Rejects invalid instance name (../evil)" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$SBOX" create --workspace "$FAKE_HOME/projects/repo-a" --name "../evil" --artifact-only
+assert_fails "Rejects invalid instance name (-flag)" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$SBOX" create --workspace "$FAKE_HOME/projects/repo-a" --name "-flag" --artifact-only
+assert_fails "Rejects invalid instance name (UPPER)" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$SBOX" create --workspace "$FAKE_HOME/projects/repo-a" --name "UPPER" --artifact-only
+assert_fails "Rejects --out inside mounted workspace" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$SBOX" create --workspace "$FAKE_HOME/projects/repo-a" --out "$FAKE_HOME/projects/repo-a/bootstrap.py" --artifact-only
 
 # 6. Tricky valid workspace paths (spaces, quotes, $() literal) & multi-repo
 WEIRD_WS="$FAKE_HOME/projects/my 'odd' \$(not-exec) repo"
 mkdir -p "$WEIRD_WS"
-OUT_WEIRD="$TMP_ROOT/weird-bootstrap.sh"
+OUT_WEIRD="$TMP_ROOT/weird-bootstrap.py"
 
 env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" \
-  "$BOOTSTRAP" create \
+  "$SBOX" create \
     --workspace "$WEIRD_WS" \
     --workspace "$FAKE_HOME/projects/repo-b" \
     --name "multi-weird" \
     --out "$OUT_WEIRD" \
     --artifact-only >/dev/null
 
-if bash -n "$OUT_WEIRD"; then
-  pass "Generated script for tricky multi-repo paths passes bash -n"
+if python3 -m py_compile "$OUT_WEIRD"; then
+  pass "Generated Python script for tricky multi-repo paths passes py_compile"
 else
-  fail "Generated script for tricky multi-repo paths failed bash -n"
+  fail "Generated Python script for tricky multi-repo paths failed py_compile"
 fi
 
-if grep -Fq -- 'MOUNT_ARGS+=(--mount-only "${ws}:w")' "$OUT_WEIRD"; then
+if grep -Fq -- '--mount-only' "$OUT_WEIRD" && grep -Fq -- ':w' "$OUT_WEIRD"; then
   pass "vm-dev mode uses --mount-only with :w"
 else
   fail "vm-dev mode missing --mount-only :w"
 fi
 
 # 7. --strict mode artifact generation
-OUT_STRICT="$TMP_ROOT/strict-bootstrap.sh"
+OUT_STRICT="$TMP_ROOT/strict-bootstrap.py"
 env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" \
-  "$BOOTSTRAP" create \
+  "$SBOX" create \
     --workspace "$FAKE_HOME/projects/repo-a" \
     --name "strict-test" \
     --strict \
     --out "$OUT_STRICT" \
     --artifact-only >/dev/null
 
-if bash -n "$OUT_STRICT" && grep -q '^STRICT_MODE=1$' "$OUT_STRICT" && grep -Fq '/workspace-rw' "$OUT_STRICT"; then
-  pass "--strict mode generates valid RO-mount + /workspace-rw script"
+if python3 -m py_compile "$OUT_STRICT" && \
+   grep -Eq '^(DEFAULT_STRICT|STRICT_MODE)[[:space:]]*=[[:space:]]*True$' "$OUT_STRICT" && \
+   grep -Fq '/workspace-rw' "$OUT_STRICT"; then
+  pass "--strict mode generates valid RO-mount + /workspace-rw Python script"
 else
-  fail "--strict mode script validation failed"
+  fail "--strict mode Python script validation failed"
 fi
 
-if grep -Fq -- '\( -type f -o -type l \) -name .git' "$OUT_STRICT" && \
-   awk '/^stage_strict_workspaces\(\)/,/^}/' "$BOOTSTRAP" | grep -Fq -- '\( -type f -o -type l \) -name .git'; then
-  pass "--strict script and stage-strict strip .git files and symlinks"
+if grep -Fq '.git' "$OUT_STRICT" && \
+   grep -Fq 'hooks' "$OUT_STRICT" && \
+   grep -Eq 'hooksPath|\.git/config|"config"|\[core\]' "$OUT_STRICT"; then
+  pass "--strict script includes .git/hooks stripping and .git/config reset"
 else
-  fail "--strict script or stage-strict missing .git file/symlink stripping"
+  fail "--strict script missing .git/hooks stripping or .git/config reset"
 fi
 
 # 8. Determinism check (two runs produce byte-identical output)
-OUT_DET1="$TMP_ROOT/det1.sh"
-OUT_DET2="$TMP_ROOT/det2.sh"
+OUT_DET1="$TMP_ROOT/det1.py"
+OUT_DET2="$TMP_ROOT/det2.py"
 env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" \
-  "$BOOTSTRAP" create --workspace "$FAKE_HOME/projects/repo-a" --name "det-test" --out "$OUT_DET1" --artifact-only >/dev/null
+  "$SBOX" create --workspace "$FAKE_HOME/projects/repo-a" --name "det-test" --out "$OUT_DET1" --artifact-only >/dev/null
 env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" \
-  "$BOOTSTRAP" create --workspace "$FAKE_HOME/projects/repo-a" --name "det-test" --out "$OUT_DET2" --artifact-only >/dev/null
+  "$SBOX" create --workspace "$FAKE_HOME/projects/repo-a" --name "det-test" --out "$OUT_DET2" --artifact-only >/dev/null
 
 HASH1="$(shasum -a 256 "$OUT_DET1" | awk '{print $1}')"
 HASH2="$(shasum -a 256 "$OUT_DET2" | awk '{print $1}')"
@@ -233,7 +255,7 @@ else
   fail "Non-deterministic rendering ($HASH1 != $HASH2)"
 fi
 
-# 9. Hardened validate_patch_file suite (sandbox-bootstrap.sh validate-patch)
+# 9. Hardened validate-patch suite (sbox validate-patch)
 PATCH_DIR="$TMP_ROOT/patches"
 mkdir -p "$PATCH_DIR"
 
@@ -243,7 +265,7 @@ write_patch() {
 }
 
 : > "$PATCH_DIR/empty.patch"
-assert_fails "validate-patch rejects empty patch" "$BOOTSTRAP" validate-patch "$PATCH_DIR/empty.patch"
+assert_fails "validate-patch rejects empty patch" "$SBOX" validate-patch "$PATCH_DIR/empty.patch"
 
 write_patch "index-symlink.patch" <<'EOF'
 diff --git a/link b/link
@@ -254,7 +276,7 @@ index 1234567..89abcdef 120000
 -a
 +/etc/passwd
 EOF
-assert_fails "validate-patch rejects index ... 120000 without new file mode" "$BOOTSTRAP" validate-patch "$PATCH_DIR/index-symlink.patch"
+assert_fails "validate-patch rejects index ... 120000 without new file mode" "$SBOX" validate-patch "$PATCH_DIR/index-symlink.patch"
 
 write_patch "index-gitlink.patch" <<'EOF'
 diff --git a/sub b/sub
@@ -265,7 +287,7 @@ index 1234567..89abcdef 160000
 -Subproject commit 1111111
 +Subproject commit 2222222
 EOF
-assert_fails "validate-patch rejects index ... 160000 without new file mode" "$BOOTSTRAP" validate-patch "$PATCH_DIR/index-gitlink.patch"
+assert_fails "validate-patch rejects index ... 160000 without new file mode" "$SBOX" validate-patch "$PATCH_DIR/index-gitlink.patch"
 
 write_patch "new-symlink.patch" <<'EOF'
 diff --git a/link b/link
@@ -276,7 +298,7 @@ index 0000000..1234567
 @@ -0,0 +1 @@
 +/etc/passwd
 EOF
-assert_fails "validate-patch rejects new file mode 120000" "$BOOTSTRAP" validate-patch "$PATCH_DIR/new-symlink.patch"
+assert_fails "validate-patch rejects new file mode 120000" "$SBOX" validate-patch "$PATCH_DIR/new-symlink.patch"
 
 write_patch "new-gitlink.patch" <<'EOF'
 diff --git a/sub b/sub
@@ -287,7 +309,7 @@ index 0000000..1234567
 @@ -0,0 +1 @@
 +Subproject commit 1234567
 EOF
-assert_fails "validate-patch rejects new file mode 160000" "$BOOTSTRAP" validate-patch "$PATCH_DIR/new-gitlink.patch"
+assert_fails "validate-patch rejects new file mode 160000" "$SBOX" validate-patch "$PATCH_DIR/new-gitlink.patch"
 
 write_patch "upper-git.patch" <<'EOF'
 diff --git a/.GIT/config b/.GIT/config
@@ -298,7 +320,7 @@ index 1111111..2222222 100644
 -a
 +b
 EOF
-assert_fails "validate-patch rejects case-insensitive .GIT/config" "$BOOTSTRAP" validate-patch "$PATCH_DIR/upper-git.patch"
+assert_fails "validate-patch rejects case-insensitive .GIT/config" "$SBOX" validate-patch "$PATCH_DIR/upper-git.patch"
 
 write_patch "dotgit-file.patch" <<'EOF'
 diff --git a/.git b/foo
@@ -309,7 +331,7 @@ index 1111111..0000000
 @@ -1 +0,0 @@
 -gitdir: /tmp/evil
 EOF
-assert_fails "validate-patch rejects diff --git a/.git b/foo" "$BOOTSTRAP" validate-patch "$PATCH_DIR/dotgit-file.patch"
+assert_fails "validate-patch rejects diff --git a/.git b/foo" "$SBOX" validate-patch "$PATCH_DIR/dotgit-file.patch"
 
 write_patch "quoted-git.patch" <<'EOF'
 diff --git "a/.gIt/hooks/pre-commit" "b/.gIt/hooks/pre-commit"
@@ -320,7 +342,7 @@ index 0000000..1111111
 @@ -0,0 +1 @@
 +#!/bin/sh
 EOF
-assert_fails "validate-patch rejects quoted .gIt/hooks/pre-commit" "$BOOTSTRAP" validate-patch "$PATCH_DIR/quoted-git.patch"
+assert_fails "validate-patch rejects quoted .gIt/hooks/pre-commit" "$SBOX" validate-patch "$PATCH_DIR/quoted-git.patch"
 
 write_patch "rename-git.patch" <<'EOF'
 diff --git a/foo b/.git/hooks/post-checkout
@@ -328,7 +350,7 @@ similarity index 100%
 rename from foo
 rename to .git/hooks/post-checkout
 EOF
-assert_fails "validate-patch rejects rename to .git/hooks/post-checkout" "$BOOTSTRAP" validate-patch "$PATCH_DIR/rename-git.patch"
+assert_fails "validate-patch rejects rename to .git/hooks/post-checkout" "$SBOX" validate-patch "$PATCH_DIR/rename-git.patch"
 
 write_patch "vscode-tasks.patch" <<'EOF'
 diff --git a/.VSCODE/tasks.json b/.VSCODE/tasks.json
@@ -339,7 +361,7 @@ index 0000000..1111111
 @@ -0,0 +1 @@
 +{}
 EOF
-assert_fails "validate-patch rejects case-insensitive .vscode/tasks.json" "$BOOTSTRAP" validate-patch "$PATCH_DIR/vscode-tasks.patch"
+assert_fails "validate-patch rejects case-insensitive .vscode/tasks.json" "$SBOX" validate-patch "$PATCH_DIR/vscode-tasks.patch"
 
 write_patch "claude-settings.patch" <<'EOF'
 diff --git a/.claude/settings.json b/.claude/settings.json
@@ -350,7 +372,7 @@ index 0000000..1111111
 @@ -0,0 +1 @@
 +{}
 EOF
-assert_fails "validate-patch rejects .claude/settings.json" "$BOOTSTRAP" validate-patch "$PATCH_DIR/claude-settings.patch"
+assert_fails "validate-patch rejects .claude/settings.json" "$SBOX" validate-patch "$PATCH_DIR/claude-settings.patch"
 
 write_patch "claude-settings-local.patch" <<'EOF'
 diff --git a/foo b/.Claude/settings.local.json
@@ -358,7 +380,7 @@ similarity index 100%
 rename from foo
 rename to .Claude/settings.local.json
 EOF
-assert_fails "validate-patch rejects rename to .Claude/settings.local.json" "$BOOTSTRAP" validate-patch "$PATCH_DIR/claude-settings-local.patch"
+assert_fails "validate-patch rejects rename to .Claude/settings.local.json" "$SBOX" validate-patch "$PATCH_DIR/claude-settings-local.patch"
 
 write_patch "mcp-json.patch" <<'EOF'
 diff --git a/.mcp.json b/.mcp.json
@@ -369,7 +391,7 @@ index 0000000..1111111
 @@ -0,0 +1 @@
 +{}
 EOF
-assert_fails "validate-patch rejects .mcp.json" "$BOOTSTRAP" validate-patch "$PATCH_DIR/mcp-json.patch"
+assert_fails "validate-patch rejects .mcp.json" "$SBOX" validate-patch "$PATCH_DIR/mcp-json.patch"
 
 write_patch "envrc.patch" <<'EOF'
 diff --git a/sub/.ENVRC b/sub/.ENVRC
@@ -380,7 +402,7 @@ index 0000000..1111111
 @@ -0,0 +1 @@
 +echo pwned
 EOF
-assert_fails "validate-patch rejects nested case-insensitive .envrc" "$BOOTSTRAP" validate-patch "$PATCH_DIR/envrc.patch"
+assert_fails "validate-patch rejects nested case-insensitive .envrc" "$SBOX" validate-patch "$PATCH_DIR/envrc.patch"
 
 write_patch "octal-envrc.patch" <<'EOF'
 diff --git "a/\056envrc" "b/\056envrc"
@@ -391,7 +413,7 @@ index 0000000..1111111
 @@ -0,0 +1 @@
 +export PWN=1
 EOF
-assert_fails "validate-patch rejects octal-escaped quoted .envrc" "$BOOTSTRAP" validate-patch "$PATCH_DIR/octal-envrc.patch"
+assert_fails "validate-patch rejects octal-escaped quoted .envrc" "$SBOX" validate-patch "$PATCH_DIR/octal-envrc.patch"
 
 write_patch "octal-vscode-tasks.patch" <<'EOF'
 diff --git "a/\056vscode/tasks.json" "b/\056vscode/tasks.json"
@@ -402,7 +424,7 @@ index 0000000..1111111
 @@ -0,0 +1 @@
 +{}
 EOF
-assert_fails "validate-patch rejects octal-escaped quoted .vscode/tasks.json" "$BOOTSTRAP" validate-patch "$PATCH_DIR/octal-vscode-tasks.patch"
+assert_fails "validate-patch rejects octal-escaped quoted .vscode/tasks.json" "$SBOX" validate-patch "$PATCH_DIR/octal-vscode-tasks.patch"
 
 write_patch "octal-claude-settings.patch" <<'EOF'
 diff --git "a/.claude/\163ettings.local.json" "b/.claude/\163ettings.local.json"
@@ -413,7 +435,7 @@ index 0000000..1111111
 @@ -0,0 +1 @@
 +{}
 EOF
-assert_fails "validate-patch rejects octal-escaped quoted .claude/settings.local.json" "$BOOTSTRAP" validate-patch "$PATCH_DIR/octal-claude-settings.patch"
+assert_fails "validate-patch rejects octal-escaped quoted .claude/settings.local.json" "$SBOX" validate-patch "$PATCH_DIR/octal-claude-settings.patch"
 
 write_patch "octal-mcp-json.patch" <<'EOF'
 diff --git "a/\056mcp.json" "b/\056mcp.json"
@@ -424,7 +446,7 @@ index 0000000..1111111
 @@ -0,0 +1 @@
 +{}
 EOF
-assert_fails "validate-patch rejects octal-escaped quoted .mcp.json" "$BOOTSTRAP" validate-patch "$PATCH_DIR/octal-mcp-json.patch"
+assert_fails "validate-patch rejects octal-escaped quoted .mcp.json" "$SBOX" validate-patch "$PATCH_DIR/octal-mcp-json.patch"
 
 write_patch "octal-dotgit.patch" <<'EOF'
 diff --git "a/\056git/hooks/pre-commit" "b/\056git/hooks/pre-commit"
@@ -435,7 +457,7 @@ index 0000000..1111111
 @@ -0,0 +1 @@
 +#!/bin/sh
 EOF
-assert_fails "validate-patch rejects octal-escaped quoted .git/hooks/pre-commit" "$BOOTSTRAP" validate-patch "$PATCH_DIR/octal-dotgit.patch"
+assert_fails "validate-patch rejects octal-escaped quoted .git/hooks/pre-commit" "$SBOX" validate-patch "$PATCH_DIR/octal-dotgit.patch"
 
 write_patch "hex-envrc.patch" <<'EOF'
 diff --git "a/\x2eenvrc" "b/\x2eenvrc"
@@ -446,7 +468,7 @@ index 0000000..1111111
 @@ -0,0 +1 @@
 +export PWN=1
 EOF
-assert_fails "validate-patch rejects hex-escaped quoted .envrc" "$BOOTSTRAP" validate-patch "$PATCH_DIR/hex-envrc.patch"
+assert_fails "validate-patch rejects hex-escaped quoted .envrc" "$SBOX" validate-patch "$PATCH_DIR/hex-envrc.patch"
 
 write_patch "valid-mixed.patch" <<'EOF'
 diff --git a/.gitignore b/.gitignore
@@ -456,13 +478,6 @@ index 1111111..2222222 100644
 @@ -1 +1,2 @@
  *.log
 +dist/
-diff --git a/.gitmodules b/.gitmodules
-index 1111111..2222222 100644
---- a/.gitmodules
-+++ b/.gitmodules
-@@ -1 +1 @@
--a
-+b
 diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
 index 1111111..2222222 100644
 --- a/.github/workflows/ci.yml
@@ -478,11 +493,95 @@ index 1111111..2222222 100644
 -print("a")
 +print("b")
 EOF
-if "$BOOTSTRAP" validate-patch "$PATCH_DIR/valid-mixed.patch" >/dev/null 2>&1; then
-  pass "validate-patch accepts valid .gitignore, .gitmodules, .github/workflows/ci.yml, and source edits"
+if "$SBOX" validate-patch "$PATCH_DIR/valid-mixed.patch" >/dev/null 2>&1; then
+  pass "validate-patch accepts valid .gitignore, .github/workflows/ci.yml, and source edits"
 else
   fail "validate-patch rejected valid patch"
 fi
+
+# Regression tests for F-01 (/private, ~/Library), F-02 (octal/masked symlink modes & space timestamps), F-05 (dup basename), F-13 (extra host-exec configs)
+assert_fails "F-01: Rejects /private workspace" "$SBOX" create --workspace /private --print-script
+if [[ -d "$HOME/Library" ]]; then
+  assert_fails "F-01: Rejects ~/Library workspace" "$SBOX" create --workspace "$HOME/Library" --print-script
+fi
+
+DUP_A="$TMP_ROOT/dup-a/app"
+DUP_B="$TMP_ROOT/dup-b/app"
+mkdir -p "$DUP_A" "$DUP_B"
+assert_fails "F-05: --strict rejects duplicate workspace basenames" "$SBOX" create --workspace "$DUP_A" --workspace "$DUP_B" --strict --print-script
+
+OUT_IN_WS="$TMP_ROOT/out-in-ws-check"
+mkdir -p "$OUT_IN_WS"
+assert_fails "F-15: --out inside workspace fails without creating nested dir" "$SBOX" create --workspace "$OUT_IN_WS" --out "$OUT_IN_WS/new-subdir/run.py" --artifact-only
+if [[ ! -e "$OUT_IN_WS/new-subdir" ]]; then
+  pass "F-15: rejected --out inside workspace did not create parent directory"
+else
+  fail "F-15: rejected --out inside workspace created parent directory before aborting"
+fi
+
+for bad_mode in 0120000 120644 120755 120777 0160000; do
+  write_patch "mode-${bad_mode}.patch" <<EOF
+diff --git a/pwnlink b/pwnlink
+new file mode ${bad_mode}
+index 0000000..1111111
+--- /dev/null
++++ b/pwnlink
+@@ -0,0 +1 @@
++/etc/passwd
+EOF
+  assert_fails "F-02A: validate-patch rejects non-regular/octal mode ${bad_mode}" "$SBOX" validate-patch "$PATCH_DIR/mode-${bad_mode}.patch"
+done
+
+write_patch "idx-0120000.patch" <<'EOF'
+diff --git a/x b/x
+index 0000000..1111111 0120000
+--- a/x
++++ b/x
+@@ -1 +1 @@
+-a
++b
+EOF
+assert_fails "F-02A: validate-patch rejects index mode 0120000" "$SBOX" validate-patch "$PATCH_DIR/idx-0120000.patch"
+
+write_patch "git-binary.patch" <<'EOF'
+diff --git a/bin.dat b/bin.dat
+new file mode 100644
+index 0000000..1111111
+GIT binary patch
+literal 1
+IcmZQz000310RR91
+EOF
+assert_fails "F-02: validate-patch rejects opaque GIT binary patch" "$SBOX" validate-patch "$PATCH_DIR/git-binary.patch"
+
+write_patch "space-ts-envrc.patch" <<'EOF'
+--- /dev/null
++++ b/.envrc 2026-01-01 00:00:00 +0000
+@@ -0,0 +1 @@
++export PWN=1
+EOF
+assert_fails "F-02B: validate-patch rejects space-timestamped .envrc" "$SBOX" validate-patch "$PATCH_DIR/space-ts-envrc.patch"
+
+write_patch "space-ts-vscode.patch" <<'EOF'
+--- /dev/null
++++ b/.vscode/tasks.json 2026-01-01
+@@ -0,0 +1 @@
++{}
+EOF
+assert_fails "F-02B: validate-patch rejects space-timestamped .vscode/tasks.json" "$SBOX" validate-patch "$PATCH_DIR/space-ts-vscode.patch"
+
+for sens_path in ".gitmodules" ".mise.toml" "mise.toml" ".vscode/mcp.json" ".vscode/launch.json" ".cursor/mcp.json" ".codex/config.toml" ".gemini/mcp.json" ".gemini/antigravity-cli/settings.json" ".claude/hooks/pre.sh"; do
+  safe_fn="$(printf '%s' "$sens_path" | tr '/.' '__')"
+  write_patch "sens-${safe_fn}.patch" <<EOF
+diff --git a/${sens_path} b/${sens_path}
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/${sens_path}
+@@ -0,0 +1 @@
++x
+EOF
+  assert_fails "F-13: validate-patch hard-rejects ${sens_path}" "$SBOX" validate-patch "$PATCH_DIR/sens-${safe_fn}.patch"
+done
 
 write_patch "valid-hunk-dashes.patch" <<'EOF'
 diff --git a/notes.sql b/notes.sql
@@ -494,7 +593,7 @@ index 1111111..2222222 100644
 +-- "still valid
  keep
 EOF
-if "$BOOTSTRAP" validate-patch "$PATCH_DIR/valid-hunk-dashes.patch" >/dev/null 2>&1; then
+if "$SBOX" validate-patch "$PATCH_DIR/valid-hunk-dashes.patch" >/dev/null 2>&1; then
   pass "validate-patch accepts valid diff hunk lines starting with --- \" or +++ \""
 else
   fail "validate-patch falsely rejected valid diff hunk lines starting with --- \" or +++ \""
@@ -517,7 +616,7 @@ diff --git a/Makefile b/Makefile
 +	echo hi
 EOF
 WARN_ERR="$TMP_ROOT/warn-err.log"
-if "$BOOTSTRAP" validate-patch "$WARN_PATCH" >/dev/null 2>"$WARN_ERR" && \
+if "$SBOX" validate-patch "$WARN_PATCH" >/dev/null 2>"$WARN_ERR" && \
    grep -Fq "CLAUDE.md" "$WARN_ERR" && grep -Fq "Makefile" "$WARN_ERR"; then
   pass "M2: validate-patch warns and lists host-steering files (CLAUDE.md, Makefile)"
 else

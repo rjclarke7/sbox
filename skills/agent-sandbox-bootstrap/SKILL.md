@@ -12,7 +12,7 @@ Guide the user in plain English—assume they have **zero prior context** about 
 Throughout these instructions, `<skill-dir>` means the directory containing this `SKILL.md` file.
 
 ## Hard Rules
-1. **Never freehand-generate `lima.yaml` or bootstrap scripts.** Always invoke `<skill-dir>/scripts/sbox` (or `<skill-dir>/scripts/sandbox-bootstrap.sh`).
+1. **Never freehand-generate `lima.yaml` or bootstrap scripts.** Always invoke `<skill-dir>/scripts/sbox`.
 2. **Never write host scripts, state, or Lima configs inside a project workspace.**
 3. **Always summarize the outcomes clearly and get explicit confirmation** before running `sbox install` or `sbox update`.
 4. **Harness elevation & long-running steps:** `sbox install` writes to `~/.local/bin`, `~/.local/state`, and shell RC files; `sbox update` requires network access and `limactl` VM control and typically takes **2–4 minutes** on a cold run. Request host/network elevation before running them, run `sbox update` with a long timeout (or in the background), and report progress rather than retrying prematurely.
@@ -23,8 +23,9 @@ Throughout these instructions, `<skill-dir>` means the directory containing this
 Open with a 2-sentence plain-English explanation:
 > This sets up an isolated Linux sandbox on your Mac where your coding agents can run freely—with their own Docker and dev tools, zero access to your host home folder (`~`), SSH keys, or cloud credentials, local network access blocked by default, and live file updates still reflected in your Mac IDE.
 
-Before asking setup questions (unless exporting a script for another Mac), check both host prerequisites:
-- **Lima `>= 2.3.0`** on Apple Silicon macOS (`limactl --version`). If missing or older, tell the user to run `brew install lima` (or `brew upgrade lima`) and wait.
+Before asking setup questions (unless exporting a script for another Mac), check host prerequisites:
+- **Apple Silicon macOS** (`uname -m` must be `arm64`).
+- **Lima `>= 2.3.0`** (`limactl --version`). If missing or older, tell the user to run `brew install lima` (or `brew upgrade lima`) and wait.
 - **Python 3** (`python3 --version` actually executes without triggering an Xcode CLT popup). If missing, tell the user to run `xcode-select --install` (or `brew install python`) and wait.
 
 ---
@@ -57,18 +58,21 @@ Skip any question the user already answered. Keep questions outcome-focused:
    - Reversible anytime with **`sbox uninstall`** (prompts before removing tracked sandbox VMs, exported patches, CLI, and terminal prompts; leaves your installed skill and Lima’s image cache untouched).
 
 2. **After confirmation, run both steps directly from the skill (requesting host/network elevation as needed):**
+   Pass `<selected-agents>` as a comma-separated lowercase list with no spaces (e.g. `claude`, `claude,codex`, or `claude,codex,agy`):
    ```bash
    <skill-dir>/scripts/sbox install --agents "<selected-agents>" [--no-shell-hook]
    "$HOME/.local/bin/sbox" update
    ```
 
 3. **Prompt the user for their one-time terminal sign-in & wrap up with a short cheat sheet:**
-   - Tell the user to open a new terminal tab and run **`sbox login`** once: it launches each chosen agent inside `sbox-base` (temporarily opening localhost OAuth callback ports during login only) so they can sign in and finish its first-run setup wizard, then exit (`Ctrl-D` or `/exit`) to lock ports and re-seal `sbox-base`.
+   - If `--no-shell-hook` was chosen and `~/.local/bin` is not on the user's `$PATH`, note that they can either add `export PATH="$HOME/.local/bin:$PATH"` to their shell profile or invoke `~/.local/bin/sbox` directly (so dotfiles stay untouched and a future Homebrew install won't collide).
+   - Tell the user to open a new terminal tab and run **`sbox login`** (or `~/.local/bin/sbox login` if not on `$PATH`) once: it launches each chosen agent inside `sbox-base` (temporarily opening localhost OAuth callback ports during login only) so they can sign in and finish its first-run setup wizard, then exit (`Ctrl-D` or `/exit`) to lock ports and re-seal `sbox-base`.
    - **Everyday commands:**
      - `claude` / `agy` / `codex` *(if terminal prompt enabled)* or `sbox claude` — Open inside the current project’s isolated sandbox (~5–10s first time, ~1s warm)
      - `sbox --strict [claude]` — Read-only host mount + zero-credential clean base (for untrusted repos)
      - `sbox forward 3000` — Preview a local dev server from the sandbox on your Mac browser (`Ctrl-C` to close)
-     - `sbox list` / `sbox stop` / `sbox destroy` / `sbox export-patch` / `sbox forget` / `sbox --version`
+     - `sbox --strict export-patch [--out <dir>]` — Export validated per-repo `.patch` files (commits, working-tree edits, and untracked files) into an output directory
+     - `sbox list` / `sbox stop` / `sbox destroy` / `sbox forget` / `sbox --version`
      - `sbox login` — Re-run base sandbox sign-in & first-run setup anytime
      - `sbox uninstall` — Clean removal of tracked sandbox VMs, CLI, and terminal prompts (leaves this skill intact)
 
@@ -76,12 +80,14 @@ Skip any question the user already answered. Keep questions outcome-focused:
 
 ### Path B: Export a Portable Script (`sbox export-script`)
 
-1. Ask only where to save the script (outside the workspace; default `~/.local/state/agent-sandbox/sbox-bootstrap.sh`, or `--print-script`) and whether to default to `--strict`.
+1. Ask only where to save the script (outside the workspace; default `~/.local/state/agent-sandbox/sbox-bootstrap.py`, or `--print-script`) and whether to default to `--strict`.
 2. Run:
    ```bash
-   <skill-dir>/scripts/sbox export-script [--out "<path>"] [--strict] [--cpus 4] [--memory 8] [--disk 60]
+   <skill-dir>/scripts/sbox export-script [--out "<path>"] [--print-script] [--strict] [--cpus 4] [--memory 8] [--disk 60]
    ```
-3. Share the script path and note it works from any project directory on any Apple Silicon Mac (`./sbox-bootstrap.sh` mounts the current directory, or pass `--workspace <dir>` / `--strict`).
+3. Share the script path and note two key details:
+   - It is a self-contained Python 3 bootstrap script that works from any project directory on any Apple Silicon Mac (`./sbox-bootstrap.py` or `python3 ./sbox-bootstrap.py` mounts the current directory, or pass `--workspace <dir>` / `--strict`).
+   - It provisions the isolated Debian 13 + Docker + `mise` + Playwright VM and Escalation Contract, without pre-installing specific agent CLIs (install your preferred agent inside the VM, or use `sbox install` + `sbox update` on the target Mac for pre-installed agents).
 
 ---
 
@@ -89,9 +95,12 @@ Skip any question the user already answered. Keep questions outcome-focused:
 
 | Symptom | Fix |
 | :--- | :--- |
-| `sbox update` fails halfway | Safe to re-run `sbox update`—it builds in a temporary `sbox-base-new` VM and only replaces existing bases after sealing succeeds. |
+| `sbox: command not found` after `--no-shell-hook` | Add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile, or run `~/.local/bin/sbox`. |
+| `sbox update` fails halfway or one vendor installer fails | Safe to re-run `sbox update` (builds in temp `sbox-base-new`), or limit agents via `sbox update --agents claude` (etc.). |
 | `Base VM 'sbox-base' must be Stopped` | Run `limactl stop sbox-base` (or `limactl stop sbox-base-clean`), then retry. |
-| `Base VM is unsealed` or stale-seal warning | Run `sbox update` (followed by `sbox login` if you want baked `vm-dev` logins refreshed). |
+| `Base VM is unsealed` or stale-seal warning | Run `sbox update` (or `sbox login` in an interactive terminal if login was interrupted). |
+| Non-TTY agent run exits `126` | Run the agent interactively once to save a project preference, use `sbox <agent>`, or run `command <agent>` explicitly. |
+| `Both vm-dev and --strict sandboxes exist` | Disambiguate with `sbox --vm-dev <cmd>` or `sbox --strict <cmd>`. |
 | Lima version error (`< 2.3.0`) | Run `brew upgrade lima`, then retry. |
 | `python3` missing / Xcode CLT popup | Run `xcode-select --install` (or `brew install python`), then retry. |
 
