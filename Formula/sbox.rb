@@ -21,19 +21,7 @@ class Sbox < Formula
   def caveats
     <<~EOS
       To finish setting up sbox:
-        1. Configure your enabled agents and optional padlock terminal prompt:
-           sbox install --agents claude,codex,agy
-           # Or keep your shell dotfiles untouched:
-           sbox install --agents claude,codex,agy --no-shell-hook
-
-        2. Build the reusable base sandboxes once (~2-4 minutes):
-           sbox update
-
-        3. Sign in once inside the working base sandbox:
-           sbox login
-
-      To cleanly remove tracked VMs, local state, and shell hooks before uninstalling:
-        sbox uninstall && brew uninstall sbox
+        sbox setup
     EOS
   end
 

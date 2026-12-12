@@ -106,25 +106,14 @@ Or inside **Claude Code**, run the plugin marketplace slash commands directly:
 brew tap rjclarke7/sbox https://github.com/rjclarke7/sbox
 brew install --HEAD rjclarke7/sbox/sbox
 
-# Configure agents & optional terminal prompt (add --no-shell-hook to leave dotfiles untouched):
-sbox install --agents claude,codex,agy
-
-# Build the reusable base sandboxes once (~2-4 minutes) and sign in once:
-sbox update
-sbox login
+# Interactive all-in-one setup (pick agents, optional shell prompt, build base VMs, and sign in):
+sbox setup
 ```
 
 **Without Homebrew** (from a cloned repo):
 
 ```bash
-# 1. Install sbox + optional padlock terminal prompt (add --no-shell-hook to leave dotfiles untouched)
-skills/agent-sandbox-bootstrap/scripts/sbox install --agents claude,codex,agy
-
-# 2. Build the reusable base sandboxes once (~2-4 minutes)
-~/.local/bin/sbox update
-
-# 3. Sign in once in the working base so future projects skip login & setup wizards
-sbox login
+skills/agent-sandbox-bootstrap/scripts/sbox setup
 ```
 
 ---
@@ -178,7 +167,8 @@ Enable the shell hook during install and just keep typing `claude`, `agy`, or `c
 | `sbox list` | Show all `sbox` sandboxes, modes, status, disk usage, and project paths |
 | `sbox stop` / `sbox destroy` | Stop or permanently delete this project's sandbox |
 | `sbox forget` | Clear saved terminal prompt preferences for the current folder/project |
-| `sbox update` / `sbox login` | Rebuild base sandboxes or refresh your saved agent logins |
+| `sbox setup` | All-in-one interactive setup (multiselect agents, optional shell prompt, build base VMs, and sign in) |
+| `sbox update` / `sbox login` | Rebuild base sandboxes or refresh your saved agent logins individually |
 | `sbox uninstall` | Cleanly remove tracked sandboxes, CLI, local state, and shell prompt snippets |
 
 <details>

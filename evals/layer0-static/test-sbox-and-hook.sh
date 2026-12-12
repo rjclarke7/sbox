@@ -1299,6 +1299,164 @@ else
   fail "Homebrew sbox uninstall did not clean state or print brew reminder: $HB_UNINST_OUT"
 fi
 
+# 8. sbox setup (non-TTY fail-closed, non-interactive flags, interactive PTY multiselect + cancel)
+SETUP_HOME="$TMP_ROOT/setup-home"
+SETUP_STATE="$TMP_ROOT/setup-state"
+SETUP_LIMA="$TMP_ROOT/setup-lima"
+mkdir -p "$SETUP_HOME" "$SETUP_LIMA"
+
+if ! env HOME="$SETUP_HOME" AGENT_SANDBOX_STATE_ROOT="$SETUP_STATE" LIMA_HOME="$SETUP_LIMA" \
+     MOCK_LIMA_LOG="$MOCK_LIMA_LOG" PATH="$MOCK_BIN:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" \
+     "$SBOX_BIN" setup </dev/null >/dev/null 2>&1; then
+  pass "sbox setup fails fast in non-TTY mode when interactive prompts are required"
+else
+  fail "sbox setup should fail in non-TTY mode without --agents/--no-shell-hook/--no-login"
+fi
+
+: > "$MOCK_LIMA_LOG"
+if env HOME="$SETUP_HOME" AGENT_SANDBOX_STATE_ROOT="$SETUP_STATE" LIMA_HOME="$SETUP_LIMA" \
+     MOCK_LIMA_LOG="$MOCK_LIMA_LOG" PATH="$MOCK_BIN:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" \
+     "$SBOX_BIN" setup --agents claude --no-shell-hook --no-login </dev/null >/dev/null 2>&1 && \
+   [[ "$(cat "$SETUP_STATE/enabled-agents")" == "claude" ]] && \
+   [[ -f "$SETUP_STATE/sbox-base.seal" ]] && [[ -f "$SETUP_STATE/sbox-base-clean.seal" ]] && \
+   [[ ! -e "$SETUP_HOME/.zshrc" ]]; then
+  pass "sbox setup --agents claude --no-shell-hook --no-login runs install + update cleanly"
+else
+  fail "sbox setup non-interactive run failed or left incomplete state"
+fi
+
+# Interactive PTY multiselect: Down (codex), Space (uncheck codex), Enter (confirm claude,agy), then 'n\n' (skip shell hook)
+SETUP_PTY_HOME="$TMP_ROOT/setup-pty-home"
+SETUP_PTY_STATE="$TMP_ROOT/setup-pty-state"
+SETUP_PTY_LIMA="$TMP_ROOT/setup-pty-lima"
+mkdir -p "$SETUP_PTY_HOME" "$SETUP_PTY_LIMA"
+SETUP_PTY_RC=0
+python3 - "$SBOX_BIN" "$SETUP_PTY_HOME" "$SETUP_PTY_STATE" "$SETUP_PTY_LIMA" "$MOCK_BIN" "$MOCK_LIMA_LOG" <<'PY' || SETUP_PTY_RC=$?
+import os, pty, select, subprocess, sys, time
+
+sbox_bin, home, state, lima_home, mock_bin, lima_log = sys.argv[1:7]
+master, slave = pty.openpty()
+env = {
+    "HOME": home,
+    "AGENT_SANDBOX_STATE_ROOT": state,
+    "LIMA_HOME": lima_home,
+    "MOCK_LIMA_LOG": lima_log,
+    "PATH": f"{mock_bin}:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
+    "TERM": "xterm-256color",
+    "NO_COLOR": "1",
+}
+p = subprocess.Popen(
+    [sbox_bin, "setup", "--no-login"],
+    stdin=slave, stdout=slave, stderr=slave, close_fds=True, env=env,
+)
+os.close(slave)
+
+buf = bytearray()
+def wait_for(needle: bytes, timeout: float = 5.0) -> bool:
+    end = time.time() + timeout
+    while time.time() < end:
+        r, _, _ = select.select([master], [], [], 0.1)
+        if r:
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if needle in buf:
+                return True
+        if p.poll() is not None:
+            break
+    return needle in buf
+
+assert wait_for(b"Select coding agents"), f"Missing multiselect prompt: {buf!r}"
+os.write(master, b"\x1b[B \r")  # Down -> Space (toggle codex off) -> Enter
+assert wait_for(b"Enable interactive sandbox prompt"), f"Missing shell-hook prompt: {buf!r}"
+os.write(master, b"n\n")
+
+while True:
+    r, _, _ = select.select([master], [], [], 0.5)
+    if not r:
+        if p.poll() is not None:
+            break
+        continue
+    try:
+        chunk = os.read(master, 4096)
+    except OSError:
+        break
+    if not chunk:
+        break
+    buf.extend(chunk)
+os.close(master)
+rc = p.wait(timeout=10)
+sys.exit(rc)
+PY
+assert_eq "0" "$SETUP_PTY_RC" "sbox setup interactive PTY multiselect exits 0"
+assert_eq "claude,agy" "$(cat "$SETUP_PTY_STATE/enabled-agents" 2>/dev/null || true)" "sbox setup interactive multiselect saved toggled agents (claude,agy)"
+if [[ -f "$SETUP_PTY_STATE/sbox-base.seal" ]] && [[ -f "$SETUP_PTY_STATE/sbox-base-clean.seal" ]] && [[ ! -e "$SETUP_PTY_HOME/.zshrc" ]]; then
+  pass "sbox setup interactive PTY completed install + update and respected shell-hook=n"
+else
+  fail "sbox setup interactive PTY did not complete seals or unexpectedly edited .zshrc"
+fi
+
+# Interactive PTY cancel (Ctrl-C) exits 130 without writing state
+SETUP_CANCEL_HOME="$TMP_ROOT/setup-cancel-home"
+SETUP_CANCEL_STATE="$TMP_ROOT/setup-cancel-state"
+mkdir -p "$SETUP_CANCEL_HOME"
+SETUP_CANCEL_RC=0
+python3 - "$SBOX_BIN" "$SETUP_CANCEL_HOME" "$SETUP_CANCEL_STATE" "$SETUP_PTY_LIMA" "$MOCK_BIN" "$MOCK_LIMA_LOG" <<'PY' || SETUP_CANCEL_RC=$?
+import os, pty, select, subprocess, sys, time
+
+sbox_bin, home, state, lima_home, mock_bin, lima_log = sys.argv[1:7]
+master, slave = pty.openpty()
+env = {
+    "HOME": home,
+    "AGENT_SANDBOX_STATE_ROOT": state,
+    "LIMA_HOME": lima_home,
+    "MOCK_LIMA_LOG": lima_log,
+    "PATH": f"{mock_bin}:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
+    "TERM": "xterm-256color",
+    "NO_COLOR": "1",
+}
+p = subprocess.Popen(
+    [sbox_bin, "setup", "--no-login"],
+    stdin=slave, stdout=slave, stderr=slave, close_fds=True, env=env,
+)
+os.close(slave)
+buf = bytearray()
+end = time.time() + 5.0
+while time.time() < end:
+    r, _, _ = select.select([master], [], [], 0.1)
+    if r:
+        try:
+            chunk = os.read(master, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if b"Select coding agents" in buf:
+            break
+os.write(master, b"\x03")
+while p.poll() is None:
+    r, _, _ = select.select([master], [], [], 0.2)
+    if r:
+        try:
+            if not os.read(master, 4096):
+                break
+        except OSError:
+            break
+os.close(master)
+sys.exit(p.wait(timeout=5))
+PY
+assert_eq "130" "$SETUP_CANCEL_RC" "sbox setup interactive PTY Ctrl-C exits 130"
+if [[ ! -e "$SETUP_CANCEL_STATE" ]]; then
+  pass "sbox setup cancelled via Ctrl-C leaves zero state behind"
+else
+  fail "sbox setup cancelled via Ctrl-C unexpectedly created state dir"
+fi
+
 echo ""
 echo "Layer 0 (sbox & shell-hook) Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed."
 [[ "$FAIL_COUNT" -eq 0 ]]

@@ -121,6 +121,8 @@ Default / Enter / Run:
 Port Forwarding & Lifecycle:
   sbox [--strict|--vm-dev] [--allow-strict] forward <port> [host_port]
                                           Forward guest port to 127.0.0.1:<host_port> (1024..65535)
+  sbox setup [--agents <list>] [--shell-hook|--no-shell-hook] [--no-login]
+                                          Interactive one-shot setup (install + update + login)
   sbox update [--agents <list>] [--login|--no-login]
                                           Build/rebuild and seal sbox-base
   sbox login                              Open each enabled agent in sbox-base (sign in + first-run wizard) and re-seal
@@ -1658,6 +1660,226 @@ def cmd_install(args: List[str]) -> None:
                 sys.stdout.write(f"  Add 'export PATH=\"$HOME/.local/bin:$PATH\"' to your shell profile, or run: {bin_dst}\n")
 
     sys.stdout.write("\nsbox installation complete.\n")
+
+
+AGENT_DESCRIPTIONS = (
+    ("claude", "Claude Code"),
+    ("codex", "Codex CLI"),
+    ("agy", "Antigravity CLI"),
+)
+
+
+def _read_raw_key(fd: int) -> str:
+    b = os.read(fd, 1)
+    if not b:
+        return "EOF"
+    if b == b"\x03":
+        return "CTRL_C"
+    if b in (b"\r", b"\n"):
+        return "ENTER"
+    if b == b" ":
+        return "SPACE"
+    if b == b"\x1b":
+        # Check for ANSI arrow escape sequence (\x1b[A / \x1b[B) without blocking forever on plain Esc
+        import select
+        if select.select([fd], [], [], 0.05)[0]:
+            b2 = os.read(fd, 1)
+            if b2 in (b"[", b"O") and select.select([fd], [], [], 0.05)[0]:
+                b3 = os.read(fd, 1)
+                if b3 == b"A":
+                    return "UP"
+                if b3 == b"B":
+                    return "DOWN"
+                return "OTHER"
+            return "OTHER"
+        return "ESC"
+    if b in (b"k", b"K"):
+        return "UP"
+    if b in (b"j", b"J"):
+        return "DOWN"
+    if b in (b"a", b"A"):
+        return "ALL"
+    if b in (b"q", b"Q"):
+        return "ESC"
+    return "OTHER"
+
+
+def _prompt_multiselect_agents(initial_agents: Sequence[str]) -> str:
+    selected = [agent in initial_agents for agent, _ in AGENT_DESCRIPTIONS]
+    if not any(selected):
+        selected = [True] * len(AGENT_DESCRIPTIONS)
+
+    fd = sys.stdin.fileno()
+    try:
+        import termios
+        import tty
+        old_settings = termios.tcgetattr(fd)
+    except Exception:
+        # Fallback for terminals without termios support
+        sys.stderr.write("Select coding agents to enable (comma-separated, e.g. claude,codex,agy) [claude,codex,agy]: ")
+        sys.stderr.flush()
+        line = sys.stdin.readline()
+        if not line:
+            die("Setup aborted.", code=130)
+        raw = line.strip() or ",".join(initial_agents) or "claude,codex,agy"
+        return validate_agents_list(raw)
+
+    use_color = not os.environ.get("NO_COLOR") and sys.stderr.isatty()
+    c_rst = "\033[0m" if use_color else ""
+    c_bold = "\033[1m" if use_color else ""
+    c_dim = "\033[2m" if use_color else ""
+    c_cyan = "\033[36m" if use_color else ""
+    c_grn = "\033[32m" if use_color else ""
+    c_ylw = "\033[33m" if use_color else ""
+
+    cursor = 0
+    warn_msg = ""
+    rendered_lines = 0
+
+    def render() -> None:
+        nonlocal rendered_lines
+        if rendered_lines > 0:
+            sys.stderr.write(f"\033[{rendered_lines}A")
+        lines = [
+            f"  {c_bold}Select coding agents to install in the sandbox:{c_rst} {c_dim}(↑/↓ move, Space toggle, a all, Enter confirm){c_rst}",
+        ]
+        for idx, (agent, desc) in enumerate(AGENT_DESCRIPTIONS):
+            pointer = f"{c_cyan}❯{c_rst}" if idx == cursor else " "
+            box = f"{c_grn}[x]{c_rst}" if selected[idx] else f"{c_dim}[ ]{c_rst}"
+            label = f"{c_bold}{agent:<7}{c_rst}" if idx == cursor else f"{agent:<7}"
+            lines.append(f"  {pointer} {box} {label} {c_dim}{desc}{c_rst}")
+        if warn_msg:
+            lines.append(f"  {c_ylw}{warn_msg}{c_rst}")
+        else:
+            lines.append("")
+        for ln in lines:
+            sys.stderr.write(f"\r{ln}\033[K\n")
+        sys.stderr.flush()
+        rendered_lines = len(lines)
+
+    sys.stderr.write("\033[?25l")
+    sys.stderr.flush()
+    try:
+        tty.setraw(fd)
+        render()
+        while True:
+            key = _read_raw_key(fd)
+            warn_msg = ""
+            if key == "UP":
+                cursor = (cursor - 1) % len(AGENT_DESCRIPTIONS)
+                render()
+            elif key == "DOWN":
+                cursor = (cursor + 1) % len(AGENT_DESCRIPTIONS)
+                render()
+            elif key == "SPACE":
+                selected[cursor] = not selected[cursor]
+                render()
+            elif key == "ALL":
+                target = not all(selected)
+                selected = [target] * len(AGENT_DESCRIPTIONS)
+                render()
+            elif key == "ENTER":
+                chosen = [agent for (agent, _), is_sel in zip(AGENT_DESCRIPTIONS, selected) if is_sel]
+                if not chosen:
+                    warn_msg = "Please select at least one agent (press Space to toggle)."
+                    render()
+                    continue
+                return ",".join(chosen)
+            elif key in ("CTRL_C", "ESC", "EOF"):
+                sys.stderr.write("\r\n")
+                sys.stderr.flush()
+                die("Setup cancelled.", code=130)
+    finally:
+        try:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+        except Exception:
+            pass
+        sys.stderr.write("\033[?25h")
+        sys.stderr.flush()
+
+
+def cmd_setup(args: List[str]) -> None:
+    agents_raw = ""
+    shell_hook_opt: Optional[bool] = None
+    run_login = True
+
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--agents":
+            if i + 1 >= len(args):
+                die("--agents requires an argument")
+            agents_raw = args[i + 1]
+            i += 2
+        elif arg.startswith("--agents="):
+            agents_raw = arg[len("--agents="):]
+            i += 1
+        elif arg == "--shell-hook":
+            shell_hook_opt = True
+            i += 1
+        elif arg == "--no-shell-hook":
+            shell_hook_opt = False
+            i += 1
+        elif arg == "--no-login":
+            run_login = False
+            i += 1
+        elif arg in ("-h", "--help"):
+            usage()
+            sys.exit(0)
+        else:
+            die(f"Unknown option for setup: {arg}")
+
+    needs_tty = (not agents_raw) or (shell_hook_opt is None) or run_login
+    if needs_tty and not (sys.stdin.isatty() and sys.stdout.isatty()):
+        die(
+            "'sbox setup' requires an interactive terminal "
+            "(or pass --agents <list> --no-shell-hook --no-login for non-interactive setup)."
+        )
+
+    check_lima_version()
+    resolve_skill_dir()
+
+    if agents_raw:
+        agents_clean = validate_agents_list(agents_raw)
+    else:
+        existing = load_enabled_agents().split(",")
+        sys.stderr.write("\n")
+        agents_clean = _prompt_multiselect_agents(existing)
+        sys.stderr.write(f"  Selected agents: {agents_clean}\n\n")
+        sys.stderr.flush()
+
+    if shell_hook_opt is None:
+        sys.stderr.write(
+            f"  Enable interactive sandbox prompt when running {agents_clean.replace(',', '/')} in your terminal? [Y/n]: "
+        )
+        sys.stderr.flush()
+        reply = sys.stdin.readline()
+        if reply == "":
+            die("Setup aborted.", code=130)
+        shell_hook_opt = reply.strip().lower() not in ("n", "no")
+
+    total_steps = 3 if run_login else 2
+    sys.stderr.write(f"\n[1/{total_steps}] Installing sbox configuration...\n")
+    sys.stderr.flush()
+    install_args = ["--agents", agents_clean]
+    if not shell_hook_opt:
+        install_args.append("--no-shell-hook")
+    cmd_install(install_args)
+
+    sys.stderr.write(f"\n[2/{total_steps}] Building and sealing reusable base sandboxes (this may take 2-4 minutes)...\n")
+    sys.stderr.flush()
+    cmd_update(["--agents", agents_clean, "--no-login"])
+
+    if run_login:
+        sys.stderr.write(f"\n[3/{total_steps}] Launching one-time sign-in & first-run setup inside sbox-base...\n")
+        sys.stderr.flush()
+        cmd_login([])
+
+    sys.stderr.write("\nSetup complete!\n")
+    if shell_hook_opt:
+        sys.stderr.write("  Open a new terminal tab so the shell prompt hook loads, then run any enabled agent in a project folder.\n")
+    else:
+        sys.stderr.write(f"  Run 'sbox {agents_clean.split(',')[0]}' (or 'sbox') inside any project folder.\n")
 
 
 def validate_state_root_for_delete(sr: str) -> None:
@@ -3360,6 +3582,8 @@ def main() -> int:
         cmd_exec(sub_args, mode_flag)
     elif subcmd == "forward":
         cmd_forward(sub_args, mode_flag, allow_strict)
+    elif subcmd == "setup":
+        cmd_setup(sub_args)
     elif subcmd == "update":
         cmd_update(sub_args)
     elif subcmd == "login":
