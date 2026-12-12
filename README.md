@@ -1,8 +1,8 @@
 <div align="center">
 
-# 🔒 `sbox` — Isolated Sandboxes for Coding Agents
+# 🔒 `sbox`: Isolated Sandboxes for Coding Agents
 
-**Let autonomous coding agents run unencumbered — while keeping your Mac locked down.**
+**Let autonomous coding agents run unencumbered, while keeping your Mac locked down.**
 
 [![macOS Apple Silicon](https://img.shields.io/badge/macOS-Apple%20Silicon-000000?logo=apple&logoColor=white)](#-compatibility--requirements)
 [![Lima >= 2.3.0](https://img.shields.io/badge/Lima-%3E%3D%202.3.0-2E8B57)](#-compatibility--requirements)
@@ -10,7 +10,7 @@
 [![Agents: Claude · AGY · Codex](https://img.shields.io/badge/Agents-Claude%20%C2%B7%20AGY%20%C2%B7%20Codex-6E40C9)](#-quick-start)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-*One portable **Agent Skill** & fast **host CLI** for running **Claude Code**, **Antigravity (`agy`)**, and **Codex CLI** inside isolated Apple Silicon Linux VMs — with their own Docker, dev tools, ~5–10s per-project startup, and zero host credentials.*
+*One portable **Agent Skill** & fast **host CLI** for running **Claude Code**, **Antigravity (`agy`)**, and **Codex CLI** inside isolated Apple Silicon Linux VMs, with their own Docker, dev tools, ~5–10s per-project startup, and zero host credentials.*
 
 </div>
 
@@ -20,11 +20,11 @@
 
 Running autonomous coding agents directly on your Mac means choosing between **endless permission prompts** or **exposing your home folder, SSH keys, cloud credentials, and local network**. `sbox` removes that trade-off:
 
-- ⚡ **Unencumbered speed, real isolation** — Agents get a full Linux sandbox with private Docker, language runtimes, headless browser dependencies, and build tools — with inner permission prompts disabled because the VM itself is the security boundary.
-- 🚀 **5–10 second project startup** — Build your reusable base sandbox once (~2–4 min). Every new project then spins up its own clean sandbox in seconds and resumes in ~1s when warm.
-- 💻 **Keep your Mac IDE workflow** — In standard mode, edits sync live with your project folder so you can review diffs, browse files, and use your favorite editor on macOS as usual.
-- 🛡️ **Zero-trust `--strict` mode for untrusted repos** — Clones from a separate zero-credential base with a **read-only** host mount, then exports screened per-repo `.patch` files for you to review before applying.
-- 🔌 **Cross-harness by design** — Ships as a single portable **Agent Skill** with native plugin manifests for **Antigravity**, **Claude Code**, and **Codex CLI** — or runs standalone from any terminal.
+- ⚡ **Unencumbered speed, real isolation:** Agents get a full Linux sandbox with private Docker, language runtimes, headless browser dependencies, and build tools. Inner permission prompts are disabled because the VM itself is the security boundary.
+- 🚀 **5–10 second project startup:** Build your reusable base sandbox once (~2–4 min). Every new project then spins up its own clean sandbox in seconds and resumes in ~1s when warm.
+- 💻 **Keep your Mac IDE workflow:** In standard mode, edits sync live with your project folder so you can review diffs, browse files, and use your favorite editor on macOS as usual.
+- 🛡️ **Zero-trust `--strict` mode for untrusted repos:** Clones from a separate zero-credential base with a **read-only** host mount, then exports screened per-repo `.patch` files for you to review before applying.
+- 🔌 **Cross-harness by design:** Ships as a single portable **Agent Skill** with native plugin manifests for **Antigravity**, **Claude Code**, and **Codex CLI**, or runs standalone from any terminal.
 
 ```mermaid
 flowchart LR
@@ -56,34 +56,50 @@ flowchart LR
 | Requirement | Supported |
 | :--- | :--- |
 | **Machine & OS** | Apple Silicon Mac (`arm64`), macOS 13+ |
-| **VM Engine** | **Lima `>= 2.3.0`** (`brew install lima`) — the only third-party host dependency |
-| **Runtime** | **Python 3** (standard library only — included with Xcode Command Line Tools or `brew install python`) |
-| **Coding Agents** | **Claude Code** (`claude`), **Antigravity CLI** (`agy`), **Codex CLI** (`codex`) |
+| **VM Engine** | **Lima `>= 2.3.0`** (`brew install lima`), the only third-party host dependency |
+| **Runtime** | **Python 3** (standard library only; included with Xcode Command Line Tools or `brew install python`) |
+| **Coding Agents** | **Claude Code** (`claude`), **Antigravity CLI** (`agy`), **Codex CLI** (`codex`). **Not required on your Mac**: they are installed automatically inside the sandbox VM, so you only need accounts/logins for the ones you use. |
 | **Host Shells** | `zsh` and `bash` (for the optional terminal gateway prompt) |
 
 ---
 
 ## 🚀 Quick Start
 
-### 1️⃣ Guided Setup Inside Your Agent Harness *(Recommended)*
+Choose **one** of the three options below depending on how you prefer to set up `sbox`:
 
-Install the skill in your harness, then invoke **`agent-sandbox-bootstrap`**. The agent checks your prerequisites, asks which agents you want, installs `sbox`, and builds your base sandboxes hands-free.
+### Option A: Guided Setup Inside Your Agent Harness *(Recommended)*
+
+Install the skill in your harness, then let your agent check prerequisites, install `sbox`, and build your base sandboxes hands-free.
+
+**1. Install the skill in your harness:**
 
 ```bash
 # Universal install (Antigravity, Claude Code, Codex, Cursor, etc.):
-npx skills add <owner>/<repo> -g
-
-# Claude Code native plugin marketplace:
-# /plugin marketplace add <owner>/<repo>
+npx skills add rjclarke7/sbox -g
 
 # Antigravity local plugin (appears immediately in Customizations):
-git clone https://github.com/<owner>/<repo>.git ~/.gemini/config/plugins/agent-sandbox-bootstrap
+git clone https://github.com/rjclarke7/sbox.git ~/.gemini/config/plugins/agent-sandbox-bootstrap
 
 # Codex / manual local skill copy:
 cp -R skills/agent-sandbox-bootstrap ~/.agents/skills/agent-sandbox-bootstrap
 ```
 
-### 2️⃣ Direct Terminal Setup
+Or inside **Claude Code**, run the plugin marketplace slash commands directly:
+
+```text
+/plugin marketplace add rjclarke7/sbox
+/plugin install agent-sandbox-bootstrap@agent-sandbox-bootstrap
+```
+
+**2. Trigger guided setup in your agent chat (copy & paste):**
+
+> Use the `agent-sandbox-bootstrap` skill to set up an isolated sandbox on this Mac for my coding agents.
+
+---
+
+### Option B: Direct Terminal Setup
+
+Prefer setting it up directly from your terminal without an agent harness? Clone the repo (or download it) and run:
 
 ```bash
 # 1. Install sbox + optional padlock terminal prompt (add --no-shell-hook to leave dotfiles untouched)
@@ -96,7 +112,9 @@ skills/agent-sandbox-bootstrap/scripts/sbox install --agents claude,codex,agy
 sbox login
 ```
 
-### 3️⃣ Zero-Install Portable Script
+---
+
+### Option C: Zero-Install Portable Script
 
 Want to audit a single self-contained file or spin up a sandbox on another Mac without installing `sbox`?
 
@@ -151,10 +169,10 @@ Enable the shell hook during install and just keep typing `claude`, `agy`, or `c
 <details>
 <summary><b>⚙️ Advanced / Auditing Commands</b> (click to expand)</summary>
 
-- `sbox create --workspace <dir> [--name <vm>] [--strict] [--cpus 4] [--memory 8] [--disk 60] --artifact-only` — Generate an auditable, standalone Python bootstrap script without running it.
-- `sbox verify <vm-name> [--expected-mounts <n>] [--strict]` — Verify isolation invariants, network blocks, and dev capabilities on a running sandbox.
-- `sbox validate-patch <file.patch>` — Screen any patch file against the strict security rules before applying it on your Mac.
-- `sbox --version` / `sbox --help` — Print CLI version or complete option reference.
+- `sbox create --workspace <dir> [--name <vm>] [--strict] [--cpus 4] [--memory 8] [--disk 60] --artifact-only`: Generate an auditable, standalone Python bootstrap script without running it.
+- `sbox verify <vm-name> [--expected-mounts <n>] [--strict]`: Verify isolation invariants, network blocks, and dev capabilities on a running sandbox.
+- `sbox validate-patch <file.patch>`: Screen any patch file against the strict security rules before applying it on your Mac.
+- `sbox --version` / `sbox --help`: Print CLI version or complete option reference.
 
 </details>
 
@@ -175,9 +193,9 @@ Instead of fragile outbound domain allowlists that constantly break `npm`, `pip`
 
 > [!NOTE]
 > **Honest Limitations:**
-> - **Standard mode (`vm-dev`)** is built for trusted everyday projects: your agent's revocable OAuth session lives inside the VM and workspace edits sync directly to your Mac. Review diffs before running host tools — and use **`--strict`** for untrusted repositories.
+> - **Standard mode (`vm-dev`)** is built for trusted everyday projects: your agent's revocable OAuth session lives inside the VM and workspace edits sync directly to your Mac. Review diffs before running host tools, and use **`--strict`** for untrusted repositories.
 > - **Escalation Contract:** Every sandbox instructs agents to stop and ask you for high-level host actions (like `git push` or cloning a private repo) instead of attempting workarounds.
-> - For the complete threat model — including IDE Remote-SSH caveats, host DNS behavior, and patch screening details — read [threat-model.md](skills/agent-sandbox-bootstrap/references/threat-model.md) and [escalation-contract.md](skills/agent-sandbox-bootstrap/references/escalation-contract.md).
+> - For the complete threat model (including IDE Remote-SSH caveats, host DNS behavior, and patch screening details), read [threat-model.md](skills/agent-sandbox-bootstrap/references/threat-model.md) and [escalation-contract.md](skills/agent-sandbox-bootstrap/references/escalation-contract.md).
 
 ---
 
@@ -193,12 +211,12 @@ Shows what will be removed and asks to confirm before deleting tracked `sbox` VM
 
 ## 🗂️ Repository Layout & Verification
 
-- `skills/agent-sandbox-bootstrap/` — Canonical cross-harness Agent Skill (`SKILL.md`, `scripts/sbox`, `scripts/shell-hook.sh`, `assets/lima-dev.yaml`, and security references)
-- `plugin.json` & `.claude-plugin/` — Native plugin manifests for Antigravity and Claude Code
-- `evals/` — Automated verification suite (static & mocked host tests, live disposable VM security & capability checks, and offline agentic grader tests)
+- `skills/agent-sandbox-bootstrap/`: Canonical cross-harness Agent Skill (`SKILL.md`, `scripts/sbox`, `scripts/shell-hook.sh`, `assets/lima-dev.yaml`, and security references)
+- `plugin.json` & `.claude-plugin/`: Native plugin manifests for Antigravity and Claude Code
+- `evals/`: Automated verification suite (static & mocked host tests, live disposable VM security & capability checks, and offline agentic grader tests)
 
 ```bash
-# Fast host verification (syntax, linting, unit & mocked CLI/hook tests, grader self-test — $0, ~15s)
+# Fast host verification (syntax, linting, unit & mocked CLI/hook tests, grader self-test; $0, ~15s)
 ./evals/run-evals.sh --layer 0
 
 # Live disposable Lima VM security, capability, and full lifecycle checks ($0, zero LLM calls)
