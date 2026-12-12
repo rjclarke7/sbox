@@ -48,7 +48,7 @@ assert_fails() {
 
 echo "=== Layer 0: Static & Deterministic Bootstrap Evals ==="
 
-# 1. Python, Bash, & POSIX shell syntax checks
+# 1. Python, Bash, POSIX sh, and Ruby (Homebrew Formula) syntax checks
 for pyf in "$SBOX" "$GRADE_PY"; do
   if python3 -m py_compile "$pyf"; then
     pass "python3 -m py_compile $(basename "$pyf")"
@@ -56,6 +56,14 @@ for pyf in "$SBOX" "$GRADE_PY"; do
     fail "python3 -m py_compile $(basename "$pyf")"
   fi
 done
+
+if command -v ruby >/dev/null 2>&1 && [[ -f "$REPO_ROOT/Formula/sbox.rb" ]]; then
+  if ruby -c "$REPO_ROOT/Formula/sbox.rb" >/dev/null 2>&1; then
+    pass "ruby -c Formula/sbox.rb"
+  else
+    fail "ruby -c Formula/sbox.rb"
+  fi
+fi
 
 for f in "$RUN_EVALS" "$TEST_BOOTSTRAP_STATIC" "$TEST_SBOX_HOOK" "$TEST_SBOX_LIVE" "$TEST_SECURITY" "$TEST_CAPABILITIES"; do
   if bash -n "$f"; then

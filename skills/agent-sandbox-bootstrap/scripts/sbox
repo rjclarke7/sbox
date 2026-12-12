@@ -152,15 +152,25 @@ Pre-subcommand flags (must appear before <subcommand|agent>):
     )
 
 
+def is_homebrew_managed() -> bool:
+    try:
+        resolved = os.path.realpath(__file__)
+    except OSError:
+        resolved = __file__
+    return "/Cellar/sbox/" in resolved
+
+
 def resolve_skill_dir() -> Path:
     state_root = Path(get_state_root())
     home = Path.home()
+    resolved_parent = Path(__file__).resolve().parent.parent
     candidates: List[Path] = []
     env_dir = os.environ.get("AGENT_SANDBOX_SKILL_DIR", "")
     if env_dir:
         candidates.append(Path(env_dir))
     candidates.extend([
-        Path(__file__).resolve().parent.parent,
+        resolved_parent,
+        resolved_parent / "share" / "sbox",
         state_root / "runtime",
         home / ".agents/skills/agent-sandbox-bootstrap",
         home / ".claude/skills/agent-sandbox-bootstrap",
@@ -1614,10 +1624,16 @@ def cmd_install(args: List[str]) -> None:
     install_runtime_assets(skill_dir)
 
     bin_dir = os.path.expanduser("~/.local/bin")
-    os.makedirs(bin_dir, exist_ok=True)
     bin_dst = os.path.join(bin_dir, "sbox")
-    _install_file_atomic(str(sbox_src), bin_dst, 0o755)
-    sys.stdout.write(f"Installed sbox: {bin_dst} (0755)\n")
+    hb_managed = is_homebrew_managed()
+    if hb_managed:
+        sys.stdout.write(f"Detected Homebrew-managed sbox ({os.path.realpath(__file__)}); skipping {bin_dst} copy.\n")
+        if os.path.lexists(bin_dst):
+            sys.stdout.write(f"Note: {bin_dst} also exists and may shadow Homebrew's sbox; remove it with 'rm {bin_dst}' if desired.\n")
+    else:
+        os.makedirs(bin_dir, exist_ok=True)
+        _install_file_atomic(str(sbox_src), bin_dst, 0o755)
+        sys.stdout.write(f"Installed sbox: {bin_dst} (0755)\n")
 
     if agents_clean:
         save_enabled_agents(agents_clean)
@@ -1635,10 +1651,11 @@ def cmd_install(args: List[str]) -> None:
         sys.stdout.write("Configured terminal prompt in ~/.zshrc and ~/.bashrc\n")
     else:
         sys.stdout.write("Skipped terminal prompt setup (--no-shell-hook).\n")
-        path_parts = os.environ.get("PATH", "").split(os.pathsep)
-        if bin_dir not in path_parts:
-            sys.stdout.write(f"Note: {bin_dir} is not currently on your PATH.\n")
-            sys.stdout.write(f"  Add 'export PATH=\"$HOME/.local/bin:$PATH\"' to your shell profile, or run: {bin_dst}\n")
+        if not hb_managed:
+            path_parts = os.environ.get("PATH", "").split(os.pathsep)
+            if bin_dir not in path_parts:
+                sys.stdout.write(f"Note: {bin_dir} is not currently on your PATH.\n")
+                sys.stdout.write(f"  Add 'export PATH=\"$HOME/.local/bin:$PATH\"' to your shell profile, or run: {bin_dst}\n")
 
     sys.stdout.write("\nsbox installation complete.\n")
 
@@ -1756,6 +1773,8 @@ def cmd_uninstall(args: List[str]) -> None:
         "Uninstall complete (tracked sbox VMs, CLI, terminal hooks, and state removed; "
         "your installed skill and ~/Library/Caches/lima are untouched).\n"
     )
+    if is_homebrew_managed():
+        sys.stdout.write("Note: To remove the Homebrew-managed CLI itself, run: brew uninstall sbox\n")
 
 
 def _fmt_disk(val: object) -> str:

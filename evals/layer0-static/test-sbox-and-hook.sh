@@ -1268,6 +1268,37 @@ env -i HOME="$SCOPED_HOME" AGENT_SANDBOX_STATE_ROOT="$SCOPED_STATE" PATH="/usr/b
   bash -ic 'cd "'"$SENS_AWS_DIR"'" && . "'"$SKILL_DIR"'/scripts/shell-hook.sh" && claude' </dev/null >/dev/null 2>&1 || SENS_RC=$?
 assert_eq "126" "$SENS_RC" "F-10: shell-hook blocks ~/.aws in non-TTY even with saved host dir-prefs (exit 126)"
 
+# 7. Homebrew Cellar layout tests (pkgshare asset resolution, skip ~/.local/bin/sbox copy, uninstall reminder)
+HB_ROOT="$TMP_ROOT/homebrew-sim"
+HB_CELLAR="$HB_ROOT/Cellar/sbox/1.0.0"
+HB_HOME="$TMP_ROOT/hb-home"
+HB_STATE="$TMP_ROOT/hb-state"
+mkdir -p "$HB_CELLAR/bin" "$HB_CELLAR/share/sbox/assets" "$HB_CELLAR/share/sbox/references" "$HB_CELLAR/share/sbox/scripts" "$HB_ROOT/bin" "$HB_HOME"
+cp "$SBOX_BIN" "$HB_CELLAR/bin/sbox"
+chmod 0755 "$HB_CELLAR/bin/sbox"
+cp "$SKILL_DIR/assets/lima-dev.yaml" "$HB_CELLAR/share/sbox/assets/lima-dev.yaml"
+cp "$SKILL_DIR/references/escalation-contract.md" "$HB_CELLAR/share/sbox/references/escalation-contract.md"
+cp "$SKILL_DIR/scripts/shell-hook.sh" "$HB_CELLAR/share/sbox/scripts/shell-hook.sh"
+ln -s "$HB_CELLAR/bin/sbox" "$HB_ROOT/bin/sbox"
+
+HB_EXPORT_OUT="$(env -i HOME="$HB_HOME" AGENT_SANDBOX_STATE_ROOT="$HB_STATE" PATH="/usr/bin:/bin" "$HB_ROOT/bin/sbox" export-script --print-script 2>/dev/null || true)"
+assert_contains "$HB_EXPORT_OUT" "MIN_LIMA_VERSION" "Homebrew Cellar layout resolves pkgshare assets without AGENT_SANDBOX_SKILL_DIR"
+
+HB_INST_OUT="$(env -i HOME="$HB_HOME" AGENT_SANDBOX_STATE_ROOT="$HB_STATE" PATH="/usr/bin:/bin" "$HB_ROOT/bin/sbox" install --agents claude --no-shell-hook </dev/null 2>&1 || true)"
+if [[ ! -e "$HB_HOME/.local/bin/sbox" ]] && [[ -f "$HB_STATE/enabled-agents" ]] && [[ -f "$HB_STATE/.agent-sandbox-state-marker" ]]; then
+  pass "Homebrew sbox install skips ~/.local/bin/sbox copy while configuring state and enabled-agents"
+else
+  fail "Homebrew sbox install created ~/.local/bin/sbox or missed state files: $HB_INST_OUT"
+fi
+assert_contains "$HB_INST_OUT" "Homebrew-managed" "Homebrew sbox install reports Homebrew-managed detection"
+
+HB_UNINST_OUT="$(env -i HOME="$HB_HOME" AGENT_SANDBOX_STATE_ROOT="$HB_STATE" PATH="/usr/bin:/bin" "$HB_ROOT/bin/sbox" uninstall -y </dev/null 2>&1 || true)"
+if [[ ! -e "$HB_STATE" ]] && grep -Fq "brew uninstall sbox" <<< "$HB_UNINST_OUT"; then
+  pass "Homebrew sbox uninstall cleans state and prints brew uninstall sbox reminder"
+else
+  fail "Homebrew sbox uninstall did not clean state or print brew reminder: $HB_UNINST_OUT"
+fi
+
 echo ""
 echo "Layer 0 (sbox & shell-hook) Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed."
 [[ "$FAIL_COUNT" -eq 0 ]]

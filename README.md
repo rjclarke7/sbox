@@ -97,15 +97,30 @@ Or inside **Claude Code**, run the plugin marketplace slash commands directly:
 
 ---
 
-### Option B: Direct Terminal Setup
+### Option B: Install via Homebrew or Direct Terminal Setup
 
-Prefer setting it up directly from your terminal without an agent harness? Clone the repo (or download it) and run:
+**With Homebrew** (automatically installs Lima too):
+
+```bash
+# Install from main (or once v1.0.0 is tagged, omit --HEAD):
+brew tap rjclarke7/sbox https://github.com/rjclarke7/sbox
+brew install --HEAD rjclarke7/sbox/sbox
+
+# Configure agents & optional terminal prompt (add --no-shell-hook to leave dotfiles untouched):
+sbox install --agents claude,codex,agy
+
+# Build the reusable base sandboxes once (~2-4 minutes) and sign in once:
+sbox update
+sbox login
+```
+
+**Without Homebrew** (from a cloned repo):
 
 ```bash
 # 1. Install sbox + optional padlock terminal prompt (add --no-shell-hook to leave dotfiles untouched)
 skills/agent-sandbox-bootstrap/scripts/sbox install --agents claude,codex,agy
 
-# 2. Build the reusable base sandboxes once (~2–4 minutes)
+# 2. Build the reusable base sandboxes once (~2-4 minutes)
 ~/.local/bin/sbox update
 
 # 3. Sign in once in the working base so future projects skip login & setup wizards
@@ -212,6 +227,7 @@ Shows what will be removed and asks to confirm before deleting tracked `sbox` VM
 ## 🗂️ Repository Layout & Verification
 
 - `skills/agent-sandbox-bootstrap/`: Canonical cross-harness Agent Skill (`SKILL.md`, `scripts/sbox`, `scripts/shell-hook.sh`, `assets/lima-dev.yaml`, and security references)
+- `Formula/sbox.rb`: Homebrew formula (`brew install --HEAD rjclarke7/sbox/sbox`)
 - `plugin.json` & `.claude-plugin/`: Native plugin manifests for Antigravity and Claude Code
 - `evals/`: Automated verification suite (static & mocked host tests, live disposable VM security & capability checks, and offline agentic grader tests)
 

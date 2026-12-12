@@ -25,6 +25,7 @@ _asb_run_tool() {
   _asb_tool="$1"; shift
   if [ -x "$HOME/.local/bin/sbox" ]; then _asb_sbox="$HOME/.local/bin/sbox"
   elif [ -x "/opt/homebrew/bin/sbox" ]; then _asb_sbox="/opt/homebrew/bin/sbox"
+  elif [ -x "/usr/local/bin/sbox" ]; then _asb_sbox="/usr/local/bin/sbox"
   else _asb_sbox="$HOME/.local/bin/sbox"; fi
   _asb_rc=0
   SBOX_CALLER="$_asb_sbox" "$_asb_sbox" _gate "$_asb_tool" || _asb_rc=$?
