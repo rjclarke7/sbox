@@ -575,7 +575,15 @@ case "$cmd" in
       esac
     done
     [[ -n "$inst" ]] && [[ -d "$LIMA_HOME_DIR/$inst" ]] || exit 1
-    printf '%s\n' "$set_expr" > "$LIMA_HOME_DIR/$inst/lima.yaml"
+    if [[ -f "$LIMA_HOME_DIR/$inst/status" ]] && [[ "$(cat "$LIMA_HOME_DIR/$inst/status")" == "Running" ]]; then
+      echo "instance \"$inst\" is running; stop it first" >&2
+      exit 1
+    fi
+    if grep -Fq '"hostPort"' <<< "$set_expr"; then
+      printf 'hostLoopback: false\nportForwards:\n  - guestPort: 1455\n    hostPort: 1455\n' > "$LIMA_HOME_DIR/$inst/lima.yaml"
+    else
+      printf 'hostLoopback: false\nportForwards:\n  - guestPort: 443\n    ignore: true\n' > "$LIMA_HOME_DIR/$inst/lima.yaml"
+    fi
     ;;
   clone)
     printf 'CLONE:%s\n' "$*" >> "${MOCK_LIMA_LOG}"

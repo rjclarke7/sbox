@@ -1416,11 +1416,8 @@ def cmd_login(args: List[str]) -> None:
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         try:
-            try:
-                configure_base_port_forwards("sbox-base", "locked")
-            except Exception:
-                pass
             subprocess.run(["limactl", "stop", "sbox-base"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            configure_base_port_forwards("sbox-base", "locked")
         finally:
             signal.signal(signal.SIGINT, old_int)
             signal.signal(signal.SIGTERM, old_term)
@@ -1442,12 +1439,24 @@ def cmd_login(args: List[str]) -> None:
             r = subprocess.run(["limactl", "shell", "sbox-base", "--", "bash", "-lc", f"BROWSER=echo {agent}"])
             if r.returncode != 0:
                 sys.stderr.write(f"WARNING: '{agent}' exited non-zero; continuing sbox-base seal.\n")
-    finally:
+    except BaseException:
+        try:
+            _restore_locked()
+        except BaseException as exc:
+            sys.stderr.write(f"WARNING: Failed to restore locked portForwards on sbox-base: {exc}\n")
+        raise
+    else:
         _restore_locked()
 
     post_status = lima_instance_status("sbox-base") or "unknown"
     if post_status != "Stopped":
         die(f"Failed to stop 'sbox-base' cleanly after login (status: {post_status}); leaving unsealed.")
+
+    base_lima_yaml = os.path.join(get_lima_home(), "sbox-base", "lima.yaml")
+    if os.path.isfile(base_lima_yaml):
+        with open(base_lima_yaml, "r", encoding="utf-8", errors="surrogateescape") as f:
+            if re.search(r"^\s*hostPort(?:Range)?:", f.read(), re.MULTILINE):
+                die("Failed to lock portForwards on 'sbox-base' after login; leaving unsealed.")
 
     write_seal(seal_file, "sbox-base", agents_clean, prev_versions, lima_yaml, contract_md, lima_version)
     sys.stdout.write("Updated agent logins, locked port forwards, and re-sealed sbox-base.\n")
