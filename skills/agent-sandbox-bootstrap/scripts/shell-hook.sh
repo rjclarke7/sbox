@@ -10,14 +10,20 @@ case ":${PATH:-}:" in
     ;;
 esac
 
+_asb_is_owned_regular_file() {
+  [ -f "$1" ] && [ ! -L "$1" ] || return 1
+  _asb_file_uid="$(stat -f '%u' "$1" 2>/dev/null || stat -c '%u' "$1" 2>/dev/null || id -u)"
+  [ "$_asb_file_uid" = "$(id -u)" ]
+}
+
 _asb_enabled_agents="claude,codex,agy"
 _asb_agents_file="${AGENT_SANDBOX_STATE_ROOT:-$HOME/.local/state/agent-sandbox}/enabled-agents"
-if [ -f "$_asb_agents_file" ] && [ -O "$_asb_agents_file" ] && [ ! -L "$_asb_agents_file" ]; then
+if _asb_is_owned_regular_file "$_asb_agents_file"; then
   if IFS= read -r _asb_enabled_line < "$_asb_agents_file"; then
     [ -n "$_asb_enabled_line" ] && _asb_enabled_agents="$_asb_enabled_line"
   fi
 fi
-unset _asb_agents_file _asb_enabled_line
+unset _asb_agents_file _asb_enabled_line _asb_file_uid
 
 case ",$_asb_enabled_agents," in
   *,claude,*) unalias claude 2>/dev/null || true ;;
@@ -64,7 +70,7 @@ _asb_lookup_pref() {
 
   _asb_state_root="${AGENT_SANDBOX_STATE_ROOT:-$HOME/.local/state/agent-sandbox}"
   _asb_prefs_file="$_asb_state_root/dir-prefs"
-  [ -f "$_asb_prefs_file" ] || return 0
+  _asb_is_owned_regular_file "$_asb_prefs_file" || return 0
 
   _asb_tab="$(printf '\t')"
   while IFS= read -r _asb_line || [ -n "$_asb_line" ]; do
@@ -221,9 +227,10 @@ _asb_print_gate_prompt() {
   fi
 
   _asb_disp_root="$_asb_project_root"
+  _asb_tilde='~'
   case "$_asb_disp_root" in
     "$_asb_home_real"/*)
-      _asb_disp_root="~/${_asb_disp_root#"$_asb_home_real"/}"
+      _asb_disp_root="${_asb_tilde}/${_asb_disp_root#"$_asb_home_real"/}"
       ;;
   esac
 
@@ -296,11 +303,33 @@ _asb_run_tool() {
     return "$1"
   fi
 
-  # Interactive TTY: bypass sandbox for /, $HOME, and ~/.ssh
+  # M3: Interactive TTY in /, $HOME, or ~/.ssh — never silently run unsandboxed; confirm explicitly.
   case "$_asb_cwd_real" in
     "/"|"$_asb_home_real"|"$_asb_home_real/.ssh"|"$_asb_home_real/.ssh/"*)
-      printf '%s\n' "[HOST — UNSANDBOXED]" >&2
-      command "$_asb_tool" ${1+"$@"} || _asb_rc=$?
+      printf '%s\n' "Sandbox unavailable in sensitive path '$_asb_cwd_real'." >&2
+      printf '%s\n' "  1) Cancel [default]" >&2
+      printf '%s\n' "  2) Run $_asb_tool unsandboxed on host once" >&2
+      printf '%s' "Choice [1]: " >&2
+      _asb_choice=""
+      if ! IFS= read -r _asb_choice </dev/tty; then
+        printf '\n%s\n' "agent-sandbox: aborted." >&2
+        _asb_cleanup_vars
+        return 130
+      fi
+      case "$_asb_choice" in
+        2)
+          printf '%s\n' "[HOST — UNSANDBOXED]" >&2
+          command "$_asb_tool" ${1+"$@"} || _asb_rc=$?
+          ;;
+        ""|1)
+          printf '%s\n' "agent-sandbox: cancelled (use 'command $_asb_tool' to run on host directly)." >&2
+          _asb_rc=130
+          ;;
+        *)
+          printf '%s\n' "agent-sandbox: invalid choice '$_asb_choice'" >&2
+          _asb_rc=1
+          ;;
+      esac
       set -- "$_asb_rc"
       _asb_cleanup_vars
       return "$1"

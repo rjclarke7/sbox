@@ -84,24 +84,25 @@ else
   fail "mise or Playwright Chromium OS libs missing"
 fi
 
-# 5. Browser OAuth localhost callback forwarding (guest 127.0.0.1:54545 -> host 127.0.0.1:54545)
+# 5. Steady-state port-forwarding lock (H1: guest 127.0.0.1:54545 must NOT auto-forward on project VMs)
 limactl shell "$INSTANCE" -- python3 -c '
 import http.server, socketserver
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        self.send_response(200); self.end_headers(); self.wfile.write(b"oauth-callback-ok")
+        self.send_response(200); self.end_headers(); self.wfile.write(b"should-not-autoforward")
     def log_message(self, *a): pass
 socketserver.TCPServer.allow_reuse_address = True
 with socketserver.TCPServer(("127.0.0.1", 54545), H) as s:
-    s.timeout = 10
+    s.timeout = 6
     s.handle_request()
 ' >/dev/null 2>&1 &
 GUEST_SRV_PID=$!
 sleep 2
-if curl -fsS --max-time 5 http://127.0.0.1:54545 2>/dev/null | grep -Fq "oauth-callback-ok"; then
-  pass "Localhost OAuth callback port forwarding (54545) works"
+probe_resp="$(curl -fsS --max-time 2 http://127.0.0.1:54545 2>/dev/null || true)"
+if grep -Fq "should-not-autoforward" <<< "$probe_resp"; then
+  fail "Steady-state VM unexpectedly auto-forwarded port 54545 to host localhost"
 else
-  fail "Localhost OAuth callback port forwarding (54545) failed"
+  pass "Steady-state VM blocks automatic localhost port forwarding (H1 verified)"
 fi
 wait "$GUEST_SRV_PID" 2>/dev/null || true
 

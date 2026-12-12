@@ -11,6 +11,7 @@ SKILL_DIR="$REPO_ROOT/skills/agent-sandbox-bootstrap"
 BOOTSTRAP="$SKILL_DIR/scripts/sandbox-bootstrap.sh"
 VERIFY="$SKILL_DIR/scripts/verify-sandbox.sh"
 SBOX="$SKILL_DIR/scripts/sbox"
+GUARDS="$SKILL_DIR/scripts/lib/guards.sh"
 SHELL_HOOK="$SKILL_DIR/scripts/shell-hook.sh"
 RUN_EVALS="$REPO_ROOT/evals/run-evals.sh"
 TEST_SBOX_HOOK="$SCRIPT_DIR/test-sbox-and-hook.sh"
@@ -47,7 +48,7 @@ assert_fails() {
 echo "=== Layer 0: Static & Deterministic Bootstrap Evals ==="
 
 # 1. Bash & POSIX shell syntax checks
-for f in "$BOOTSTRAP" "$VERIFY" "$SBOX" "$RUN_EVALS" "$TEST_SBOX_HOOK" "$TEST_SBOX_LIVE"; do
+for f in "$BOOTSTRAP" "$VERIFY" "$SBOX" "$GUARDS" "$RUN_EVALS" "$TEST_SBOX_HOOK" "$TEST_SBOX_LIVE"; do
   if bash -n "$f"; then
     pass "bash -n $(basename "$f")"
   else
@@ -65,7 +66,7 @@ done
 
 # 2. Optional shellcheck
 if command -v shellcheck >/dev/null 2>&1; then
-  if shellcheck -S warning "$BOOTSTRAP" "$VERIFY" "$SBOX" "$RUN_EVALS" "$TEST_SBOX_HOOK" "$TEST_SBOX_LIVE" && \
+  if shellcheck -S warning "$BOOTSTRAP" "$VERIFY" "$SBOX" "$GUARDS" "$RUN_EVALS" "$TEST_SBOX_HOOK" "$TEST_SBOX_LIVE" && \
      shellcheck -s sh -S warning "$SHELL_HOOK"; then
     pass "shellcheck -S warning on skill & eval scripts"
   else
@@ -76,6 +77,12 @@ else
 fi
 
 # 3. Cross-harness skill discovery, plugin manifests, & frontmatter hygiene
+if [[ ! -e "$REPO_ROOT/.agents/skills/agent-sandbox-bootstrap" ]] && [[ ! -e "$REPO_ROOT/.claude/skills/agent-sandbox-bootstrap" ]]; then
+  pass "Single canonical skill path (skills/agent-sandbox-bootstrap, no duplicate mirrors)"
+else
+  fail "Unexpected duplicate skill mirror in .agents/skills or .claude/skills"
+fi
+
 for manifest in "$REPO_ROOT/plugin.json" "$REPO_ROOT/.claude-plugin/plugin.json" "$REPO_ROOT/.claude-plugin/marketplace.json"; do
   if python3 -m json.tool "$manifest" >/dev/null 2>&1; then
     pass "Valid JSON manifest: ${manifest#"$REPO_ROOT/"}"
@@ -84,10 +91,18 @@ for manifest in "$REPO_ROOT/plugin.json" "$REPO_ROOT/.claude-plugin/plugin.json"
   fi
 done
 
-if [[ ! -e "$REPO_ROOT/.agents/skills/agent-sandbox-bootstrap" ]] && [[ ! -e "$REPO_ROOT/.claude/skills/agent-sandbox-bootstrap" ]]; then
-  pass "Single canonical skill path (skills/agent-sandbox-bootstrap, no duplicates)"
+if python3 - "$REPO_ROOT/plugin.json" "$REPO_ROOT/.claude-plugin/plugin.json" "$REPO_ROOT/.claude-plugin/marketplace.json" <<'PYEOF'
+import json, sys
+p1 = json.load(open(sys.argv[1]))
+p2 = json.load(open(sys.argv[2]))
+m  = json.load(open(sys.argv[3]))
+assert p1["name"] == p2["name"] == m["name"] == m["plugins"][0]["name"]
+assert p1["version"] == p2["version"] == m["metadata"]["version"]
+PYEOF
+then
+  pass "All 3 plugin manifests share consistent name and version"
 else
-  fail "Duplicate skill directory found under .agents/skills or .claude/skills"
+  fail "Plugin manifests out of sync (name/version mismatch)"
 fi
 
 if grep -qE '^(disable-model-invocation|allowed-tools|context):|\$\{CLAUDE_SKILL_DIR\}|\$ARGUMENTS' "$SKILL_MD"; then
@@ -483,6 +498,30 @@ if "$BOOTSTRAP" validate-patch "$PATCH_DIR/valid-hunk-dashes.patch" >/dev/null 2
   pass "validate-patch accepts valid diff hunk lines starting with --- \" or +++ \""
 else
   fail "validate-patch falsely rejected valid diff hunk lines starting with --- \" or +++ \""
+fi
+
+# M2: warn-and-list tier warns on host-steering files (CLAUDE.md, Makefile) while exiting 0
+WARN_PATCH="$TMP_ROOT/warn-host-steering.patch"
+cat <<'EOF' > "$WARN_PATCH"
+diff --git a/CLAUDE.md b/CLAUDE.md
+--- a/CLAUDE.md
++++ b/CLAUDE.md
+@@ -1 +1,2 @@
+ # Notes
++Be careful.
+diff --git a/Makefile b/Makefile
+--- a/Makefile
++++ b/Makefile
+@@ -1 +1,2 @@
+ all:
++	echo hi
+EOF
+WARN_ERR="$TMP_ROOT/warn-err.log"
+if "$BOOTSTRAP" validate-patch "$WARN_PATCH" >/dev/null 2>"$WARN_ERR" && \
+   grep -Fq "CLAUDE.md" "$WARN_ERR" && grep -Fq "Makefile" "$WARN_ERR"; then
+  pass "M2: validate-patch warns and lists host-steering files (CLAUDE.md, Makefile)"
+else
+  fail "M2: validate-patch failed warn-and-list check"
 fi
 
 echo ""

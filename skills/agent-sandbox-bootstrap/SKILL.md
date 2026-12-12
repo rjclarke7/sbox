@@ -2,25 +2,30 @@
 name: agent-sandbox-bootstrap
 description: Bootstraps an isolated Apple Silicon macOS Lima VM sandbox (Debian 13, private Docker, Playwright OS deps, mise, isolated browser OAuth, and a zero-trust Escalation Contract) so CLI coding agents (Claude Code, Antigravity, Codex) can run unencumbered. Guides users step-by-step through either seamless workstation setup (`sbox install` + `sbox update`) or portable zero-install script export (`sbox export-script`).
 license: MIT
-compatibility: macOS Apple Silicon (Lima >= 2.3.0). Cross-harness Agent Skill (Antigravity, Claude Code, Codex CLI).
+compatibility: macOS Apple Silicon (Lima >= 2.3.0, Python 3). Cross-harness Agent Skill (Antigravity, Claude Code, Codex CLI).
 ---
 
 # Agent Sandbox Bootstrap
 
 Guide the user in plain English—assume they have **zero prior context** about Lima, `sbox`, or how this works. Focus every question and summary on **user outcomes and day-to-day behavior**, not technical internals (anyone who wants to audit exact file paths or shell commands can inspect `scripts/sbox` and `assets/lima-dev.yaml` directly).
 
+Throughout these instructions, `<skill-dir>` means the directory containing this `SKILL.md` file.
+
 ## Hard Rules
-1. **Never freehand-generate `lima.yaml` or bootstrap scripts.** Always invoke `scripts/sbox` (or `scripts/sandbox-bootstrap.sh`) from this skill directory.
+1. **Never freehand-generate `lima.yaml` or bootstrap scripts.** Always invoke `<skill-dir>/scripts/sbox` (or `<skill-dir>/scripts/sandbox-bootstrap.sh`).
 2. **Never write host scripts, state, or Lima configs inside a project workspace.**
 3. **Always summarize the outcomes clearly and get explicit confirmation** before running `sbox install` or `sbox update`.
+4. **Harness elevation & long-running steps:** `sbox install` writes to `~/.local/bin`, `~/.local/state`, and shell RC files; `sbox update` requires network access and `limactl` VM control and typically takes **2–4 minutes** on a cold run. Request host/network elevation before running them, run `sbox update` with a long timeout (or in the background), and report progress rather than retrying prematurely.
 
 ---
 
 ## Step 1 — Brief Orientation & Prerequisite Check
 Open with a 2-sentence plain-English explanation:
-> This sets up an isolated Linux sandbox on your Mac where your coding agents can run freely—with their own Docker and dev tools, zero access to your personal files (`~`, SSH keys, cloud credentials, or local network), and live file updates still reflected in your Mac IDE.
+> This sets up an isolated Linux sandbox on your Mac where your coding agents can run freely—with their own Docker and dev tools, zero access to your host home folder (`~`), SSH keys, or cloud credentials, local network access blocked by default, and live file updates still reflected in your Mac IDE.
 
-Before asking setup questions (unless exporting a script for another Mac), check `limactl --version` (`>= 2.3.0` on Apple Silicon macOS). If missing or outdated, give the user the exact command (`brew install lima` or `brew upgrade lima`) and wait.
+Before asking setup questions (unless exporting a script for another Mac), check both host prerequisites:
+- **Lima `>= 2.3.0`** on Apple Silicon macOS (`limactl --version`). If missing or older, tell the user to run `brew install lima` (or `brew upgrade lima`) and wait.
+- **Python 3** (`python3 --version` actually executes without triggering an Xcode CLT popup). If missing, tell the user to run `xcode-select --install` (or `brew install python`) and wait.
 
 ---
 
@@ -28,7 +33,7 @@ Before asking setup questions (unless exporting a script for another Mac), check
 Skip any question the user already answered. Keep questions outcome-focused:
 
 1. **How would you like to set this up?**
-   - **Set up this Mac (Recommended):** Installs `sbox` and prepares a reusable base sandbox once (~60s) so every future project opens in its own isolated sandbox in ~5 seconds.
+   - **Set up this Mac (Recommended):** Installs `sbox` and prepares a reusable base sandbox once (~2–4 minutes) so every future project opens in its own isolated sandbox in ~5–10 seconds.
    - **Export a portable script only:** Generates a single standalone script you can inspect and run on another Mac without installing anything here.
 2. **Which coding agent(s) do you want to use in the sandbox?** *(Mac setup only)*
    - Choose any combination of **`claude`**, **`codex`**, **`agy`**.
@@ -44,27 +49,28 @@ Skip any question the user already answered. Keep questions outcome-focused:
 ### Path A: Set Up This Mac (`sbox install` + `sbox update`)
 
 1. **Summarize what will happen in plain user terms and ask once to proceed:**
-   - Installs the `sbox` command configured for your chosen agent(s) (does not touch your installed skills).
-   - *(If opted into automatic terminal prompts)* Enables the padlock sandbox menu whenever you run your chosen agent(s) in a project folder.
-   - Builds your reusable base sandbox hands-free (~60 seconds, one-time) so future projects launch in ~5 seconds.
-   - Afterward, you’ll run **`sbox login`** once in your terminal to sign in and click through each agent’s first-run setup wizard once inside the base sandbox—so new projects skip both login and setup wizards (strict mode for untrusted repos always stays zero-credential).
-   - Fully reversible anytime with a single **`sbox uninstall`** command (removes all sandbox VMs, CLI, and terminal prompts with zero trace, leaving the skill itself intact).
+   - Installs the `sbox` command configured for your chosen agent(s) (leaves your installed skills untouched).
+   - *(If opted into automatic terminal prompts)* Enables the padlock sandbox menu whenever you run your chosen agent(s) in a project folder (in sensitive paths like `~` or `/`, it asks before ever running on your Mac).
+   - Builds your reusable base sandboxes hands-free (~2–4 minutes, one-time): a clean zero-credential base for `--strict` mode, and a working base for everyday `vm-dev` projects so future projects launch in ~5–10 seconds.
+   - Inside the VM, each agent’s own inner permission prompts are turned off by default so agents can work freely without double-sandboxing friction (the Lima VM itself is the security boundary).
+   - Afterward, you’ll run **`sbox login`** once in your terminal to sign in and click through each agent’s first-run setup wizard once inside the base sandbox—so new `vm-dev` projects skip both login and setup wizards (`--strict` mode clones from the separate clean base and stays zero-credential by construction).
+   - Reversible anytime with **`sbox uninstall`** (prompts before removing tracked sandbox VMs, exported patches, CLI, and terminal prompts; leaves your installed skill and Lima’s image cache untouched).
 
-2. **After confirmation, run both steps directly from the skill (hands-free):**
+2. **After confirmation, run both steps directly from the skill (requesting host/network elevation as needed):**
    ```bash
    <skill-dir>/scripts/sbox install --agents "<selected-agents>" [--no-shell-hook]
    "$HOME/.local/bin/sbox" update
    ```
 
 3. **Prompt the user for their one-time terminal sign-in & wrap up with a short cheat sheet:**
-   - Tell the user to open a new terminal tab and run **`sbox login`** once: it launches each chosen agent inside the base sandbox so they can sign in and finish its first-run setup wizard, then exit (`Ctrl-D` or `/exit`) to seal the base sandbox.
+   - Tell the user to open a new terminal tab and run **`sbox login`** once: it launches each chosen agent inside `sbox-base` (temporarily opening localhost OAuth callback ports during login only) so they can sign in and finish its first-run setup wizard, then exit (`Ctrl-D` or `/exit`) to lock ports and re-seal `sbox-base`.
    - **Everyday commands:**
-     - `claude` / `agy` / `codex` *(if terminal prompt enabled)* or `sbox claude` — Open inside the current project’s isolated sandbox (~5s first time, ~1s warm)
-     - `sbox --strict [claude]` — Read-only host mount + zero credentials (for untrusted repos)
+     - `claude` / `agy` / `codex` *(if terminal prompt enabled)* or `sbox claude` — Open inside the current project’s isolated sandbox (~5–10s first time, ~1s warm)
+     - `sbox --strict [claude]` — Read-only host mount + zero-credential clean base (for untrusted repos)
      - `sbox forward 3000` — Preview a local dev server from the sandbox on your Mac browser (`Ctrl-C` to close)
-     - `sbox list` / `sbox stop` / `sbox destroy` / `sbox export-patch` / `sbox forget`
+     - `sbox list` / `sbox stop` / `sbox destroy` / `sbox export-patch` / `sbox forget` / `sbox --version`
      - `sbox login` — Re-run base sandbox sign-in & first-run setup anytime
-     - `sbox uninstall` — Complete zero-trace removal (all sandbox VMs, CLI, and terminal prompts; leaves the skill intact)
+     - `sbox uninstall` — Clean removal of tracked sandbox VMs, CLI, and terminal prompts (leaves this skill intact)
 
 ---
 
@@ -79,6 +85,16 @@ Skip any question the user already answered. Keep questions outcome-focused:
 
 ---
 
+## Troubleshooting & Recovery
+
+| Symptom | Fix |
+| :--- | :--- |
+| `sbox update` fails halfway | Safe to re-run `sbox update`—it builds in a temporary `sbox-base-new` VM and only replaces existing bases after sealing succeeds. |
+| `Base VM 'sbox-base' must be Stopped` | Run `limactl stop sbox-base` (or `limactl stop sbox-base-clean`), then retry. |
+| `Base VM is unsealed` or stale-seal warning | Run `sbox update` (followed by `sbox login` if you want baked `vm-dev` logins refreshed). |
+| Lima version error (`< 2.3.0`) | Run `brew upgrade lima`, then retry. |
+| `python3` missing / Xcode CLT popup | Run `xcode-select --install` (or `brew install python`), then retry. |
+
 ## References
 - Security model, OAuth scope, RW mount & IDE Remote-SSH caveats: `references/threat-model.md`
-- VM-injected read-only (`0444`) anti-workaround Escalation Contract: `references/escalation-contract.md`
+- VM-injected Escalation Contract (guidance for agents inside the VM): `references/escalation-contract.md`

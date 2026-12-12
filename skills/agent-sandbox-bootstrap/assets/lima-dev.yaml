@@ -39,30 +39,14 @@ ssh:
   forwardX11: false
   forwardX11Trusted: false
 
-# Lock down port forwarding:
+# Lock down port forwarding for steady-state project VMs:
 # - Never bind hostIP 0.0.0.0 (ban Lima's default LAN-exposed port 443).
-# - Permit localhost-only OAuth callback ports (Codex 1455, Google/gcloud 8085,
-#   Claude/generic 54545, and Linux ephemeral range 32768-60999).
-# - Ignore all other guest listening ports to prevent host localhost port-squatting.
+# - Ignore ALL guest listening ports by default (zero localhost port-squatting).
+# - OAuth callback TCP ports are enabled temporarily ONLY on sbox-base during `sbox login`.
+# - On-demand dev previews use `sbox forward <port>` (explicit foreground SSH tunnel).
 portForwards:
   - guestPort: 443
     ignore: true
-  - guestIP: "127.0.0.1"
-    guestPort: 1455
-    hostIP: "127.0.0.1"
-    hostPort: 1455
-  - guestIP: "127.0.0.1"
-    guestPort: 8085
-    hostIP: "127.0.0.1"
-    hostPort: 8085
-  - guestIP: "127.0.0.1"
-    guestPort: 54545
-    hostIP: "127.0.0.1"
-    hostPort: 54545
-  - guestIP: "127.0.0.1"
-    guestPortRange: [32768, 60999]
-    hostIP: "127.0.0.1"
-    hostPortRange: [32768, 60999]
   - guestIP: "0.0.0.0"
     guestIPMustBeZero: false
     proto: "any"
@@ -119,7 +103,7 @@ provision:
           libpango-1.0-0 \
           libcairo2
 
-        # Ubuntu 24.04 t64 transition packages for Playwright headless Chromium
+        # Debian 13 (trixie) t64 transition packages for Playwright headless Chromium
         for pkg in libatk1.0-0t64 libatk-bridge2.0-0t64 libcups2t64 libasound2t64; do
           apt-get install -y -qq --no-install-recommends "$pkg" || \
             apt-get install -y -qq --no-install-recommends "${pkg%t64}" || true

@@ -6,15 +6,18 @@ This document states clearly what the `agent-sandbox-bootstrap` Lima VM **protec
 Agentic risk peaks when **Private Data/Secrets**, **Untrusted Content**, and **Outbound Network** coexist in the same execution environment. Rather than fighting brittle outbound domain allowlists (which constantly break `npm`, `uv`, Playwright, and Docker builds), `vm-dev` keeps outbound internet unencumbered and breaks the **Secrets** leg:
 - **Zero host credentials in the VM:** No `~/.ssh`, `~/.aws`, `~/.config/gcloud`, `~/.npmrc`, Keychain, or other project directories are mounted.
 - **Host-enforced loopback isolation:** `networkOpts.hostLoopback: false` (Lima `>= 2.3.0`) blocks `host.lima.internal` / `127.0.0.1` on the macOS host side, outside guest root control.
-- **Locked-down `portForwards`:** Bans Lima's default LAN-exposed port `443` and wildcard localhost port-squatting; permits only localhost-only OAuth callback ports.
+- **Zero auto-forwarded ports on project VMs:** Steady-state `lima-dev.yaml` ignores **all** guest listening ports (`proto: "any"`, `ignore: true`, including Lima’s default port `443`), preventing localhost port-squatting. TCP-only `127.0.0.1` OAuth callback ports are enabled *temporarily* on `sbox-base` only during `sbox login` and locked again before stopping. On-demand web previews use explicit foreground SSH tunnels (`sbox forward <port>`).
 
 ## 2. Honest Limitations of `vm-dev` (Standard Mode)
 1. **Guest `nftables` is soft defense-in-depth, not a root-proof kernel wall.**
-   Because the VM runs rootful Docker and the Lima user has `sudo` for unencumbered dev, an adversarial root breakout inside the VM could flush guest `nftables`. Guest `nftables` prevents accidental LAN/RFC1918/CGNAT/IPv6 hits and provides named drop counters for evals.
-2. **Isolated browser OAuth token lives inside the VM.**
-   OAuth login works cleanly via `BROWSER=echo` + Lima `localhost` port forwarding, storing only that VM's revocable agent session token inside the VM's home directory. A prompt-injected process inside the VM could read that LLM session token—it cannot reach your macOS browser cookies, Keychain, SSH keys, or cloud credentials.
-   - *Alternative for single-repo API-key audits:* If you need even the LLM credential hidden behind a host-side proxy on a single repository, consider Docker Sandboxes (`sbx --clone`) as an external tool.
-3. **RW `virtiofs` mount persists writes to the host workspace.**
+   Because the VM runs rootful Docker and the Lima user has `sudo` for unencumbered dev, an adversarial root breakout inside the VM could flush guest `nftables`. Guest `nftables` blocks RFC1918/CGNAT/link-local/IPv6 ULA by default, prevents accidental LAN hits, and provides named drop counters for evals.
+2. **Isolated browser OAuth token lives inside `vm-dev` VMs.**
+   Running `sbox login` once signs you into your chosen agents inside `sbox-base` via your Mac browser, and `vm-dev` clones inherit those revocable agent tokens (while your macOS browser cookies, Keychain, `~/.ssh`, `~/.aws`, and other projects stay 100% isolated). A prompt-injected process inside a `vm-dev` VM could read its own LLM session token.
+3. **Inner agent sandboxes are disabled inside the VM.**
+   `lima-dev.yaml` configures `bypassPermissions` (Claude Code), `danger-full-access` (Codex), and `enableTerminalSandbox: false` (Antigravity CLI) so agents don't fight double-sandboxing. The Escalation Contract (`0444` files in VM `$HOME`) is **guidance** for cooperative agents, not a kernel enforcement mechanism (the guest user owns the files).
+4. **In-VM agent installers (`curl | bash`) during `sbox update`.**
+   Official vendor install scripts (`claude.ai/install.sh`, `chatgpt.com/codex/install.sh`, `antigravity.google/cli/install.sh`) run inside the isolated `sbox-base-new` VM (never on the host Mac), and their installed versions are recorded in `sbox-base.seal` / `sbox-base-clean.seal`.
+5. **RW `virtiofs` mount persists writes to the host workspace.**
    A compromised agent inside `vm-dev` can modify `.git/hooks/*`, `.git/config` (`core.fsmonitor`, `core.sshCommand`, `diff.external`), `.vscode/tasks.json`, or create symlinks targeting `~/.ssh/...` (dangling inside the VM, but resolving on macOS!).
    - **Mitigation on host:** Inspect diffs before running host tools; prefer hardened git commands on untrusted workspaces:
      ```bash
@@ -23,8 +26,9 @@ Agentic risk peaks when **Private Data/Secrets**, **Untrusted Content**, and **O
    - Or use **`--strict`** mode for untrusted repositories.
 
 ## 3. What `--strict` Mode Adds
-- Mounts the host workspace **read-only** (`--mount-only "<workspace>"` without `:w`), preventing any host file corruption, `.git/hooks` poisoning, or host-symlink planting.
-- Agents work on an internal VM copy (`/workspace-rw`) and export patches via `sandbox-bootstrap.sh export-patch <name>`, which runs a **host-side patch validator** rejecting symlink modes (`120000`), submodules (`160000`), and `.git/` paths before you apply them.
+- **Zero-credential by construction:** `--strict` VMs clone from the separate **`sbox-base-clean`** base VM, which is sealed before `sbox login` ever runs—so no OAuth tokens ever exist on the `--strict` disk.
+- **Read-only host mount:** Mounts the host workspace read-only (`--mount-only "<workspace>"` without `:w`), preventing any host file corruption, `.git/hooks` poisoning, or host-symlink planting.
+- **Isolated `/workspace-rw` copy & patch screening:** Agents work on `/workspace-rw` inside the VM (with `.git/hooks` stripped inside the VM copy). Export diffs with `sbox --strict export-patch`, which screens for known-dangerous changes: hard-rejects symlink (`120000`) / submodule (`160000`) entries, `.git/` paths, `.vscode/tasks.json`, `.claude/settings*.json`, `.mcp.json`, and `.envrc`, and **warns-and-lists** other host-steering files (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.vscode/settings.json`, `.cursor/`, `.husky/`, `Makefile`, `package.json`, `.github/workflows/`). Always review exported patches before applying on the host.
 - **IDE Remote-SSH is prohibited in `--strict`.**
 
 ## 4. IDE Remote-SSH Caveats (Opt-In Only)

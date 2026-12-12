@@ -14,10 +14,8 @@ VERIFY_SCRIPT="$SCRIPT_DIR/verify-sandbox.sh"
 STATE_ROOT="${AGENT_SANDBOX_STATE_ROOT:-$HOME/.local/state/agent-sandbox}"
 MIN_LIMA_VERSION="2.3.0"
 
-die() {
-  echo "ERROR: $*" >&2
-  exit 1
-}
+# shellcheck source=lib/guards.sh
+source "$SCRIPT_DIR/lib/guards.sh"
 
 usage() {
   cat <<'EOF'
@@ -42,62 +40,6 @@ Create options:
 EOF
 }
 
-canonicalize_dir() {
-  local target="$1"
-  if [[ "$target" == *$'\n'* ]] || [[ "$target" == *$'\r'* ]]; then
-    die "Workspace path must not contain newlines"
-  fi
-  [[ -e "$target" ]] || die "Workspace path does not exist: $target"
-  [[ -d "$target" ]] || die "Workspace path is not a directory: $target"
-  if command -v realpath >/dev/null 2>&1; then
-    realpath "$target"
-  else
-    python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$target"
-  fi
-}
-
-validate_name() {
-  local name="$1"
-  if [[ ! "$name" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; then
-    die "Invalid instance name '$name' (must match ^[a-z0-9][a-z0-9-]{0,31}$)"
-  fi
-}
-
-validate_workspace() {
-  local ws_real="$1"
-  local home_real
-  home_real="$(canonicalize_dir "$HOME")"
-
-  # Reject root, system dirs, /tmp itself, /var itself, $HOME itself, and any ancestor of $HOME
-  case "$ws_real" in
-    /|/System|/System/*|/Library|/Library/*|/etc|/etc/*|/private/etc|/private/etc/*|/var|/private/var|/var/db|/var/db/*|/private/var/db|/private/var/db/*|/var/root|/var/root/*|/private/var/root|/private/var/root/*|/tmp|/private/tmp)
-      die "Refusing to mount sensitive system path: $ws_real"
-      ;;
-  esac
-
-  if [[ "$ws_real" == "$home_real" ]]; then
-    die "Refusing to mount HOME directory directly: $ws_real"
-  fi
-
-  # Reject any ancestor of $HOME (e.g. /Users)
-  if [[ "$home_real" == "$ws_real/"* ]]; then
-    die "Refusing to mount ancestor of HOME directory: $ws_real"
-  fi
-
-  # Reject ':' and ',' because limactl --mount-only uses ':w' mode delimiter and Cobra StringSlice ',' splitting
-  if [[ "$ws_real" == *:* ]] || [[ "$ws_real" == *,* ]]; then
-    die "Refusing workspace path containing ':' or ',': $ws_real"
-  fi
-
-  # Reject sensitive dot-directories under $HOME
-  local sensitive
-  for sensitive in .ssh .aws .gnupg .config .lima .local .claude .codex .gemini .kube .docker; do
-    if [[ "$ws_real" == "$home_real/$sensitive" ]] || [[ "$ws_real" == "$home_real/$sensitive/"* ]]; then
-      die "Refusing to mount sensitive credential/config directory: $ws_real"
-    fi
-  done
-}
-
 validate_out_path_outside_workspaces() {
   local out_path="$1"
   shift
@@ -113,14 +55,6 @@ validate_out_path_outside_workspaces() {
       die "Refusing to write host bootstrap script inside mounted workspace ($ws). Choose a host path outside the workspace."
     fi
   done
-}
-
-version_ge() {
-  local have="$1"
-  local want="$2"
-  local lowest
-  lowest="$(printf '%s\n%s\n' "$want" "$have" | sort -V | head -n1)"
-  [[ "$lowest" == "$want" ]]
 }
 
 check_lima_version() {
@@ -421,7 +355,22 @@ def check_decoded_path(raw_bytes, strip_ab=False):
         if a == ".claude" and b.startswith("settings") and b.endswith(".json"):
             fail("Unsafe patch rejected: modifies sensitive config (.claude/settings*.json)")
 
+    # M2 warn-and-list tier: files that can execute or steer host tools/agents
+    joined = "/".join(segs)
+    low_joined = "/".join(low_segs)
+    last = low_segs[-1] if low_segs else ""
+    warn_hit = False
+    if last in ("claude.md", "agents.md", "gemini.md", "makefile", "gnumakefile", "package.json", ".pre-commit-config.yaml", ".gitattributes"):
+        warn_hit = True
+    elif any(seg in (".cursor", ".codex", ".husky", ".devcontainer") for seg in low_segs):
+        warn_hit = True
+    elif ".vscode/settings.json" in low_joined or ".gemini/settings.json" in low_joined or ".github/workflows/" in low_joined:
+        warn_hit = True
+    if warn_hit:
+        review_warnings.add(joined)
 
+
+review_warnings = set()
 HUNK_RE = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 with open(patch_path, "rb") as f:
@@ -479,6 +428,11 @@ with open(patch_path, "rb") as f:
                 tok = rest
             check_decoded_path(tok, strip_ab=False)
             continue
+
+if review_warnings:
+    sys.stderr.write("WARNING: This patch modifies files that execute or instruct tools on your host — review carefully:\n")
+    for p in sorted(review_warnings):
+        sys.stderr.write(f"  - {p}\n")
 PYEOF
 }
 

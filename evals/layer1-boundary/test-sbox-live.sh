@@ -94,10 +94,10 @@ else
   fail "sbox update failed"
 fi
 
-if [[ -f "$TMP_STATE/sbox-base.seal" ]]; then
-  pass "sbox-base.seal created"
+if [[ -f "$TMP_STATE/sbox-base.seal" ]] && [[ -f "$TMP_STATE/sbox-base-clean.seal" ]]; then
+  pass "sbox-base.seal and sbox-base-clean.seal created"
 else
-  fail "sbox-base.seal missing"
+  fail "sbox-base.seal or sbox-base-clean.seal missing"
 fi
 
 BASE_STATUS="$(
@@ -147,7 +147,7 @@ fi
 
 MNT_OUT="$(run_sbox exec findmnt -rn -t virtiofs -o TARGET,OPTIONS)"
 MNT_LINES="$(printf '%s\n' "$MNT_OUT" | sed '/^$/d' | wc -l | tr -d ' ')"
-if [[ "$MNT_LINES" -eq 1 ]] && printf '%s' "$MNT_OUT" | grep -Fq "$WS_REAL" && printf '%s' "$MNT_OUT" | grep -Eq '(^|[[:space:],])rw(,|$)'; then
+if [[ "$MNT_LINES" -eq 1 ]] && grep -Fq "$WS_REAL" <<< "$MNT_OUT" && grep -Eq '(^|[[:space:],])rw(,|$)' <<< "$MNT_OUT"; then
   pass "vm-dev VM has single rw virtiofs mount for workspace"
 else
   fail "vm-dev VM virtiofs mount unexpected: $MNT_OUT"
@@ -155,8 +155,8 @@ fi
 
 # 3. sbox list
 LIST_OUT="$(run_sbox list)"
-if printf '%s' "$LIST_OUT" | grep -Fq "sbox-base" && printf '%s' "$LIST_OUT" | grep -Fq "vm-dev" && printf '%s' "$LIST_OUT" | grep -Fq "$WS_REAL"; then
-  pass "sbox list reports sbox-base and vm-dev project VM"
+if grep -Fq "sbox-base" <<< "$LIST_OUT" && grep -Fq "sbox-base-clean" <<< "$LIST_OUT" && grep -Fq "vm-dev" <<< "$LIST_OUT" && grep -Fq "$WS_REAL" <<< "$LIST_OUT"; then
+  pass "sbox list reports sbox-base, sbox-base-clean, and vm-dev project VM"
 else
   fail "sbox list output missing expected entries: $LIST_OUT"
 fi
@@ -189,7 +189,8 @@ FWD_PID=$!
 
 FWD_OK=0
 for _ in $(seq 1 25); do
-  if curl -fsS --max-time 2 "http://127.0.0.1:${FREE_HOST_PORT}" 2>/dev/null | grep -Fq "sbox-forward-ok"; then
+  fwd_resp="$(curl -fsS --max-time 2 "http://127.0.0.1:${FREE_HOST_PORT}" 2>/dev/null || true)"
+  if grep -Fq "sbox-forward-ok" <<< "$fwd_resp"; then
     FWD_OK=1
     break
   fi
@@ -246,7 +247,7 @@ else
 fi
 
 POST_DESTROY_LIST="$(run_sbox list)"
-if ! printf '%s' "$POST_DESTROY_LIST" | grep -Fq "$WS_REAL"; then
+if ! grep -Fq "$WS_REAL" <<< "$POST_DESTROY_LIST"; then
   pass "sbox list no longer includes destroyed project VMs"
 else
   fail "Destroyed project VM still present in sbox list: $POST_DESTROY_LIST"

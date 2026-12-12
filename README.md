@@ -5,7 +5,8 @@ A portable, cross-harness **Agent Skill** (`skills/agent-sandbox-bootstrap/`), a
 ## Prerequisites (Host)
 - **Apple Silicon Mac** (macOS 13+)
 - **Lima `>= 2.3.0`** (`brew install lima`) — the only third-party host dependency
-- Optional (for evals): `shellcheck`, `python3` (stdlib only)
+- **Python 3** (`python3`, standard library only — included with Xcode Command Line Tools or `brew install python`)
+- Optional (for evals): `shellcheck`
 
 ## Self-Contained Skill Distribution & Workstation Setup
 
@@ -42,23 +43,23 @@ sbox uninstall        # full zero-trace removal (all sbox-* VMs, CLI, runtime/st
 ```
 
 What `sbox install` sets up (without touching your installed skills):
-- **Companion CLI & runtime assets:** `~/.local/bin/sbox` (`0755`) and `~/.local/state/agent-sandbox/runtime/` (`0700`)
-- **Companion CLI:** `~/.local/bin/sbox` (`0755`)
+- **Companion CLI & runtime assets:** `~/.local/bin/sbox` (`0755`) and `~/.local/state/agent-sandbox/runtime/` (`0700`, with a `.agent-sandbox-state-marker` safety sentinel)
 - **Shell hook script:** `${AGENT_SANDBOX_STATE_ROOT:-$HOME/.local/state/agent-sandbox}/shell-hook.sh` (`0600` inside `0700` state dir)
 - **Guarded RC snippet:** `# >>> agent-sandbox shell hook >>>` in `~/.zshrc` and `~/.bashrc` (wrapped in `case $- in *i*)`; symlinked dotfiles are edited in place at their target while broken symlinks are skipped with a warning)
 
-## Pre-Provisioned `sbox-base` & Fast APFS CoW Cloning
+## Pre-Provisioned Dual Base VMs (`sbox-base-clean` + `sbox-base`) & Fast APFS CoW Cloning
 
-Build and seal the clean-room `sbox-base` template VM once:
+Build and seal the base VMs once (~2–4 minutes on a cold image download):
 
 ```bash
 sbox update [--agents claude,codex,agy]
 ```
 
-- Creates `sbox-base` with `--mount-none` (no host directories mounted) on Debian 13 (`vz` + `virtiofs`, `hostLoopback: false`, `forwardAgent: false`, `loadDotSSHPubKeys: false`).
-- Provisions `docker-ce`, `mise`, Playwright headless Chromium OS libraries, `bubblewrap`, `socat`, `dbus-user-session`, `libsecret-1-0`, and uplink `nftables`, then writes `/etc/agent-sandbox-provisioned` so subsequent `limactl clone` boots skip `apt-get`.
-- Installs allowlisted agent CLIs (`claude`, `codex`, `agy`), symlinks them into `/usr/local/bin/`, injects read-only (`0444`) Escalation Contracts (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`), cleans apt/Docker engine state, stops `sbox-base`, and writes `${AGENT_SANDBOX_STATE_ROOT:-$HOME/.local/state/agent-sandbox}/sbox-base.seal` (`0600`).
-- On first project run, `sbox` APFS CoW-clones `sbox-base` (`limactl clone --mount-only ...`) into a bounded per-project VM name (`sbox-<slug>-<hash8>` for `vm-dev`, or `sbox-<slug>-<hash8>-s` for `--strict`, max 30 chars), verifies mounts via `findmnt` + `verify-sandbox.sh`, and rolls back automatically on any check failure.
+- Builds atomically into temporary `sbox-base-new` (`--mount-none`) on Debian 13 (`vz` + `virtiofs`, `hostLoopback: false`, zero auto-forwarded ports, `forwardAgent: false`, `loadDotSSHPubKeys: false`), then swaps into **`sbox-base-clean`** (zero-credential base for `--strict`) and APFS CoW-clones **`sbox-base`** (for `vm-dev`)—preserving any existing working bases if a build fails mid-flight.
+- Provisions `docker-ce`, `mise`, Playwright headless Chromium OS libraries, universal C/FFI build headers, `ulimit -n 65536`, 2 GiB swap, `bubblewrap`, `socat`, `dbus-user-session`, `libsecret-1-0`, kernel sysctls, default `/etc/gitconfig`, and uplink `nftables`, then writes `/etc/agent-sandbox-provisioned` so subsequent `limactl clone` boots skip `apt-get`.
+- Installs allowlisted agent CLIs (`claude`, `codex`, `agy`), symlinks them into `/usr/local/bin/`, records installed agent versions in unified v2 seals (`sbox-base.seal` / `sbox-base-clean.seal`), disables redundant inner agent sandboxes inside the VM, and writes Escalation Contract guidance (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`).
+- Run **`sbox login`** once in your terminal to sign in and complete first-run setup wizards inside `sbox-base` (temporarily opens TCP-only localhost OAuth callback ports during login and locks them again before re-sealing). `--strict` clones always come from `sbox-base-clean` and remain zero-credential by construction.
+- On first project run, `sbox` checks seal hashes against current runtime assets (warning if stale), APFS CoW-clones in ~5–10s (`limactl clone --mount-only ...`) into a bounded per-project VM name (`sbox-<slug>-<hash8>` for `vm-dev`, or `sbox-<slug>-<hash8>-s` for `--strict`, max 30 chars), verifies mounts via `findmnt` + `verify-sandbox.sh`, and rolls back automatically on failure.
 
 ## `sbox` Companion Host CLI
 
@@ -91,21 +92,21 @@ Environment overrides: `AGENT_SANDBOX_STATE_ROOT` (defaults to `~/.local/state/a
 
 ## Fail-Closed Interactive Shell Hook (`shell-hook.sh`)
 
-When installed, interactive `sh`/`bash`/`zsh` sessions intercept `claude`, `agy`, and `codex` (after `unalias` and prepending `~/.local/bin`, invoking `"$HOME/.local/bin/sbox"` by absolute path):
+When installed, interactive `bash`/`zsh` sessions intercept only your configured `enabled-agents` (after `unalias` and prepending `~/.local/bin`, invoking `"$HOME/.local/bin/sbox"` by absolute path):
 
 - **4-Choice Interactive TTY Prompt** (printed to `stderr`, read from `/dev/tty`):
   1. `Yes, once [default]` — runs inside `vm-dev` sandbox without saving
   2. `Yes, always for this project` — runs `sbox ensure` first and saves `vm-dev\t<project_root>` to `dir-prefs` (`0600`) only if provisioning/cloning succeeds
   3. `No, run on host once` — prints `[HOST — UNSANDBOXED]` to `stderr` and runs on host
   4. `No, always run on host (this directory only)` — saves `host\t<cwd>` (exact directory only) to `dir-prefs` (`0600`) and runs on host
-- **Strict `dir-prefs` boundaries:** `host` rules match the exact canonical directory only (never child directories or repos). `vm-dev` / `strict` rules match subtrees *except* when inside a nested `.git` project root strictly deeper than the saved parent path (forcing a fresh project-boundary decision). Unknown modes in `dir-prefs` are ignored rather than defaulting to host.
+- **Strict `dir-prefs` boundaries:** `dir-prefs` is verified to be an owned, non-symlink file. `host` rules match the exact canonical directory only (never child directories or repos). `vm-dev` / `strict` rules match subtrees *except* when inside a nested `.git` project root strictly deeper than the saved parent path (forcing a fresh project-boundary decision). Unknown modes in `dir-prefs` are ignored rather than defaulting to host.
 - **Non-TTY fail-closed (`exit 126`):** If stdin/stdout is not a TTY and no valid `dir-prefs` entry matches, the hook refuses to downgrade to host and returns `126`.
-- **Interactive host-bypass paths:** In `/`, `$HOME`, or `~/.ssh` (and subdirectories), interactive invocations bypass directly to the host with `[HOST — UNSANDBOXED]` on `stderr`.
+- **Sensitive paths (`/`, `$HOME`, `~/.ssh`):** Never silently falls back to the host—shows an explicit 2-choice confirmation (`1) Cancel [default]` / `2) Run unsandboxed on host once`).
 
-## Hardened `--strict` Mode & Standalone `--artifact-only` Usage
+## `--strict` Mode & Patch Screening
 
-- **Hardened `--strict` staging (`stage-strict`):** Host workspace(s) are mounted read-only; `/workspace-rw` copies strip `.git/hooks` directories and `.git` regular files/symlinks (preventing `gitdir:` indirection), and set `core.hooksPath /dev/null` and `core.fsmonitor false`.
-- **Hardened `validate-patch` / `export-patch`:** Rejects empty patches, symlink (`120000`) and submodule/gitlink (`160000`) mode or `index` headers, case-insensitive `.git` paths (including quoted paths and `rename`/`copy` headers), and patches touching `.vscode/tasks.json`, `.claude/settings*.json`, `.mcp.json`, or `.envrc`. Validated atomically before writing `--out`.
+- **Zero-credential clean base + RO mount:** `--strict` clones from `sbox-base-clean` (never logged into) and mounts the host workspace read-only; `/workspace-rw` inside the VM strips `.git/hooks` and `.git` indirection files inside the VM copy.
+- **Patch screening (`validate-patch` / `export-patch`):** Screens for known-dangerous changes (always review before applying): hard-rejects empty patches, symlink (`120000`) / gitlink (`160000`) mode or `index` headers, case-insensitive `.git` paths (including quoted and `rename`/`copy` headers), `.vscode/tasks.json`, `.claude/settings*.json`, `.mcp.json`, and `.envrc`; warns and lists other host-steering files (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.vscode/settings.json`, `.cursor/`, `.husky/`, `Makefile`, `package.json`, `.github/workflows/`).
 - **Standalone `--artifact-only` skill usage:** For locked-down script auditing, custom `--cpus`/`--memory`/`--disk`, custom `--name`, or multi-mount `--workspace` setups, use `sandbox-bootstrap.sh` directly:
 
 ```bash

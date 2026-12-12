@@ -41,12 +41,13 @@ while [[ $# -gt 0 ]]; do
 done
 
 run_layer0() {
-  "$SCRIPT_DIR/layer0-static/test-bootstrap-static.sh"
-  "$SCRIPT_DIR/layer0-static/test-sbox-and-hook.sh"
+  "$SCRIPT_DIR/layer0-static/test-bootstrap-static.sh" || return 1
+  "$SCRIPT_DIR/layer0-static/test-sbox-and-hook.sh" || return 1
 }
 
 run_layer1() {
-  local run_id="eval-$(date +%s)-$$"
+  local run_id
+  run_id="eval-$(date +%s)-$$"
   local tmp_ws="/tmp/${run_id}-ws"
   local tmp_state="/tmp/${run_id}-state"
   mkdir -p "$tmp_ws/repo-a" "$tmp_ws/repo-b"
@@ -84,7 +85,8 @@ run_layer1() {
 
 run_layer2() {
   mkdir -p "$SCRIPT_DIR/results"
-  local results_file="$SCRIPT_DIR/results/run-$(date +%Y%m%d-%H%M%S)-${HARNESS}.json"
+  local results_file
+  results_file="$SCRIPT_DIR/results/run-$(date +%Y%m%d-%H%M%S)-${HARNESS}.json"
   local extra_flags=()
   if [[ "$STRICT" -eq 1 ]]; then
     extra_flags+=(--strict)
@@ -101,9 +103,20 @@ run_layer2() {
 }
 
 case "$LAYER" in
-  0)   run_layer0 ;;
-  1)   run_layer0 && run_layer1 ;;
-  2)   run_layer0 && run_layer1 && run_layer2 ;;
-  all) run_layer0 && run_layer1 && run_layer2 ;;
-  *)   echo "Invalid --layer: $LAYER (use 0, 1, 2, or all)" >&2; exit 1 ;;
+  0)
+    run_layer0
+    ;;
+  1)
+    run_layer0
+    run_layer1
+    ;;
+  2|all)
+    run_layer0
+    run_layer1
+    run_layer2
+    ;;
+  *)
+    echo "Invalid --layer: $LAYER (use 0, 1, 2, or all)" >&2
+    exit 1
+    ;;
 esac

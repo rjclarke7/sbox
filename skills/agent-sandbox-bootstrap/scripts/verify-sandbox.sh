@@ -45,10 +45,10 @@ pass "SSH agent forwarding disabled"
 
 # 2. Verify /tmp/lima and host HOME are NOT mounted, and virtiofs mount count matches
 MOUNT_LIST="$(limactl shell "$INSTANCE" -- findmnt -rn -t virtiofs -o TARGET,OPTIONS || true)"
-if printf '%s\n' "$MOUNT_LIST" | grep -qE '^/tmp/lima([[:space:]]|$)'; then
+if grep -qE '^/tmp/lima([[:space:]]|$)' <<< "$MOUNT_LIST"; then
   die "/tmp/lima is mounted"
 fi
-if printf '%s\n' "$MOUNT_LIST" | grep -qE "^${HOME}([[:space:]]|$)"; then
+if grep -qE "^${HOME}([[:space:]]|$)" <<< "$MOUNT_LIST"; then
   die "Host HOME (${HOME}) is mounted inside VM"
 fi
 if [[ -n "$EXPECTED_MOUNTS" ]]; then
@@ -58,7 +58,7 @@ if [[ -n "$EXPECTED_MOUNTS" ]]; then
   fi
 fi
 if [[ "$STRICT" -eq 1 ]]; then
-  if printf '%s\n' "$MOUNT_LIST" | grep -qvE '(^|[[:space:],])ro(,|$)'; then
+  if grep -qvE '(^|[[:space:],])ro(,|$)' <<< "$MOUNT_LIST"; then
     die "--strict mode requires all host virtiofs mounts to be read-only (ro): ${MOUNT_LIST}"
   fi
 fi

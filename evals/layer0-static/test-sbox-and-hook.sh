@@ -42,7 +42,7 @@ assert_contains() {
   local haystack="$1"
   local needle="$2"
   local label="$3"
-  if printf '%s' "$haystack" | grep -Fq -- "$needle"; then
+  if grep -Fq -- "$needle" <<< "$haystack"; then
     pass "$label"
   else
     fail "$label (missing '$needle')"
@@ -53,7 +53,7 @@ assert_not_contains() {
   local haystack="$1"
   local needle="$2"
   local label="$3"
-  if printf '%s' "$haystack" | grep -Fq -- "$needle"; then
+  if grep -Fq -- "$needle" <<< "$haystack"; then
     fail "$label (unexpectedly contained '$needle')"
   else
     pass "$label"
@@ -391,17 +391,22 @@ PY
 
 # TTY tests across bash -ic and zsh -ic
 for sh_bin in bash zsh; do
-  # 8. $HOME and ~/.ssh bypass
+  # 8. M3: $HOME and ~/.ssh must NOT silently run on host — default Enter cancels (130), explicit '2' runs on host
   : > "$MOCK_HOST_LOG"
-  run_hook_pty "$sh_bin" "$HOOK_HOME" "claude --version" ""
-  assert_eq "0" "$HOOK_LAST_RC" "$sh_bin TTY \$HOME bypass exits 0"
-  assert_contains "$HOOK_LAST_ERR" "[HOST — UNSANDBOXED]" "$sh_bin TTY \$HOME bypass prints [HOST — UNSANDBOXED] on stderr"
-  assert_contains "$(cat "$MOCK_HOST_LOG")" "HOST:--version" "$sh_bin TTY \$HOME bypass runs host claude"
+  run_hook_pty "$sh_bin" "$HOOK_HOME" "claude --version" $'\n'
+  assert_eq "130" "$HOOK_LAST_RC" "$sh_bin TTY \$HOME default cancels with 130"
+  assert_not_contains "$(cat "$MOCK_HOST_LOG")" "HOST:--version" "$sh_bin TTY \$HOME default does NOT run host claude"
 
   : > "$MOCK_HOST_LOG"
-  run_hook_pty "$sh_bin" "$HOOK_HOME/.ssh" "claude --version" ""
-  assert_eq "0" "$HOOK_LAST_RC" "$sh_bin TTY ~/.ssh bypass exits 0"
-  assert_contains "$HOOK_LAST_ERR" "[HOST — UNSANDBOXED]" "$sh_bin TTY ~/.ssh bypass prints [HOST — UNSANDBOXED]"
+  run_hook_pty "$sh_bin" "$HOOK_HOME" "claude --version" $'2\n'
+  assert_eq "0" "$HOOK_LAST_RC" "$sh_bin TTY \$HOME choice 2 exits 0"
+  assert_contains "$HOOK_LAST_ERR" "[HOST — UNSANDBOXED]" "$sh_bin TTY \$HOME choice 2 prints [HOST — UNSANDBOXED] on stderr"
+  assert_contains "$(cat "$MOCK_HOST_LOG")" "HOST:--version" "$sh_bin TTY \$HOME choice 2 runs host claude"
+
+  : > "$MOCK_HOST_LOG"
+  run_hook_pty "$sh_bin" "$HOOK_HOME/.ssh" "claude --version" $'2\n'
+  assert_eq "0" "$HOOK_LAST_RC" "$sh_bin TTY ~/.ssh choice 2 exits 0"
+  assert_contains "$HOOK_LAST_ERR" "[HOST — UNSANDBOXED]" "$sh_bin TTY ~/.ssh choice 2 prints [HOST — UNSANDBOXED]"
 done
 
 # Use isolated fresh dir-prefs for TTY 4-choice tests
@@ -662,6 +667,11 @@ run_sbox() {
   rm -f "$out_file" "$err_file"
 }
 
+# 0. Version flag
+run_sbox "$NORMAL_REPO" --version
+assert_eq "0" "$SBOX_LAST_RC" "sbox --version exits 0"
+assert_contains "$SBOX_LAST_OUT" "sbox 1.0.0" "sbox --version prints version"
+
 # 1. Sealing guards: missing sbox-base -> fail
 run_sbox "$NORMAL_REPO" ensure
 if [[ "$SBOX_LAST_RC" -ne 0 ]]; then
@@ -674,18 +684,22 @@ fi
 mkdir -p "$SBOX_LIMA/sbox-base"
 echo "Stopped" > "$SBOX_LIMA/sbox-base/status"
 run_sbox "$NORMAL_REPO" ensure
-if [[ "$SBOX_LAST_RC" -ne 0 ]] && printf '%s' "$SBOX_LAST_ERR" | grep -Fq "unsealed"; then
+if [[ "$SBOX_LAST_RC" -ne 0 ]] && grep -Fq "unsealed" <<< "$SBOX_LAST_ERR"; then
   pass "sbox refuses clone when sbox-base.seal is missing"
 else
   fail "sbox should refuse clone when sbox-base.seal is missing"
 fi
 
-# Seal sbox-base but set status Running -> refuse
-echo '{"agents":["claude"]}' > "$SBOX_STATE/sbox-base.seal"
+# Seal sbox-base (and sbox-base-clean for --strict) but set status Running -> refuse
+echo '{"agents":["claude"],"lima_yaml_sha256":"stale"}' > "$SBOX_STATE/sbox-base.seal"
 chmod 0600 "$SBOX_STATE/sbox-base.seal"
+mkdir -p "$SBOX_LIMA/sbox-base-clean"
+echo "Stopped" > "$SBOX_LIMA/sbox-base-clean/status"
+echo '{"agents":["claude"]}' > "$SBOX_STATE/sbox-base-clean.seal"
+chmod 0600 "$SBOX_STATE/sbox-base-clean.seal"
 echo "Running" > "$SBOX_LIMA/sbox-base/status"
 run_sbox "$NORMAL_REPO" ensure
-if [[ "$SBOX_LAST_RC" -ne 0 ]] && printf '%s' "$SBOX_LAST_ERR" | grep -Fq "Stopped"; then
+if [[ "$SBOX_LAST_RC" -ne 0 ]] && grep -Fq "Stopped" <<< "$SBOX_LAST_ERR"; then
   pass "sbox refuses clone when sbox-base is Running"
 else
   fail "sbox should refuse clone when sbox-base is Running"
@@ -707,6 +721,7 @@ if [[ "$SBOX_LAST_RC" -eq 1 ]]; then pass "sbox rejects --name flag with exit 1"
 : > "$MOCK_LIMA_LOG"
 run_sbox "$NORMAL_REPO" claude --strict --help
 assert_eq "0" "$SBOX_LAST_RC" "sbox claude --strict --help exits 0"
+assert_contains "$SBOX_LAST_ERR" "older lima-dev.yaml" "M1 seal check warns when lima_yaml_sha256 is stale"
 CLONE_LINE="$(grep '^CLONE:' "$MOCK_LIMA_LOG" | head -n1 || true)"
 assert_contains "$CLONE_LINE" ":w --start sbox-base sbox-my-app-" "sbox claude --strict --help runs in vm-dev mode (no -s)"
 SHELL_EXEC_LINE="$(grep '^SHELL:' "$MOCK_LIMA_LOG" | tail -n1 || true)"
@@ -716,6 +731,7 @@ assert_contains "$SHELL_EXEC_LINE" "claude --strict --help" "sbox claude --stric
 run_sbox "$NORMAL_REPO" --strict claude --help
 assert_eq "0" "$SBOX_LAST_RC" "sbox --strict claude --help exits 0 (err: $SBOX_LAST_ERR)"
 CLONE_STRICT_LINE="$(grep '^CLONE:' "$MOCK_LIMA_LOG" | head -n1 || true)"
+assert_contains "$CLONE_STRICT_LINE" "sbox-base-clean" "H2: --strict clones from zero-credential sbox-base-clean"
 assert_contains "$CLONE_STRICT_LINE" "-s" "sbox --strict claude --help selects strict (-s) VM"
 SHELL_STRICT_LINE="$(grep '^SHELL:' "$MOCK_LIMA_LOG" | tail -n1 || true)"
 assert_not_contains "$SHELL_STRICT_LINE" "--strict" "sbox --strict claude --help does not leak --strict to claude"
@@ -758,7 +774,7 @@ assert_eq "0" "$SBOX_LAST_RC" "sbox ensure succeeds for workspace path containin
 for sub in stop destroy "forward 8080 18080" export-patch; do
   # shellcheck disable=SC2086
   run_sbox "$NORMAL_REPO" $sub
-  if [[ "$SBOX_LAST_RC" -ne 0 ]] && printf '%s' "$SBOX_LAST_ERR" | grep -Fq "Both vm-dev"; then
+  if [[ "$SBOX_LAST_RC" -ne 0 ]] && grep -Fq "Both vm-dev" <<< "$SBOX_LAST_ERR"; then
     pass "sbox $sub errors on vm-dev/strict ambiguity"
   else
     fail "sbox $sub should error on ambiguity (rc=$SBOX_LAST_RC)"
@@ -777,7 +793,7 @@ for bad_fwd in "0" "65536" "80" "abc" "08080" "8080 1023" "8080 08080"; do
 done
 
 run_sbox "$NORMAL_REPO" --strict forward 8080 18080
-if [[ "$SBOX_LAST_RC" -ne 0 ]] && printf '%s' "$SBOX_LAST_ERR" | grep -Fq -- "--allow-strict"; then
+if [[ "$SBOX_LAST_RC" -ne 0 ]] && grep -Fq -- "--allow-strict" <<< "$SBOX_LAST_ERR"; then
   pass "sbox --strict forward blocked without --allow-strict"
 else
   fail "sbox --strict forward should require --allow-strict"
@@ -904,21 +920,37 @@ env HOME="$INST_HOME" AGENT_SANDBOX_STATE_ROOT="$INST_STATE" \
 HOOK_BLOCK_COUNT="$(grep -Fc "# >>> agent-sandbox shell hook >>>" "$DOTFILES/zshrc")"
 assert_eq "1" "$HOOK_BLOCK_COUNT" "sbox install RC hook block injection is idempotent"
 
-# 3. sbox uninstall (full zero-trace cleanup by default, including sbox-* VMs)
+# 3. H3 & H4: Safe sbox uninstall (marker check + deletes ONLY tracked sbox VMs)
+UNMARKED_STATE="$TMP_ROOT/unmarked-state"
+mkdir -p "$UNMARKED_STATE"
+echo "precious" > "$UNMARKED_STATE/keep.txt"
+if ! env HOME="$INST_HOME" AGENT_SANDBOX_STATE_ROOT="$UNMARKED_STATE" "$SBOX_BIN" uninstall -y < /dev/null >/dev/null 2>&1 && \
+   [[ -f "$UNMARKED_STATE/keep.txt" ]]; then
+  pass "H3: sbox uninstall refuses to delete STATE_ROOT without .agent-sandbox-state-marker"
+else
+  fail "H3: sbox uninstall deleted or accepted unmarked STATE_ROOT"
+fi
+
 INST_LIMA="$TMP_ROOT/inst-lima"
-mkdir -p "$INST_LIMA/sbox-base" "$INST_LIMA/sbox-demo-12345678" "$INST_LIMA/other-vm"
+mkdir -p "$INST_LIMA/sbox-base" "$INST_LIMA/sbox-base-clean" "$INST_LIMA/sbox-demo-12345678" "$INST_LIMA/sbox-untracked-999" "$INST_LIMA/other-vm"
+mkdir -p "$INST_STATE/instances"
+echo '{"instance":"sbox-demo-12345678"}' > "$INST_STATE/instances/sbox-demo-12345678.meta"
 echo "Stopped" > "$INST_LIMA/sbox-base/status"
+echo "Stopped" > "$INST_LIMA/sbox-base-clean/status"
 echo "Running" > "$INST_LIMA/sbox-demo-12345678/status"
+echo "Running" > "$INST_LIMA/sbox-untracked-999/status"
 echo "Running" > "$INST_LIMA/other-vm/status"
 
 env HOME="$INST_HOME" AGENT_SANDBOX_STATE_ROOT="$INST_STATE" LIMA_HOME="$INST_LIMA" \
   MOCK_LIMA_LOG="$MOCK_LIMA_LOG" PATH="$MOCK_BIN:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" \
-  "$SBOX_BIN" uninstall < /dev/null >/dev/null 2>/dev/null
+  "$SBOX_BIN" uninstall -y < /dev/null >/dev/null 2>/dev/null
 
-if [[ ! -d "$INST_LIMA/sbox-base" ]] && [[ ! -d "$INST_LIMA/sbox-demo-12345678" ]] && [[ -d "$INST_LIMA/other-vm" ]]; then
-  pass "sbox uninstall deletes all sbox-* VMs by default while leaving non-sbox VMs untouched"
+if [[ ! -d "$INST_LIMA/sbox-base" ]] && [[ ! -d "$INST_LIMA/sbox-base-clean" ]] && \
+   [[ ! -d "$INST_LIMA/sbox-demo-12345678" ]] && \
+   [[ -d "$INST_LIMA/sbox-untracked-999" ]] && [[ -d "$INST_LIMA/other-vm" ]]; then
+  pass "H4: sbox uninstall deletes only base + tracked meta VMs, leaving untracked sbox-* and other VMs untouched"
 else
-  fail "sbox uninstall did not cleanly delete sbox-* VMs or touched non-sbox VM"
+  fail "H4: sbox uninstall deleted untracked VM or missed tracked VM"
 fi
 
 if [[ ! -e "$INST_HOME/.local/bin/sbox" ]] && \
@@ -958,6 +990,17 @@ if ! env HOME="$INST_HOME" "$PORTABLE_OUT" --workspace / >/dev/null 2>&1 && \
   pass "Exported portable script enforces runtime denylist on / and HOME"
 else
   fail "Exported portable script failed runtime denylist check"
+fi
+
+if python3 -c '
+import sys
+guards = open(sys.argv[1], "rb").read()
+exported = open(sys.argv[2], "rb").read()
+sys.exit(0 if guards in exported else 1)
+' "$SKILL_DIR/scripts/lib/guards.sh" "$PORTABLE_OUT"; then
+  pass "Exported portable script embeds byte-identical scripts/lib/guards.sh"
+else
+  fail "Exported portable script does not contain byte-identical scripts/lib/guards.sh"
 fi
 
 # 5. Scoped enabled-agents (set once during sbox install --agents claude)
