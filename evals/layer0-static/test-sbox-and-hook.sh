@@ -1465,6 +1465,52 @@ else
   fail "sbox setup cancelled via Ctrl-C unexpectedly created state dir"
 fi
 
+# 9. Auto-refresh stale vm-dev project VM when sbox-base.seal is updated (while leaving --strict untouched)
+REFRESH_REPO="$SBOX_WS/refresh-repo"
+mkdir -p "$REFRESH_REPO"
+git -C "$REFRESH_REPO" init -q
+python3 - "$SBOX_STATE/sbox-base.seal" "$SBOX_STATE/sbox-base-clean.seal" <<'PY'
+import json, sys
+for p, inst in [(sys.argv[1], "sbox-base"), (sys.argv[2], "sbox-base-clean")]:
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump({"version": 2, "instance": inst, "agents": ["claude"], "sealed_at": "2026-12-12T00:00:01Z"}, f)
+PY
+
+: > "$MOCK_LIMA_LOG"
+run_sbox "$REFRESH_REPO" ensure
+assert_eq "0" "$SBOX_LAST_RC" "Initial vm-dev clone succeeds with sealed_at"
+run_sbox "$REFRESH_REPO" --strict ensure
+assert_eq "0" "$SBOX_LAST_RC" "Initial --strict clone succeeds with sealed_at"
+
+# Re-entering without base update must NOT re-clone
+: > "$MOCK_LIMA_LOG"
+run_sbox "$REFRESH_REPO" ensure
+assert_eq "0" "$SBOX_LAST_RC" "Warm vm-dev re-entry succeeds"
+assert_not_contains "$(cat "$MOCK_LIMA_LOG")" "CLONE:" "Unchanged sbox-base.seal does NOT re-clone vm-dev VM"
+
+# Simulate sbox update / sbox login updating sbox-base.seal & sbox-base-clean.seal
+python3 - "$SBOX_STATE/sbox-base.seal" "$SBOX_STATE/sbox-base-clean.seal" <<'PY'
+import json, sys
+for p, inst in [(sys.argv[1], "sbox-base"), (sys.argv[2], "sbox-base-clean")]:
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump({"version": 2, "instance": inst, "agents": ["claude", "codex"], "sealed_at": "2026-12-12T00:05:00Z"}, f)
+PY
+
+: > "$MOCK_LIMA_LOG"
+run_sbox "$REFRESH_REPO" ensure
+assert_eq "0" "$SBOX_LAST_RC" "Stale vm-dev VM auto-refreshes cleanly on re-entry"
+assert_contains "$(cat "$MOCK_LIMA_LOG")" "DELETE:" "Stale vm-dev VM is automatically deleted before re-clone"
+assert_contains "$(cat "$MOCK_LIMA_LOG")" "CLONE:--tty=false --mount-only" "Stale vm-dev VM is automatically re-cloned from updated sbox-base"
+
+# --strict must NEVER be auto-destroyed when sbox-base-clean.seal changes
+: > "$MOCK_LIMA_LOG"
+run_sbox "$REFRESH_REPO" --strict ensure
+assert_eq "0" "$SBOX_LAST_RC" "Stale --strict VM re-entry succeeds without auto-destroy"
+assert_not_contains "$(cat "$MOCK_LIMA_LOG")" "DELETE:" "Stale --strict VM is NOT auto-destroyed (protects /workspace-rw)"
+
+run_sbox "$REFRESH_REPO" --vm-dev destroy
+run_sbox "$REFRESH_REPO" --strict destroy
+
 echo ""
 echo "Layer 0 (sbox & shell-hook) Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed."
 [[ "$FAIL_COUNT" -eq 0 ]]

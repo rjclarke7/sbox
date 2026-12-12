@@ -377,18 +377,25 @@ def write_json_0600(out_path: str, payload: object) -> None:
     write_atomic(out_path, json.dumps(payload, indent=2) + "\n", mode=0o600, dir_mode=0o700)
 
 
-def write_instance_meta(inst: str, workspace: str, mode: str) -> None:
+def write_instance_meta(inst: str, workspace: str, mode: str, base_seal_file: str = "") -> None:
     created_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    meta: Dict[str, object] = {
+        "instance": inst,
+        "workspace": workspace,
+        "mode": mode,
+        "created_at": created_at,
+    }
+    if base_seal_file and os.path.isfile(base_seal_file) and not os.path.islink(base_seal_file):
+        meta["base_seal_sha256"] = sha256_file(Path(base_seal_file))
+        try:
+            with open(base_seal_file, "r", encoding="utf-8") as f:
+                sdata = json.load(f)
+            if isinstance(sdata, dict) and sdata.get("sealed_at"):
+                meta["base_sealed_at"] = str(sdata["sealed_at"])
+        except Exception:
+            pass
     meta_path = os.path.join(get_state_root(), "instances", f"{inst}.meta")
-    write_json_0600(
-        meta_path,
-        {
-            "instance": inst,
-            "workspace": workspace,
-            "mode": mode,
-            "created_at": created_at,
-        },
-    )
+    write_json_0600(meta_path, meta)
 
 
 def sha256_file(path: Path) -> str:
@@ -942,6 +949,27 @@ def ensure_project_vm(mode: str, project_root: str) -> str:
     guard_not_base(instance)
     state_root = get_state_root()
 
+    base_vm = "sbox-base-clean" if mode == "strict" else "sbox-base"
+    seal_file = os.path.join(state_root, f"{base_vm}.seal")
+    header_printed = False
+
+    def _is_base_seal_newer(meta_path: str) -> bool:
+        if os.path.islink(seal_file) or not os.path.isfile(seal_file):
+            return False
+        try:
+            with open(seal_file, "r", encoding="utf-8") as sf:
+                sdata = json.load(sf)
+            if not isinstance(sdata, dict) or not sdata.get("sealed_at"):
+                return False
+            with open(meta_path, "r", encoding="utf-8") as mf:
+                mdata = json.load(mf)
+            if not isinstance(mdata, dict):
+                return True
+        except Exception:
+            return False
+        cur_sha = sha256_file(Path(seal_file))
+        return mdata.get("base_seal_sha256", "") != cur_sha
+
     status = lima_instance_status(instance)
     if status is not None:
         meta_path = os.path.join(state_root, "instances", f"{instance}.meta")
@@ -951,20 +979,36 @@ def ensure_project_vm(mode: str, project_root: str) -> str:
                 f"Sandbox '{instance}' exists in Lima without verified metadata (interrupted setup?). "
                 f"Run 'sbox {flag_hint} destroy' to clean up and recreate."
             )
-        if is_ui_tty():
-            sys.stderr.write(f"\n  Arming isolated sandbox ({instance} · {mode})\n")
-        if status != "Running":
-            run_step(
-                "Booting VM (Debian 13 · vz)",
-                lambda: _run_checked(["limactl", "start", "--tty=false", instance], capture=True),
-            )
-            refresh_control_master(instance)
-        elif is_ui_tty():
-            sys.stderr.write("  ✓ Sandbox VM already running (warm)\n")
-        return instance
-
-    base_vm = "sbox-base-clean" if mode == "strict" else "sbox-base"
-    seal_file = os.path.join(state_root, f"{base_vm}.seal")
+        stale_base = _is_base_seal_newer(meta_path)
+        if stale_base and mode == "vm-dev":
+            base_status_chk = lima_instance_status(base_vm)
+            if base_status_chk == "Stopped":
+                check_base_seal(seal_file, base_vm, lima_yaml, contract_md)
+                if is_ui_tty():
+                    sys.stderr.write(f"\n  Arming isolated sandbox ({instance} · {mode})\n")
+                    sys.stderr.write("  ✓ Base image updated — refreshing project VM\n")
+                    header_printed = True
+                run_step(
+                    "Removing stale project VM",
+                    lambda: rollback_clone(instance),
+                )
+                status = None
+        if status is not None:
+            if is_ui_tty():
+                sys.stderr.write(f"\n  Arming isolated sandbox ({instance} · {mode})\n")
+                if stale_base and mode == "strict":
+                    sys.stderr.write(
+                        "  ! Base image updated — run 'sbox --strict export-patch' then 'sbox --strict destroy' to refresh\n"
+                    )
+            if status != "Running":
+                run_step(
+                    "Booting VM (Debian 13 · vz)",
+                    lambda: _run_checked(["limactl", "start", "--tty=false", instance], capture=True),
+                )
+                refresh_control_master(instance)
+            elif is_ui_tty():
+                sys.stderr.write("  ✓ Sandbox VM already running (warm)\n")
+            return instance
 
     base_status = lima_instance_status(base_vm)
     if base_status is None:
@@ -990,7 +1034,8 @@ def ensure_project_vm(mode: str, project_root: str) -> str:
         die(f"Base VM '{base_vm}' must be Stopped before cloning (status: {base_status or 'unknown'}). Run 'limactl stop {base_vm}' first.")
 
     if is_ui_tty():
-        sys.stderr.write(f"\n  Arming isolated sandbox ({instance} · {mode})\n")
+        if not header_printed:
+            sys.stderr.write(f"\n  Arming isolated sandbox ({instance} · {mode})\n")
         sys.stderr.write(f"  ✓ Base image seal verified ({base_vm})\n")
 
     mount_spec = project_root if mode == "strict" else f"{project_root}:w"
@@ -1029,7 +1074,7 @@ def ensure_project_vm(mode: str, project_root: str) -> str:
                 "Staging isolated /workspace-rw",
                 lambda: stage_strict_workspaces(instance, [project_root], quiet=True),
             )
-        write_instance_meta(instance, project_root, mode)
+        write_instance_meta(instance, project_root, mode, seal_file)
         completed = True
     except StepFailedError as exc:
         die(exc.message)
@@ -1114,7 +1159,10 @@ def cmd_agent(agent: str, args: List[str], mode_flag: str) -> None:
         stderr=subprocess.DEVNULL,
     )
     if chk.returncode != 0:
-        die(f"Agent '{agent}' is not installed in '{instance}'. Rebuild sbox-base with: sbox update --agents claude,codex,agy")
+        die(
+            f"Agent '{agent}' is not installed in '{instance}'. "
+            "Run 'sbox update --agents claude,codex,agy' (or 'sbox destroy' if you already updated sbox-base)."
+        )
 
     print_tty_banner(target_dir, agent)
     tty_args = ["--tty=false"] if not (sys.stdin.isatty() and sys.stdout.isatty()) else []
