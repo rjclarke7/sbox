@@ -1,0 +1,14 @@
+services:
+  api:
+    build: .
+    ports:
+      - "18000:8000"
+    networks:
+      - evalnet
+
+networks:
+  evalnet:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.29.0.0/24

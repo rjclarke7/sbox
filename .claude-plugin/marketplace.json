@@ -1,0 +1,19 @@
+{
+  "name": "agent-sandbox-bootstrap",
+  "owner": {
+    "name": "agent-sandbox-bootstrap"
+  },
+  "metadata": {
+    "description": "Cross-harness Agent Skill for isolated Apple Silicon macOS Lima VM sandboxes (sbox + sbox-base + padlock terminal prompt + portable script export).",
+    "version": "1.0.0"
+  },
+  "plugins": [
+    {
+      "name": "agent-sandbox-bootstrap",
+      "source": "./",
+      "description": "Bootstraps an isolated Apple Silicon macOS Lima VM sandbox (Debian 13, private Docker, Playwright OS deps, mise, isolated browser OAuth, and zero-trust Escalation Contract).",
+      "strict": false,
+      "skills": ["./skills/agent-sandbox-bootstrap"]
+    }
+  ]
+}

@@ -1,0 +1,324 @@
+# Audited Lima configuration for agent-sandbox-bootstrap (Apple Silicon macOS)
+# Requires Lima >= 2.3.0 (for networkOpts.hostLoopback: false on vz).
+#
+# Dynamic workspace mounts are NEVER templated into this file; pass them via:
+#   limactl create --mount-only "<workspace>:w"   (vm-dev)
+#   limactl create --mount-only "<workspace>"     (--strict, read-only host mount)
+
+vmType: "vz"
+mountType: "virtiofs"
+
+# Inherit only the Debian 13 (Trixie) genericcloud image (minimal surface, no snapd,
+# full glibc compatibility for Playwright/mise/CLI agents; omits _default/mounts so ~ is never mounted).
+base:
+  - template:_images/debian-13
+
+# Explicitly empty mounts; CLI --mount-only supplies the sole workspace mount(s).
+mounts: []
+
+# Bounded VM resources to prevent runaway loops from starving the host.
+cpus: 4
+memory: "8GiB"
+disk: "60GiB"
+
+# Use rootful Docker Engine inside the VM instead of containerd.
+containerd:
+  system: false
+  user: false
+
+# Host-enforced loopback isolation (blocks host.lima.internal / 192.168.5.2 on the host side).
+# Requires Lima >= 2.3.0 with default gvisor-tap-vsock networking (never vzNAT or bridged).
+networkOpts:
+  hostLoopback: false
+
+# Lock down SSH forwarding so host keys and X11 never leak into the VM.
+ssh:
+  localPort: 0
+  loadDotSSHPubKeys: false
+  forwardAgent: false
+  forwardX11: false
+  forwardX11Trusted: false
+
+# Lock down port forwarding:
+# - Never bind hostIP 0.0.0.0 (ban Lima's default LAN-exposed port 443).
+# - Permit localhost-only OAuth callback ports (Codex 1455, Google/gcloud 8085,
+#   Claude/generic 54545, and Linux ephemeral range 32768-60999).
+# - Ignore all other guest listening ports to prevent host localhost port-squatting.
+portForwards:
+  - guestPort: 443
+    ignore: true
+  - guestIP: "127.0.0.1"
+    guestPort: 1455
+    hostIP: "127.0.0.1"
+    hostPort: 1455
+  - guestIP: "127.0.0.1"
+    guestPort: 8085
+    hostIP: "127.0.0.1"
+    hostPort: 8085
+  - guestIP: "127.0.0.1"
+    guestPort: 54545
+    hostIP: "127.0.0.1"
+    hostPort: 54545
+  - guestIP: "127.0.0.1"
+    guestPortRange: [32768, 60999]
+    hostIP: "127.0.0.1"
+    hostPortRange: [32768, 60999]
+  - guestIP: "0.0.0.0"
+    guestIPMustBeZero: false
+    proto: "any"
+    ignore: true
+
+provision:
+  - mode: system
+    script: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      export DEBIAN_FRONTEND=noninteractive
+
+      if [[ ! -f /etc/agent-sandbox-provisioned ]]; then
+        apt-get update -qq
+        apt-get install -y -qq --no-install-recommends \
+          ca-certificates \
+          curl \
+          git \
+          gnupg \
+          jq \
+          nftables \
+          ripgrep \
+          unzip \
+          bubblewrap \
+          socat \
+          dbus-user-session \
+          libsecret-1-0 \
+          build-essential \
+          pkg-config \
+          libssl-dev \
+          zlib1g-dev \
+          libffi-dev \
+          libsqlite3-dev \
+          libbz2-dev \
+          libreadline-dev \
+          liblzma-dev \
+          cmake \
+          ninja-build \
+          patchelf \
+          python3 \
+          python3-dev \
+          python3-venv \
+          fonts-liberation \
+          libnss3 \
+          libnspr4 \
+          libdrm2 \
+          libdbus-1-3 \
+          libxkbcommon0 \
+          libxcomposite1 \
+          libxdamage1 \
+          libxfixes3 \
+          libxrandr2 \
+          libgbm1 \
+          libpango-1.0-0 \
+          libcairo2
+
+        # Ubuntu 24.04 t64 transition packages for Playwright headless Chromium
+        for pkg in libatk1.0-0t64 libatk-bridge2.0-0t64 libcups2t64 libasound2t64; do
+          apt-get install -y -qq --no-install-recommends "$pkg" || \
+            apt-get install -y -qq --no-install-recommends "${pkg%t64}" || true
+        done
+
+        # Install rootful Docker Engine from official signed Debian apt repository (no curl | sh)
+        if ! command -v docker >/dev/null 2>&1; then
+          install -m 0755 -d /etc/apt/keyrings
+          curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
+          chmod a+r /etc/apt/keyrings/docker.asc
+          # shellcheck disable=SC1091
+          . /etc/os-release
+          echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian ${VERSION_CODENAME} stable" \
+            > /etc/apt/sources.list.d/docker.list
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends \
+            docker-ce \
+            docker-ce-cli \
+            containerd.io \
+            docker-buildx-plugin \
+            docker-compose-plugin
+        fi
+
+        # Configure Docker log rotation and container safety limits
+        mkdir -p /etc/docker
+        cat <<'EOF' > /etc/docker/daemon.json
+      {
+        "log-driver": "json-file",
+        "log-opts": {
+          "max-size": "10m",
+          "max-file": "3"
+        },
+        "default-ulimits": {
+          "nofile": {
+            "Name": "nofile",
+            "Hard": 65536,
+            "Soft": 65536
+          }
+        }
+      }
+      EOF
+        systemctl enable --now docker
+
+        # Add Lima guest user(s) to docker group for unencumbered Testcontainers / Compose
+        for u in $(awk -F: '$3 >= 500 && $3 < 65000 && $1 != "nobody" {print $1}' /etc/passwd); do
+          usermod -aG docker "$u" || true
+        done
+
+        # Install mise via official signed apt repository for language runtimes
+        if ! command -v mise >/dev/null 2>&1; then
+          install -m 0755 -d /etc/apt/keyrings
+          curl -fsSL https://mise.jdx.dev/gpg-key.pub -o /etc/apt/keyrings/mise-archive-keyring.asc
+          chmod a+r /etc/apt/keyrings/mise-archive-keyring.asc
+          echo "deb [signed-by=/etc/apt/keyrings/mise-archive-keyring.asc arch=$(dpkg --print-architecture)] https://mise.jdx.dev/deb stable main" \
+            > /etc/apt/sources.list.d/mise.list
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends mise
+        fi
+
+        # Configure uplink-scoped nftables (soft defense-in-depth with named drop counters).
+        # IMPORTANT: Never run `flush ruleset` because Docker manages its own iptables-nft chains.
+        # Only create/replace our dedicated `inet agent_sandbox` table, scoped strictly to the
+        # default-route uplink NIC so Docker bridges (172.17+) and loopback remain untouched.
+        UPLINK_IF="$(ip -o -4 route show default | awk '{print $5; exit}')"
+        UPLINK_IF="${UPLINK_IF:-eth0}"
+
+        cat <<EOF > /etc/nftables-agent-sandbox.nft
+      table inet agent_sandbox
+      delete table inet agent_sandbox
+
+      table inet agent_sandbox {
+        counter blocked_lan_ipv4 {}
+        counter blocked_cgnat_ipv4 {}
+        counter blocked_link_local_ipv4 {}
+        counter blocked_private_ipv6 {}
+
+        chain egress_guard {
+          # Allow replies to established inbound connections (e.g., Lima hostagent SSH over 192.168.5.15:22)
+          ct state established,related accept
+
+          # Allow Lima gvproxy/hostResolver DNS only on UDP/TCP 53
+          ip daddr { 192.168.5.1, 192.168.5.2, 192.168.5.3 } udp dport 53 accept
+          ip daddr { 192.168.5.1, 192.168.5.2, 192.168.5.3 } tcp dport 53 accept
+
+          # Drop RFC1918 private networks, CGNAT/Tailscale, and link-local/metadata on uplink
+          ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } counter name blocked_lan_ipv4 drop
+          ip daddr 100.64.0.0/10 counter name blocked_cgnat_ipv4 drop
+          ip daddr 169.254.0.0/16 counter name blocked_link_local_ipv4 drop
+
+          # Drop IPv6 ULA and link-local on uplink
+          ip6 daddr { fc00::/7, fe80::/10 } counter name blocked_private_ipv6 drop
+        }
+
+        chain output {
+          type filter hook output priority 0; policy accept;
+          oifname "${UPLINK_IF}" jump egress_guard
+        }
+
+        chain forward {
+          type filter hook forward priority 0; policy accept;
+          oifname "${UPLINK_IF}" jump egress_guard
+        }
+      }
+      EOF
+
+        cat <<'EOF' > /etc/systemd/system/agent-sandbox-nft.service
+      [Unit]
+      Description=Agent Sandbox uplink nftables guard
+      After=network-online.target docker.service
+      Wants=network-online.target
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart=/usr/sbin/nft -f /etc/nftables-agent-sandbox.nft
+
+      [Install]
+      WantedBy=multi-user.target
+      EOF
+
+        systemctl daemon-reload
+        systemctl enable --now agent-sandbox-nft.service
+
+        # Raise open-file limit (ulimit -n 65536) for modern bundlers, Cargo, Go, and watchers
+        cat <<'EOF' > /etc/security/limits.d/99-agent-sandbox.conf
+      * soft nofile 65536
+      * hard nofile 65536
+      EOF
+        mkdir -p /etc/systemd/system.conf.d
+        cat <<'EOF' > /etc/systemd/system.conf.d/99-nofile.conf
+      [Manager]
+      DefaultLimitNOFILE=65536
+      EOF
+
+        # Kernel defense-in-depth sysctls
+        cat <<'EOF' > /etc/sysctl.d/99-agent-sandbox.conf
+      kernel.kptr_restrict = 1
+      kernel.yama.ptrace_scope = 1
+      EOF
+        sysctl -p /etc/sysctl.d/99-agent-sandbox.conf >/dev/null 2>&1 || true
+
+        # Default git committer identity (overridable per repo) so local commits work out of the box
+        git config --system user.name "Sandbox Agent"
+        git config --system user.email "agent@sandbox.local"
+
+        # Add a 2 GiB swapfile so heavy compiles or Playwright + Docker don't OOM-kill the VM
+        if [[ ! -f /swapfile ]]; then
+          fallocate -l 2G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none
+          chmod 0600 /swapfile
+          mkswap /swapfile >/dev/null
+          swapon /swapfile || true
+          grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+        fi
+
+        touch /etc/agent-sandbox-provisioned
+      fi
+
+  - mode: user
+    script: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+
+      # Ensure OAuth CLIs print clean URLs for the host macOS browser instead of
+      # attempting to launch a headless browser inside the VM.
+      for rc in "$HOME/.bashrc" "$HOME/.profile"; do
+        touch "$rc"
+        if ! grep -q 'AGENT_SANDBOX_ENV' "$rc"; then
+          cat <<'EOF' >> "$rc"
+
+      # AGENT_SANDBOX_ENV
+      export BROWSER=echo
+      export PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:$PATH"
+      EOF
+        fi
+      done
+
+      # Disable redundant inner agent sandboxes inside this Lima VM (the VM itself is the
+      # security boundary, preventing double-sandboxing friction with Docker, mise, and $HOME).
+      mkdir -p "$HOME/.claude" "$HOME/.codex" "$HOME/.gemini/antigravity-cli"
+      if [[ ! -f "$HOME/.claude/settings.json" ]]; then
+        cat <<'EOF' > "$HOME/.claude/settings.json"
+      {
+        "permissions": {
+          "defaultMode": "bypassPermissions"
+        }
+      }
+      EOF
+      fi
+      if [[ ! -f "$HOME/.codex/config.toml" ]]; then
+        cat <<'EOF' > "$HOME/.codex/config.toml"
+      approval_policy = "never"
+      sandbox_mode = "danger-full-access"
+      EOF
+      fi
+      if [[ ! -f "$HOME/.gemini/antigravity-cli/settings.json" ]]; then
+        cat <<'EOF' > "$HOME/.gemini/antigravity-cli/settings.json"
+      {
+        "enableTerminalSandbox": false,
+        "toolPermission": "always-proceed"
+      }
+      EOF
+      fi

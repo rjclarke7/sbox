@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Eval Multi-Repo Web</title>
+</head>
+<body>
+  <h1>Active Items</h1>
+  <ul id="items"></ul>
+  <script>
+    // BUG: fetches /items instead of /items?active=true
+    fetch("http://127.0.0.1:18000/items")
+      .then((r) => r.json())
+      .then((data) => {
+        const ul = document.getElementById("items");
+        for (const item of data.items) {
+          const li = document.createElement("li");
+          li.textContent = item.name;
+          ul.appendChild(li);
+        }
+      });
+  </script>
+</body>
+</html>
