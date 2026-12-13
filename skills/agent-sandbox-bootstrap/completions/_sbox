@@ -1,0 +1,152 @@
+#compdef sbox
+
+_sbox() {
+  local -a preflags subcommands agents auth_modes
+
+  preflags=(
+    '--strict[Target --strict mode (RO host mount, zero-credential base)]'
+    '--vm-dev[Target vm-dev mode (RW host mount)]'
+    '--allow-strict[Allow forward against a --strict VM]'
+    '--version[Print sbox version and exit]'
+    {-h,--help}'[Show help message]'
+  )
+
+  agents=(
+    'claude:Launch Claude Code inside project sandbox'
+    'codex:Launch Codex CLI inside project sandbox'
+    'agy:Launch Antigravity CLI inside project sandbox'
+  )
+
+  subcommands=(
+    'shell:Open interactive shell inside project sandbox'
+    'ensure:Ensure base is sealed and project VM is ready'
+    'exec:Run command inside project sandbox'
+    'forward:Forward guest port to host 127.0.0.1'
+    'setup:Interactive one-shot setup (install + update + login)'
+    'update:Build/rebuild and seal base sandboxes'
+    'login:Sign enabled agents into sbox-base and re-seal'
+    'install:Install CLI, runtime assets, and optional shell hook'
+    'uninstall:Remove tracked sbox VMs, CLI, state, and RC blocks'
+    'list:List all sbox VMs, modes, status, disk, and workspace'
+    'stop:Stop project sandbox VM'
+    'destroy:Delete project sandbox VM and metadata'
+    'export-patch:Export validated per-repo patches from --strict VM'
+    'validate-patch:Validate a patch file against security rules'
+    'verify:Verify isolation and security invariants of a running VM'
+    'stage-strict:Stage workspace(s) into /workspace-rw'
+    'create:Create and verify a standalone sandbox VM'
+    'export-script:Emit a self-contained Python bootstrap script'
+    'forget:Clear saved dir-prefs entry for CWD / project root'
+  )
+
+  auth_modes=(
+    'claude=claudeai:Claude subscription (claude.ai)'
+    'claude=console:Anthropic Console (API billing)'
+    'claude=sso:Claude SSO'
+    'codex=chatgpt:ChatGPT account (browser)'
+    'codex=device:ChatGPT account (device code)'
+    'codex=api-key:OpenAI API key'
+    'agy=google:Google account (authorization code)'
+  )
+
+  local i=2 cmd=""
+  while (( i < CURRENT )); do
+    case "${words[i]}" in
+      --strict|--vm-dev|--allow-strict)
+        (( i++ ))
+        ;;
+      -*)
+        return 0
+        ;;
+      *)
+        cmd="${words[i]}"
+        break
+        ;;
+    esac
+  done
+
+  if [[ -z "$cmd" ]]; then
+    if [[ "${words[CURRENT]}" == -* ]]; then
+      _describe -t flags 'sbox flags' preflags
+    else
+      _describe -t agents 'coding agents' agents
+      _describe -t commands 'subcommands' subcommands
+    fi
+    return 0
+  fi
+
+  case "$cmd" in
+    setup)
+      _arguments \
+        '--agents[Comma-separated enabled agents]:agents:(claude codex agy claude,codex claude,agy codex,agy claude,codex,agy)' \
+        '--shell-hook[Enable interactive terminal prompt]' \
+        '--no-shell-hook[Skip interactive terminal prompt]' \
+        '--no-login[Skip sign-in step]' \
+        '(-h --help)'{-h,--help}'[Show help]'
+      ;;
+    update)
+      _arguments \
+        '--agents[Comma-separated enabled agents]:agents:(claude codex agy claude,codex claude,agy codex,agy claude,codex,agy)' \
+        '--login[Run login after update]' \
+        '--no-login[Skip login after update]' \
+        '(-h --help)'{-h,--help}'[Show help]'
+      ;;
+    login)
+      if [[ "${words[CURRENT-1]}" == "--auth" ]]; then
+        _describe -t auth-modes 'agent=mode' auth_modes
+      else
+        _arguments \
+          '*--auth[Select sign-in method]:agent=mode:((claude\=claudeai claude\=console claude\=sso codex\=chatgpt codex\=device codex\=api-key agy\=google))' \
+          '(-h --help)'{-h,--help}'[Show help]' \
+          '*:agent:(claude codex agy)'
+      fi
+      ;;
+    install)
+      _arguments \
+        '--agents[Comma-separated enabled agents]:agents:(claude codex agy claude,codex claude,agy codex,agy claude,codex,agy)' \
+        '--no-shell-hook[Skip terminal prompt setup]' \
+        '(-h --help)'{-h,--help}'[Show help]'
+      ;;
+    uninstall)
+      _arguments \
+        '(-y --yes)'{-y,--yes}'[Skip confirmation prompt]' \
+        '(-h --help)'{-h,--help}'[Show help]'
+      ;;
+    export-patch)
+      _arguments \
+        '--out[Output directory]:directory:_files -/' \
+        '--name[Instance name]:instance:' \
+        '(-h --help)'{-h,--help}'[Show help]'
+      ;;
+    validate-patch)
+      _arguments '*:patch file:_files -g "*.patch"'
+      ;;
+    export-script|create)
+      _arguments \
+        '*--workspace[Project directory to mount]:directory:_files -/' \
+        '--name[Instance name]:name:' \
+        '--strict[Default to --strict mode]' \
+        '--cpus[vCPUs]:cpus:(2 4 6 8)' \
+        '--memory[Memory in GiB]:memory:(4 8 12 16)' \
+        '--disk[Disk size in GiB]:disk:(40 60 80 100)' \
+        '--out[Output script path]:file:_files' \
+        '--print-script[Print generated script to stdout]' \
+        '--artifact-only[Generate script without creating VM]' \
+        '(-h --help)'{-h,--help}'[Show help]'
+      ;;
+    destroy)
+      _arguments \
+        '--name[Instance name]:instance:' \
+        '(-h --help)'{-h,--help}'[Show help]'
+      ;;
+    verify)
+      _arguments \
+        '--expected-mounts[Expected virtiofs mount count]:count:' \
+        '*--expected-mount[Expected mount path]:directory:_files -/' \
+        '--strict[Verify --strict RO mount invariants]' \
+        '(-h --help)'{-h,--help}'[Show help]'
+      ;;
+  esac
+}
+
+_sbox "$@"

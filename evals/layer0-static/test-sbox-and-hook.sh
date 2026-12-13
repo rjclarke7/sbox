@@ -1519,21 +1519,27 @@ env -i HOME="$SCOPED_HOME" AGENT_SANDBOX_STATE_ROOT="$SCOPED_STATE" PATH="/usr/b
   bash -ic 'cd "'"$SENS_AWS_DIR"'" && . "'"$SKILL_DIR"'/scripts/shell-hook.sh" && claude' </dev/null >/dev/null 2>&1 || SENS_RC=$?
 assert_eq "126" "$SENS_RC" "F-10: shell-hook blocks ~/.aws in non-TTY even with saved host dir-prefs (exit 126)"
 
-# 7. Homebrew Cellar layout tests (pkgshare asset resolution, skip ~/.local/bin/sbox copy, uninstall reminder)
+# 7. Homebrew layout tests (libexec + write_env_script wrapper, HOMEBREW_PREFIX hook resolution, uninstall reminder)
 HB_ROOT="$TMP_ROOT/homebrew-sim"
 HB_CELLAR="$HB_ROOT/Cellar/sbox/1.0.0"
 HB_HOME="$TMP_ROOT/hb-home"
 HB_STATE="$TMP_ROOT/hb-state"
-mkdir -p "$HB_CELLAR/bin" "$HB_CELLAR/share/sbox/assets" "$HB_CELLAR/share/sbox/references" "$HB_CELLAR/share/sbox/scripts" "$HB_ROOT/bin" "$HB_HOME"
-cp "$SBOX_BIN" "$HB_CELLAR/bin/sbox"
-chmod 0755 "$HB_CELLAR/bin/sbox"
+mkdir -p "$HB_CELLAR/libexec" "$HB_CELLAR/bin" "$HB_CELLAR/share/sbox/assets" "$HB_CELLAR/share/sbox/references" "$HB_CELLAR/share/sbox/scripts" "$HB_ROOT/opt" "$HB_ROOT/bin" "$HB_HOME"
+cp "$SBOX_BIN" "$HB_CELLAR/libexec/sbox"
+chmod 0755 "$HB_CELLAR/libexec/sbox"
 cp "$SKILL_DIR/assets/lima-dev.yaml" "$HB_CELLAR/share/sbox/assets/lima-dev.yaml"
 cp "$SKILL_DIR/references/escalation-contract.md" "$HB_CELLAR/share/sbox/references/escalation-contract.md"
 cp "$SKILL_DIR/scripts/shell-hook.sh" "$HB_CELLAR/share/sbox/scripts/shell-hook.sh"
+ln -s "$HB_CELLAR" "$HB_ROOT/opt/sbox"
+cat <<EOF > "$HB_CELLAR/bin/sbox"
+#!/bin/bash
+AGENT_SANDBOX_SKILL_DIR="$HB_ROOT/opt/sbox/share/sbox" SBOX_MANAGED_BY="homebrew" exec "$HB_CELLAR/libexec/sbox" "\$@"
+EOF
+chmod 0755 "$HB_CELLAR/bin/sbox"
 ln -s "$HB_CELLAR/bin/sbox" "$HB_ROOT/bin/sbox"
 
 HB_EXPORT_OUT="$(env -i HOME="$HB_HOME" AGENT_SANDBOX_STATE_ROOT="$HB_STATE" PATH="/usr/bin:/bin" "$HB_ROOT/bin/sbox" export-script --print-script 2>/dev/null || true)"
-assert_contains "$HB_EXPORT_OUT" "MIN_LIMA_VERSION" "Homebrew Cellar layout resolves pkgshare assets without AGENT_SANDBOX_SKILL_DIR"
+assert_contains "$HB_EXPORT_OUT" "MIN_LIMA_VERSION" "Homebrew write_env_script layout resolves opt_pkgshare assets"
 
 HB_INST_OUT="$(env -i HOME="$HB_HOME" AGENT_SANDBOX_STATE_ROOT="$HB_STATE" PATH="/usr/bin:/bin" "$HB_ROOT/bin/sbox" install --agents claude --no-shell-hook </dev/null 2>&1 || true)"
 if [[ ! -e "$HB_HOME/.local/bin/sbox" ]] && [[ -f "$HB_STATE/enabled-agents" ]] && [[ -f "$HB_STATE/.agent-sandbox-state-marker" ]]; then
@@ -1542,6 +1548,27 @@ else
   fail "Homebrew sbox install created ~/.local/bin/sbox or missed state files: $HB_INST_OUT"
 fi
 assert_contains "$HB_INST_OUT" "Homebrew-managed" "Homebrew sbox install reports Homebrew-managed detection"
+
+# Verify shell-hook.sh resolves sbox via custom HOMEBREW_PREFIX when ~/.local/bin/sbox is absent
+HB_HOOK_PREFIX="$TMP_ROOT/hb-custom-prefix"
+mkdir -p "$HB_HOOK_PREFIX/bin" "$HB_HOME/proj-hb"
+git -C "$HB_HOME/proj-hb" init -q
+printf 'vm-dev\t%s\n' "$(realpath "$HB_HOME/proj-hb")" > "$HB_STATE/dir-prefs"
+chmod 0600 "$HB_STATE/dir-prefs"
+cat <<'EOF' > "$HB_HOOK_PREFIX/bin/sbox"
+#!/usr/bin/env bash
+if [[ "${1:-}" == "_gate" ]]; then
+  exit 20
+fi
+printf 'HB_PREFIX_SBOX:%s\n' "$*"
+EOF
+chmod 0755 "$HB_HOOK_PREFIX/bin/sbox"
+HB_HOOK_OUT="$(
+  cd "$HB_HOME/proj-hb" && \
+  env -i HOME="$HB_HOME" AGENT_SANDBOX_STATE_ROOT="$HB_STATE" HOMEBREW_PREFIX="$HB_HOOK_PREFIX" PATH="/usr/bin:/bin" \
+    bash -ic '. "'"$SKILL_DIR"'/scripts/shell-hook.sh" && claude --ping' </dev/null 2>/dev/null || true
+)"
+assert_eq "HB_PREFIX_SBOX:claude --ping" "$HB_HOOK_OUT" "shell-hook.sh resolves sbox via HOMEBREW_PREFIX when ~/.local/bin/sbox is absent"
 
 HB_UNINST_OUT="$(env -i HOME="$HB_HOME" AGENT_SANDBOX_STATE_ROOT="$HB_STATE" PATH="/usr/bin:/bin" "$HB_ROOT/bin/sbox" uninstall -y </dev/null 2>&1 || true)"
 if [[ ! -e "$HB_STATE" ]] && grep -Fq "brew uninstall sbox" <<< "$HB_UNINST_OUT"; then

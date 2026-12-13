@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  layer0:
+    name: Layer 0 Static & CLI Evals (Apple Silicon)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Layer 0 verification suite
+        run: ./evals/run-evals.sh --layer 0
+
+      - name: Check Formula Ruby syntax
+        run: ruby -c Formula/sbox.rb

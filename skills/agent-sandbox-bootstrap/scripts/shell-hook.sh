@@ -2,10 +2,12 @@
 # Installed to "${AGENT_SANDBOX_STATE_ROOT:-$HOME/.local/state/agent-sandbox}/shell-hook.sh" (mode 0600).
 # Must remain strictly POSIX sh-portable (works in sh, bash, and zsh).
 
-case ":${PATH:-}:" in
-  *":$HOME/.local/bin:"*) ;;
-  *) PATH="$HOME/.local/bin${PATH:+:$PATH}"; export PATH ;;
-esac
+if [ -d "$HOME/.local/bin" ]; then
+  case ":${PATH:-}:" in
+    *":$HOME/.local/bin:"*) ;;
+    *) PATH="$HOME/.local/bin${PATH:+:$PATH}"; export PATH ;;
+  esac
+fi
 
 _asb_enabled_agents="claude,codex,agy"
 _asb_agents_file="${AGENT_SANDBOX_STATE_ROOT:-$HOME/.local/state/agent-sandbox}/enabled-agents"
@@ -23,10 +25,13 @@ unset _asb_agents_file _asb_uid _asb_line
 
 _asb_run_tool() {
   _asb_tool="$1"; shift
+  _asb_hb_sbox="${HOMEBREW_PREFIX:-/opt/homebrew}/bin/sbox"
   if [ -x "$HOME/.local/bin/sbox" ]; then _asb_sbox="$HOME/.local/bin/sbox"
+  elif [ -x "$_asb_hb_sbox" ]; then _asb_sbox="$_asb_hb_sbox"
   elif [ -x "/opt/homebrew/bin/sbox" ]; then _asb_sbox="/opt/homebrew/bin/sbox"
   elif [ -x "/usr/local/bin/sbox" ]; then _asb_sbox="/usr/local/bin/sbox"
   else _asb_sbox="$HOME/.local/bin/sbox"; fi
+  unset _asb_hb_sbox
   _asb_rc=0
   SBOX_CALLER="$_asb_sbox" "$_asb_sbox" _gate "$_asb_tool" || _asb_rc=$?
   if [ "$_asb_rc" -eq 24 ]; then

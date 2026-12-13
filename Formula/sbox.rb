@@ -1,21 +1,31 @@
 class Sbox < Formula
-  desc "Isolated Linux sandboxes for autonomous CLI coding agents on Apple Silicon macOS"
+  desc "Isolated Linux VM sandboxes for autonomous CLI coding agents"
   homepage "https://github.com/rjclarke7/sbox"
   url "https://github.com/rjclarke7/sbox/archive/refs/tags/v1.0.0.tar.gz"
   sha256 "REPLACE_WITH_V1_0_0_TARBALL_SHA256"
   license "MIT"
   head "https://github.com/rjclarke7/sbox.git", branch: "main"
 
-  depends_on :macos
   depends_on arch: :arm64
+  depends_on macos: :ventura
   depends_on "lima"
-  uses_from_macos "python"
 
   def install
-    bin.install "skills/agent-sandbox-bootstrap/scripts/sbox"
+    libexec.install "skills/agent-sandbox-bootstrap/scripts/sbox"
+    inreplace libexec/"sbox", "#!/usr/bin/env python3", "#!/usr/bin/python3"
+
     pkgshare.install "skills/agent-sandbox-bootstrap/assets"
     pkgshare.install "skills/agent-sandbox-bootstrap/references"
     (pkgshare/"scripts").install "skills/agent-sandbox-bootstrap/scripts/shell-hook.sh"
+
+    zsh_completion.install "skills/agent-sandbox-bootstrap/completions/_sbox"
+    bash_completion.install "skills/agent-sandbox-bootstrap/completions/sbox.bash" => "sbox"
+
+    (bin/"sbox").write_env_script(
+      libexec/"sbox",
+      AGENT_SANDBOX_SKILL_DIR: opt_pkgshare,
+      SBOX_MANAGED_BY:         "homebrew",
+    )
   end
 
   def caveats
@@ -27,7 +37,35 @@ class Sbox < Formula
 
   test do
     assert_match "sbox ", shell_output("#{bin}/sbox --version")
-    script_out = shell_output("#{bin}/sbox export-script --print-script")
-    assert_match "MIN_LIMA_VERSION", script_out
+    assert_match "Usage:", shell_output("#{bin}/sbox --help")
+
+    script_path = testpath/"sbox-bootstrap.py"
+    system bin/"sbox", "export-script", "--out", script_path
+    assert_path_exists script_path
+    system "/usr/bin/python3", "-m", "py_compile", script_path
+
+    good_patch = testpath/"good.patch"
+    good_patch.write <<~PATCH
+      diff --git a/hello.txt b/hello.txt
+      new file mode 100644
+      index 0000000..ce01362
+      --- /dev/null
+      +++ b/hello.txt
+      @@ -0,0 +1 @@
+      +hello
+    PATCH
+    system bin/"sbox", "validate-patch", good_patch
+
+    bad_patch = testpath/"bad.patch"
+    bad_patch.write <<~PATCH
+      diff --git a/link b/link
+      new file mode 120000
+      index 0000000..1234567
+      --- /dev/null
+      +++ b/link
+      @@ -0,0 +1 @@
+      +/etc/passwd
+    PATCH
+    assert_match "Unsafe patch rejected", shell_output("#{bin}/sbox validate-patch #{bad_patch} 2>&1", 1)
   end
 end

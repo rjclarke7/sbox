@@ -160,6 +160,8 @@ Pre-subcommand flags (must appear before <subcommand|agent>):
 
 
 def is_homebrew_managed() -> bool:
+    if os.environ.get("SBOX_MANAGED_BY") == "homebrew":
+        return True
     try:
         resolved = os.path.realpath(__file__)
     except OSError:
@@ -1637,6 +1639,12 @@ def cmd_update(args: List[str]) -> Set[str]:
         _cleanup_base_new()
 
     sys.stderr.write(f"Sealed clean base 'sbox-base-clean' (for --strict) and 'sbox-base' (for vm-dev) [agents: {agents_clean}].\n")
+
+    # Keep an already-installed shell-hook.sh in sync after upgrades (e.g. brew upgrade sbox && sbox update).
+    hook_src = skill_dir / "scripts" / "shell-hook.sh"
+    hook_dst = os.path.join(state_root, "shell-hook.sh")
+    if hook_src.is_file() and is_owned_regular_file(hook_dst):
+        _install_file_atomic(str(hook_src), hook_dst, 0o600)
 
     if login_mode == "force":
         cmd_login([])

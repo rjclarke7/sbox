@@ -10,6 +10,8 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 SKILL_DIR="$REPO_ROOT/skills/agent-sandbox-bootstrap"
 SBOX="$SKILL_DIR/scripts/sbox"
 SHELL_HOOK="$SKILL_DIR/scripts/shell-hook.sh"
+BASH_COMP="$SKILL_DIR/completions/sbox.bash"
+ZSH_COMP="$SKILL_DIR/completions/_sbox"
 RUN_EVALS="$REPO_ROOT/evals/run-evals.sh"
 GRADE_PY="$REPO_ROOT/evals/layer2-agentic/grade.py"
 TEST_BOOTSTRAP_STATIC="$SCRIPT_DIR/test-bootstrap-static.sh"
@@ -65,13 +67,19 @@ if command -v ruby >/dev/null 2>&1 && [[ -f "$REPO_ROOT/Formula/sbox.rb" ]]; the
   fi
 fi
 
-for f in "$RUN_EVALS" "$TEST_BOOTSTRAP_STATIC" "$TEST_SBOX_HOOK" "$TEST_SBOX_LIVE" "$TEST_SECURITY" "$TEST_CAPABILITIES"; do
+for f in "$RUN_EVALS" "$TEST_BOOTSTRAP_STATIC" "$TEST_SBOX_HOOK" "$TEST_SBOX_LIVE" "$TEST_SECURITY" "$TEST_CAPABILITIES" "$BASH_COMP"; do
   if bash -n "$f"; then
     pass "bash -n $(basename "$f")"
   else
     fail "bash -n $(basename "$f")"
   fi
 done
+
+if zsh -n "$ZSH_COMP"; then
+  pass "zsh -n $(basename "$ZSH_COMP")"
+else
+  fail "zsh -n $(basename "$ZSH_COMP")"
+fi
 
 for sh_bin in sh bash zsh; do
   if "$sh_bin" -n "$SHELL_HOOK"; then
@@ -84,10 +92,11 @@ done
 # 2. Optional shellcheck
 if command -v shellcheck >/dev/null 2>&1; then
   if shellcheck -S warning "$RUN_EVALS" "$TEST_BOOTSTRAP_STATIC" "$TEST_SBOX_HOOK" "$TEST_SBOX_LIVE" "$TEST_SECURITY" "$TEST_CAPABILITIES" && \
+     shellcheck -s bash -S warning "$BASH_COMP" && \
      shellcheck -s sh -S warning "$SHELL_HOOK"; then
-    pass "shellcheck -S warning on skill & eval scripts"
+    pass "shellcheck -S warning on skill, completion, & eval scripts"
   else
-    fail "shellcheck -S warning on skill & eval scripts"
+    fail "shellcheck -S warning on skill, completion, & eval scripts"
   fi
 else
   echo "  [SKIP] shellcheck not installed (optional)"
@@ -108,21 +117,30 @@ for manifest in "$REPO_ROOT/plugin.json" "$REPO_ROOT/.claude-plugin/plugin.json"
   fi
 done
 
-if python3 - "$REPO_ROOT/plugin.json" "$REPO_ROOT/.claude-plugin/plugin.json" "$REPO_ROOT/.claude-plugin/marketplace.json" "$SBOX" <<'PYEOF'
+if python3 - "$REPO_ROOT/plugin.json" "$REPO_ROOT/.claude-plugin/plugin.json" "$REPO_ROOT/.claude-plugin/marketplace.json" "$SBOX" "$REPO_ROOT/Formula/sbox.rb" <<'PYEOF'
 import json, re, sys
 p1 = json.load(open(sys.argv[1]))
 p2 = json.load(open(sys.argv[2]))
 m  = json.load(open(sys.argv[3]))
 sbox_src = open(sys.argv[4]).read()
+formula_src = open(sys.argv[5]).read()
 ver_m = re.search(r'^SBOX_VERSION\s*=\s*"([^"]+)"', sbox_src, re.MULTILINE)
 assert ver_m, "SBOX_VERSION not found in scripts/sbox"
+ver = ver_m.group(1)
 assert p1["name"] == p2["name"] == m["name"] == m["plugins"][0]["name"]
-assert p1["version"] == p2["version"] == m["metadata"]["version"] == ver_m.group(1)
+assert p1["version"] == p2["version"] == m["metadata"]["version"] == ver
+assert f"/tags/v{ver}.tar.gz" in formula_src, f"Formula/sbox.rb url out of sync with SBOX_VERSION={ver}"
+assert "depends_on arch: :arm64" in formula_src
+assert "depends_on macos: :ventura" in formula_src
+assert "uses_from_macos" not in formula_src
+assert "write_env_script" in formula_src
+assert "zsh_completion.install" in formula_src
+assert "bash_completion.install" in formula_src
 PYEOF
 then
-  pass "All 3 plugin manifests and SBOX_VERSION share consistent name and version"
+  pass "All 3 plugin manifests, SBOX_VERSION, and Formula/sbox.rb invariants are in sync"
 else
-  fail "Plugin manifests or SBOX_VERSION out of sync (name/version mismatch)"
+  fail "Plugin manifests, SBOX_VERSION, or Formula/sbox.rb invariants out of sync"
 fi
 
 if grep -qE '^(disable-model-invocation|allowed-tools|context):|\$\{CLAUDE_SKILL_DIR\}|\$ARGUMENTS' "$SKILL_MD"; then

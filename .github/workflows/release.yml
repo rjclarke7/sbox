@@ -1,0 +1,120 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to publish/sync to Homebrew tap (e.g. v1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Release & Update Homebrew Tap
+    runs-on: macos-15
+    steps:
+      - name: Resolve tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout tagged ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Verify tag matches SBOX_VERSION and manifests
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          python3 - "$VERSION" <<'PY'
+          import json, pathlib, re, sys
+
+          want = sys.argv[1]
+          sbox_src = pathlib.Path("skills/agent-sandbox-bootstrap/scripts/sbox").read_text(encoding="utf-8")
+          m = re.search(r'^SBOX_VERSION\s*=\s*"([^"]+)"', sbox_src, re.MULTILINE)
+          assert m and m.group(1) == want, f"SBOX_VERSION={m.group(1) if m else None!r} != tag {want!r}"
+          for p in ("plugin.json", ".claude-plugin/plugin.json"):
+              v = json.loads(pathlib.Path(p).read_text(encoding="utf-8"))["version"]
+              assert v == want, f"{p} version={v!r} != tag {want!r}"
+          mv = json.loads(pathlib.Path(".claude-plugin/marketplace.json").read_text(encoding="utf-8"))["metadata"]["version"]
+          assert mv == want, f"marketplace.json version={mv!r} != tag {want!r}"
+          print(f"Verified version {want} matches SBOX_VERSION and all plugin manifests.")
+          PY
+
+      - name: Run Layer 0 verification gate
+        run: ./evals/run-evals.sh --layer 0
+
+      - name: Create GitHub Release (if missing)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "$TAG" --generate-notes
+          fi
+
+      - name: Compute release tarball SHA-256 and render Formula
+        id: formula
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          TARBALL_URL="https://github.com/${REPO}/archive/refs/tags/${TAG}.tar.gz"
+          curl -fsSL "$TARBALL_URL" -o /tmp/sbox-release.tar.gz
+          SHA256="$(shasum -a 256 /tmp/sbox-release.tar.gz | awk '{print $1}')"
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+          echo "url=${TARBALL_URL}" >> "$GITHUB_OUTPUT"
+
+          python3 - "$TARBALL_URL" "$SHA256" <<'PY'
+          import pathlib, re, sys
+
+          url, sha = sys.argv[1], sys.argv[2]
+          src = pathlib.Path("Formula/sbox.rb").read_text(encoding="utf-8")
+          out, n1 = re.subn(r'^  url ".*"$', f'  url "{url}"', src, count=1, flags=re.MULTILINE)
+          out, n2 = re.subn(r'^  sha256 ".*"$', f'  sha256 "{sha}"', out, count=1, flags=re.MULTILINE)
+          assert n1 == 1 and n2 == 1, f"Failed to substitute url ({n1}) or sha256 ({n2}) in Formula/sbox.rb"
+          pathlib.Path("/tmp/sbox.rb").write_text(out, encoding="utf-8")
+          PY
+          ruby -c /tmp/sbox.rb
+
+      - name: Push updated Formula to Homebrew tap
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'rjclarke7/homebrew-tap' }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          SHA256: ${{ steps.formula.outputs.sha256 }}
+        run: |
+          if [[ -z "${HOMEBREW_TAP_TOKEN}" ]]; then
+            echo "HOMEBREW_TAP_TOKEN secret is not set; skipping automatic tap push." >> "$GITHUB_STEP_SUMMARY"
+            echo "Target tap: \`${TAP_REPO}\`, tag: \`${TAG}\`, sha256: \`${SHA256}\`" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${TAP_REPO}.git" /tmp/homebrew-tap
+          mkdir -p /tmp/homebrew-tap/Formula
+          cp /tmp/sbox.rb /tmp/homebrew-tap/Formula/sbox.rb
+          cd /tmp/homebrew-tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/sbox.rb
+          if git diff --cached --quiet; then
+            echo "Formula/sbox.rb in ${TAP_REPO} is already up to date for ${TAG}."
+          else
+            git commit -m "sbox ${VERSION}"
+            git push origin HEAD
+            echo "Updated \`${TAP_REPO}\` \`Formula/sbox.rb\` to \`${TAG}\` (\`${SHA256}\`)." >> "$GITHUB_STEP_SUMMARY"
+          fi
