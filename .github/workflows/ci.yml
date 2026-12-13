@@ -20,5 +20,7 @@ jobs:
       - name: Run Layer 0 verification suite
         run: ./evals/run-evals.sh --layer 0
 
-      - name: Check Formula Ruby syntax
-        run: ruby -c Formula/sbox.rb
+      - name: Check Formula Ruby syntax and Homebrew style
+        run: |
+          ruby -c Formula/sbox.rb
+          brew style Formula/sbox.rb

@@ -22,7 +22,7 @@ import threading
 import time
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
-SBOX_VERSION = "0.1.1"
+SBOX_VERSION = "0.1.2"
 MIN_LIMA_VERSION = "2.3.0"
 ALLOWED_AGENTS = ("claude", "codex", "agy")
 BASE_NAMES = ("sbox-base", "sbox-base-clean", "sbox-base-new", "sbox-base-next")
@@ -2122,14 +2122,21 @@ def _prompt_multiselect_agents(initial_agents: Sequence[str]) -> str:
 
     cursor = 0
     warn_msg = ""
-    rendered_lines = 0
+    rendered_rows = 0
+    ansi_re = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+    def _physical_rows(line: str, cols: int) -> int:
+        visible = len(ansi_re.sub("", line))
+        return max(1, (visible + cols - 1) // cols) if visible else 1
 
     def render() -> None:
-        nonlocal rendered_lines
-        if rendered_lines > 0:
-            sys.stderr.write(f"\033[{rendered_lines}A")
+        nonlocal rendered_rows
+        cols = max(20, shutil.get_terminal_size((80, 24)).columns)
+        if rendered_rows > 0:
+            sys.stderr.write(f"\033[{rendered_rows}A\r")
         lines = [
-            f"  {c_bold}Select coding agents to install in the sandbox:{c_rst} {c_dim}(↑/↓ move, Space toggle, a all, Enter confirm){c_rst}",
+            f"  {c_bold}Select coding agents to install in the sandbox:{c_rst}",
+            f"  {c_dim}(↑/↓ move, Space toggle, a all, Enter confirm){c_rst}",
         ]
         for idx, (agent, desc) in enumerate(AGENT_DESCRIPTIONS):
             pointer = f"{c_cyan}❯{c_rst}" if idx == cursor else " "
@@ -2141,9 +2148,10 @@ def _prompt_multiselect_agents(initial_agents: Sequence[str]) -> str:
         else:
             lines.append("")
         for ln in lines:
-            sys.stderr.write(f"\r{ln}\033[K\n")
+            sys.stderr.write(f"\r{ln}\033[K\r\n")
+        sys.stderr.write("\033[J")
         sys.stderr.flush()
-        rendered_lines = len(lines)
+        rendered_rows = sum(_physical_rows(ln, cols) for ln in lines)
 
     sys.stderr.write("\033[?25l")
     sys.stderr.flush()

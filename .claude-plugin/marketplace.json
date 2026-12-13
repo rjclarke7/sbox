@@ -5,7 +5,7 @@
   },
   "metadata": {
     "description": "Cross-harness Agent Skill for isolated Apple Silicon macOS Lima VM sandboxes (sbox + sbox-base + padlock terminal prompt + portable script export).",
-    "version": "0.1.1"
+    "version": "0.1.2"
   },
   "plugins": [
     {

@@ -807,7 +807,7 @@ run_sbox() {
 # 0. Version flag
 run_sbox "$NORMAL_REPO" --version
 assert_eq "0" "$SBOX_LAST_RC" "sbox --version exits 0"
-assert_contains "$SBOX_LAST_OUT" "sbox 0.1.1" "sbox --version prints version"
+assert_contains "$SBOX_LAST_OUT" "sbox 0.1.2" "sbox --version prints version"
 
 # 1. Sealing guards: missing sbox-base -> fail
 run_sbox "$NORMAL_REPO" ensure
@@ -1521,7 +1521,7 @@ assert_eq "126" "$SENS_RC" "F-10: shell-hook blocks ~/.aws in non-TTY even with 
 
 # 7. Homebrew layout tests (libexec + write_env_script wrapper, HOMEBREW_PREFIX hook resolution, uninstall reminder)
 HB_ROOT="$TMP_ROOT/homebrew-sim"
-HB_CELLAR="$HB_ROOT/Cellar/sbox/0.1.1"
+HB_CELLAR="$HB_ROOT/Cellar/sbox/0.1.2"
 HB_HOME="$TMP_ROOT/hb-home"
 HB_STATE="$TMP_ROOT/hb-state"
 mkdir -p "$HB_CELLAR/libexec" "$HB_CELLAR/bin" "$HB_CELLAR/share/sbox/assets" "$HB_CELLAR/share/sbox/references" "$HB_CELLAR/share/sbox/scripts" "$HB_ROOT/opt" "$HB_ROOT/bin" "$HB_HOME"
@@ -1610,10 +1610,12 @@ SETUP_PTY_LIMA="$TMP_ROOT/setup-pty-lima"
 mkdir -p "$SETUP_PTY_HOME" "$SETUP_PTY_LIMA"
 SETUP_PTY_RC=0
 python3 - "$SBOX_BIN" "$SETUP_PTY_HOME" "$SETUP_PTY_STATE" "$SETUP_PTY_LIMA" "$MOCK_BIN" "$MOCK_LIMA_LOG" <<'PY' || SETUP_PTY_RC=$?
-import os, pty, select, subprocess, sys, time
+import fcntl, os, pty, select, struct, subprocess, sys, termios, time
 
 sbox_bin, home, state, lima_home, mock_bin, lima_log = sys.argv[1:7]
 master, slave = pty.openpty()
+# Explicitly set 80x24 PTY size so header lines must fit without wrapping
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 env = {
     "HOME": home,
     "AGENT_SANDBOX_STATE_ROOT": state,
@@ -1651,6 +1653,7 @@ def wait_for(needle: bytes, timeout: float = 5.0) -> bool:
 assert wait_for(b"Select coding agents"), f"Missing multiselect prompt: {buf!r}"
 os.write(master, b"\x1b[B \r")  # Down -> Space (toggle codex off) -> Enter
 assert wait_for(b"Enable interactive sandbox prompt"), f"Missing shell-hook prompt: {buf!r}"
+assert b"\x1b[6A\r" in buf, f"Expected 6-row cursor-up redraw on 80-col PTY, got: {buf!r}"
 os.write(master, b"n\n")
 
 while True:
