@@ -164,13 +164,14 @@ Enable the shell hook during install and just keep typing `claude`, `agy`, or `c
 | `sbox` *(or `sbox shell`)* | Open an interactive shell inside this project's sandbox |
 | `sbox --strict claude` | Launch in zero-credential, read-only host mount mode |
 | `sbox exec <command...>` | Run any command inside this project's sandbox |
-| `sbox forward 3000 [8080]` | Temporarily preview a sandbox dev server in your Mac browser (`Ctrl-C` to close) |
+| `sbox forward 3000 [8080:8000 ...]` | Temporarily preview one or more sandbox dev servers in your Mac browser (`<port>` or `<host>:<guest>`, `Ctrl-C` to close) |
 | `sbox --strict export-patch [--out <dir>]` | Export validated per-repo `.patch` files (commits, edits, and new files) from a `--strict` sandbox |
-| `sbox list` | Show all `sbox` sandboxes, modes, status, disk usage, and project paths |
+| `sbox list` | Show all `sbox` sandboxes, modes (including `(stale)` after a base update), status, disk usage, and project paths |
+| `sbox refresh [-y]` | Rebuild this project's sandbox from the latest sealed base (keeps workspace files safe; resets VM-local caches) |
 | `sbox stop` / `sbox destroy` | Stop or permanently delete this project's sandbox |
 | `sbox forget` | Clear saved terminal prompt preferences for the current folder/project |
 | `sbox setup` | All-in-one interactive setup (multiselect agents, optional shell prompt, build base VMs, and sign in) |
-| `sbox update` / `sbox login [agent]` | Rebuild base sandboxes (preserving existing logins) or refresh saved agent logins individually |
+| `sbox update` / `sbox login [agent]` | Rebuild base sandboxes (preserving existing logins) or refresh saved logins (syncs to `vm-dev` VMs without wiping them) |
 | `sbox uninstall` | Cleanly remove tracked sandboxes, CLI, local state, and shell prompt snippets |
 
 <details>
@@ -198,6 +199,13 @@ Instead of fragile outbound domain allowlists that constantly break `npm`, `pip`
 | **Agent login tokens inside sandbox** | 🔑 Isolated OAuth session *(from `sbox login`)* | 🚫 **Zero credentials** *(separate clean base)* |
 | **Project workspace access** | ✏️ Read-write *(live in Mac IDE; agent can modify host-side git hooks/config)* | 🔒 **Read-only** *(edits stay in isolated copy)* |
 | **Bringing changes back to Mac** | 🔄 Live in workspace | 📋 Screened per-repo `.patch` export |
+
+> [!NOTE]
+> **Working with Live Workspace Mounts (`vm-dev`):**
+> - **Cross-OS native artifacts:** Host macOS (`darwin/arm64`) and sandbox Linux (`linux/aarch64`) share the workspace folder live — native builds (`node_modules/` with `esbuild`/`sharp`/`better-sqlite3`, `.venv/`, or Rust `target/`) are not ABI-compatible across OSes. Install dependencies inside the VM, or point `CARGO_TARGET_DIR` / `UV_PROJECT_ENVIRONMENT` to VM-local disk (`/tmp` or `~`).
+> - **Small-file throughput & caches:** VM-local `ext4` (`~`, `/tmp`, Docker named volumes) is much faster than `virtiofs` for heavy build caches; `pnpm` store and `uv` copy mode are preconfigured to stay off `virtiofs`.
+> - **APFS case-insensitivity & host editor file watchers:** The `virtiofs` workspace mount inherits macOS APFS case-insensitivity, and saves from a Mac IDE may not trigger Linux `inotify` inside the VM — use polling (`CHOKIDAR_USEPOLLING=1` / `WATCHPACK_POLLING=true`) when running in-VM dev servers while editing on macOS.
+> - **Git worktrees:** Standalone `git worktree` directories point to a parent `.git/worktrees` path outside the workspace mount; run `sbox` from the parent repository or a standalone clone.
 
 > [!NOTE]
 > **Honest Limitations:**

@@ -139,6 +139,9 @@ if run_sbox exec bash -euo pipefail -c '
   grep -Fq "\"defaultMode\": \"auto\"" "$HOME/.claude/settings.json"
   grep -Fq "approvals_reviewer = \"auto_review\"" "$HOME/.codex/config.toml"
   grep -Fq "\"toolPermission\": \"always-proceed\"" "$HOME/.gemini/antigravity-cli/settings.json"
+  # Disk-backed /tmp (U-05: tmp.mount masked -> ext4 after seal reboot)
+  [[ "$(df -T /tmp | awk "NR==2 {print \$2}")" == "ext4" ]]
+  [[ "$(stat -c "%a" /tmp)" == "1777" ]]
   # Clean-roomed apt lists must remain empty (proving limactl clone skipped apt-get)
   apt_lists="$(find /var/lib/apt/lists -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d " ")"
   [[ "$apt_lists" -eq 0 ]]
@@ -148,10 +151,10 @@ else
   fail "Cloned VM missing expected base artifacts or re-ran apt-get"
 fi
 
-MNT_OUT="$(run_sbox exec findmnt -rn -t virtiofs -o TARGET,OPTIONS)"
+MNT_OUT="$(run_sbox exec findmnt -rn -t virtiofs -o TARGET,OPTIONS | grep -v '^/mnt/lima-rosetta ' || true)"
 MNT_LINES="$(printf '%s\n' "$MNT_OUT" | sed '/^$/d' | wc -l | tr -d ' ')"
 if [[ "$MNT_LINES" -eq 1 ]] && grep -Fq "$WS_REAL" <<< "$MNT_OUT" && grep -Eq '(^|[[:space:],])rw(,|$)' <<< "$MNT_OUT"; then
-  pass "vm-dev VM has single rw virtiofs mount for workspace"
+  pass "vm-dev VM has single rw virtiofs workspace mount"
 else
   fail "vm-dev VM virtiofs mount unexpected: $MNT_OUT"
 fi
@@ -195,7 +198,7 @@ for _ in $(seq 1 30); do
 done
 
 (
-  cd "$TMP_WS" && exec env AGENT_SANDBOX_STATE_ROOT="$TMP_STATE" LIMA_HOME="$TMP_LIMA" "$SBOX_BIN" forward 18080 "$FREE_HOST_PORT"
+  cd "$TMP_WS" && exec env AGENT_SANDBOX_STATE_ROOT="$TMP_STATE" LIMA_HOME="$TMP_LIMA" "$SBOX_BIN" forward "${FREE_HOST_PORT}:18080"
 ) >/dev/null 2>&1 &
 FWD_PID=$!
 

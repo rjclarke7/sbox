@@ -21,8 +21,9 @@ import tempfile
 import threading
 import time
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
+import uuid
 
-SBOX_VERSION = "0.1.2"
+SBOX_VERSION = "0.2.0"
 MIN_LIMA_VERSION = "2.3.0"
 ALLOWED_AGENTS = ("claude", "codex", "agy")
 BASE_NAMES = ("sbox-base", "sbox-base-clean", "sbox-base-new", "sbox-base-next")
@@ -121,20 +122,22 @@ Default / Enter / Run:
   sbox [--strict] exec <cmd...>           Run arbitrary command inside project VM with verbatim args
 
 Port Forwarding & Lifecycle:
-  sbox [--strict|--vm-dev] [--allow-strict] forward <port> [host_port]
-                                          Forward guest port to 127.0.0.1:<host_port> (1024..65535)
+  sbox [--strict|--vm-dev] [--allow-strict] forward <port|host:guest>...
+                                          Forward one or more guest ports to 127.0.0.1 (host ports 1024..65535)
   sbox setup [--agents <list>] [--shell-hook|--no-shell-hook] [--no-login]
                                           Interactive one-shot setup (install + update + login)
   sbox update [--agents <list>] [--login|--no-login]
                                           Build/rebuild and seal sbox-base (keeps existing agent sign-ins)
   sbox login [agent...] [--auth <agent>=<mode>]...
-                                          Sign enabled (or listed) agents into sbox-base and re-seal. Asks which sign-in
-                                          method to use per agent (claude: claudeai|console|sso; codex: chatgpt|device|api-key;
-                                          agy: google). --auth picks one without asking, e.g. --auth claude=console
+                                          Sign enabled (or listed) agents into sbox-base and sync to vm-dev VMs. Asks
+                                          which sign-in method to use per agent (claude: claudeai|console|sso; codex:
+                                          chatgpt|device|api-key; agy: google). --auth picks one without asking
   sbox install [--agents <list>] [--no-shell-hook]
                                           Install ~/.local/bin/sbox, runtime assets, enabled agents, and optional shell hook
   sbox uninstall [-y|--yes]               Remove tracked sbox VMs, ~/.local/bin/sbox, state/runtime, and RC blocks
   sbox list                               List all sbox-* VMs, modes, status, disk, and workspace
+  sbox [--strict|--vm-dev] refresh [-y|--yes]
+                                          Rebuild CWD's project VM from the latest sealed base (resets VM-local caches)
   sbox [--strict|--vm-dev] stop           Stop CWD's project VM
   sbox [--strict|--vm-dev] destroy [--name <inst>]
                                           Delete project VM and local metadata
@@ -249,6 +252,59 @@ def find_git_root_safe(start_dir: str) -> str:
     home_real = canonicalize_dir(os.path.expanduser("~"))
     root, _ = find_git_root_with_flag(start_dir, home_real)
     return root
+
+
+def find_standalone_git_worktree(start_dir: str, home_real: str) -> Optional[str]:
+    """Return directory containing a standalone .git worktree file pointing outside the tree.
+
+    Only returns a path when no real ancestor .git directory exists (so normal submodules
+    inside a parent repo are unaffected). Never invokes `git` on untrusted directories.
+    """
+    _, in_real_repo = find_git_root_with_flag(start_dir, home_real)
+    if in_real_repo:
+        return None
+    cur = start_dir
+    while cur and cur != "/" and cur != home_real:
+        git_file = os.path.join(cur, ".git")
+        if os.path.isfile(git_file) and not os.path.islink(git_file):
+            try:
+                with open(git_file, "rb") as f:
+                    head = f.read(512).decode("utf-8", "replace")
+            except OSError:
+                head = ""
+            if head.lstrip().startswith("gitdir:"):
+                return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return None
+
+
+def host_has_rosetta() -> bool:
+    override = os.environ.get("SBOX_ROSETTA")
+    if override == "0":
+        return False
+    if override == "1":
+        return True
+    return sys.platform == "darwin" and os.path.exists("/Library/Apple/usr/share/rosetta/rosetta")
+
+
+def prepare_lima_yaml_for_host(yaml_content: str) -> str:
+    if host_has_rosetta():
+        return yaml_content
+    updated, count = re.subn(
+        r"(?m)^([ \t]*rosetta:\s*\n[ \t]*enabled:\s*)true\b",
+        r"\1false",
+        yaml_content,
+        count=1,
+    )
+    if count:
+        sys.stderr.write(
+            "Note: Rosetta 2 is not installed on this Mac (disabling linux/amd64 emulation; "
+            "run 'softwareupdate --install-rosetta' to enable).\n"
+        )
+    return updated
 
 
 def _matches_prefix(low_path: str, prefix: str) -> bool:
@@ -384,6 +440,38 @@ def write_json_0600(out_path: str, payload: object) -> None:
     write_atomic(out_path, json.dumps(payload, indent=2) + "\n", mode=0o600, dir_mode=0o700)
 
 
+def read_seal_data(seal_file: str) -> Optional[Dict[str, object]]:
+    if os.path.islink(seal_file) or not os.path.isfile(seal_file):
+        return None
+    try:
+        with open(seal_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def is_meta_image_stale(meta: Dict[str, object], seal_file: str) -> bool:
+    sdata = read_seal_data(seal_file)
+    if not sdata or not (sdata.get("image_id") or sdata.get("sealed_at")):
+        return False
+    want_img = str(sdata.get("image_id") or "")
+    have_img = str(meta.get("base_image_id") or "")
+    if want_img and have_img:
+        return have_img != want_img
+    return str(meta.get("base_seal_sha256") or "") != sha256_file(Path(seal_file))
+
+
+def is_meta_auth_stale(meta: Dict[str, object], seal_file: str) -> bool:
+    sdata = read_seal_data(seal_file)
+    if not sdata:
+        return False
+    want_auth = str(sdata.get("auth_id") or "")
+    if not want_auth:
+        return False
+    return str(meta.get("base_auth_id") or "") != want_auth
+
+
 def write_instance_meta(inst: str, workspace: str, mode: str, base_seal_file: str = "") -> None:
     created_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     meta: Dict[str, object] = {
@@ -394,14 +482,29 @@ def write_instance_meta(inst: str, workspace: str, mode: str, base_seal_file: st
     }
     if base_seal_file and os.path.isfile(base_seal_file) and not os.path.islink(base_seal_file):
         meta["base_seal_sha256"] = sha256_file(Path(base_seal_file))
-        try:
-            with open(base_seal_file, "r", encoding="utf-8") as f:
-                sdata = json.load(f)
-            if isinstance(sdata, dict) and sdata.get("sealed_at"):
+        sdata = read_seal_data(base_seal_file)
+        if sdata:
+            if sdata.get("sealed_at"):
                 meta["base_sealed_at"] = str(sdata["sealed_at"])
-        except Exception:
-            pass
+            if sdata.get("image_id"):
+                meta["base_image_id"] = str(sdata["image_id"])
+            if mode == "vm-dev" and sdata.get("auth_id"):
+                meta["base_auth_id"] = str(sdata["auth_id"])
     meta_path = os.path.join(get_state_root(), "instances", f"{inst}.meta")
+    write_json_0600(meta_path, meta)
+
+
+def update_instance_meta_auth_id(meta_path: str, auth_id: str) -> None:
+    if not os.path.isfile(meta_path) or os.path.islink(meta_path):
+        return
+    try:
+        with open(meta_path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+        if not isinstance(meta, dict):
+            return
+    except Exception:
+        return
+    meta["base_auth_id"] = auth_id
     write_json_0600(meta_path, meta)
 
 
@@ -468,22 +571,25 @@ def write_seal(
     lima_yaml: Path,
     contract_md: Path,
     lima_version: str,
+    *,
+    image_id: str = "",
+    auth_id: str = "",
 ) -> None:
     sealed_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    write_json_0600(
-        seal_file,
-        {
-            "version": 2,
-            "sbox_version": SBOX_VERSION,
-            "instance": instance,
-            "agents": agents_clean.split(","),
-            "agent_versions": agent_versions,
-            "lima_yaml_sha256": sha256_file(lima_yaml),
-            "contract_sha256": sha256_file(contract_md),
-            "lima_version": lima_version,
-            "sealed_at": sealed_at,
-        },
-    )
+    payload: Dict[str, object] = {
+        "version": 2,
+        "sbox_version": SBOX_VERSION,
+        "instance": instance,
+        "agents": agents_clean.split(","),
+        "agent_versions": agent_versions,
+        "lima_yaml_sha256": sha256_file(lima_yaml),
+        "contract_sha256": sha256_file(contract_md),
+        "lima_version": lima_version,
+        "image_id": image_id or uuid.uuid4().hex[:16],
+        "auth_id": auth_id,
+        "sealed_at": sealed_at,
+    }
+    write_json_0600(seal_file, payload)
 
 
 def check_base_seal(seal_file: str, base_name: str, lima_yaml: Path, contract_md: Path) -> None:
@@ -617,8 +723,17 @@ def rollback_clone(inst: str) -> None:
         pass
 
 
-def compute_cwd_context() -> Tuple[str, str, str]:
+def compute_cwd_context(*, allow_worktree: bool = False) -> Tuple[str, str, str]:
     pwd_canon = canonicalize_dir(os.getcwd())
+    home_real = canonicalize_dir(os.path.expanduser("~"))
+    if not allow_worktree:
+        wt_root = find_standalone_git_worktree(pwd_canon, home_real)
+        if wt_root is not None:
+            die(
+                f"Detected a Git worktree at '{wt_root}' (.git is a file pointing to a parent repo outside the mount). "
+                "Git commands fail inside an isolated single-worktree sandbox because the shared .git/worktrees metadata is not mounted. "
+                "Launch sbox from the parent repository directory or use a standalone git clone instead."
+            )
     project_root = find_git_root_safe(pwd_canon)
     if pwd_canon != project_root and not pwd_canon.startswith(project_root + "/"):
         die(f"Internal guard: resolved project root '{project_root}' is not an ancestor of '{pwd_canon}'")
@@ -716,31 +831,37 @@ def verify_instance(
     home_real = canonicalize_dir(os.path.expanduser("~"))
     lines = [ln.strip() for ln in r_mnt.stdout.splitlines() if ln.strip()]
     targets: List[str] = []
+    rosetta_mounted = False
     for ln in lines:
         parts = ln.rsplit(None, 1)
         raw_target = parts[0]
         opts = parts[1] if len(parts) == 2 else ""
+        opt_tokens = [o.strip() for o in opts.split(",") if o.strip()]
         target = _unescape_findmnt(raw_target)
+        if target == "/mnt/lima-rosetta":
+            if "ro" not in opt_tokens:
+                fail(f"Rosetta mount /mnt/lima-rosetta must be read-only (ro), got: {ln}")
+            rosetta_mounted = True
+            continue
         targets.append(target)
         if target == "/tmp/lima" or target.startswith("/tmp/lima/"):
             fail(f"/tmp/lima is mounted ({target})")
         if target == home_real:
             fail(f"Host HOME ({home_real}) is mounted inside VM")
-        if strict:
-            opt_tokens = [o.strip() for o in opts.split(",") if o.strip()]
-            if "ro" not in opt_tokens:
-                fail(f"--strict mode requires read-only (ro) mount, got: {ln}")
+        if strict and "ro" not in opt_tokens:
+            fail(f"--strict mode requires read-only (ro) mount, got: {ln}")
 
-    if expected_mounts is not None and len(lines) != expected_mounts:
-        fail(f"Expected {expected_mounts} virtiofs mount(s), found {len(lines)}: {lines}")
-    if expected_mounts is None and strict and len(lines) == 0:
+    if expected_mounts is not None and len(targets) != expected_mounts:
+        fail(f"Expected {expected_mounts} workspace virtiofs mount(s), found {len(targets)}: {targets}")
+    if expected_mounts is None and strict and len(targets) == 0:
         fail("Expected at least 1 read-only mount in --strict mode, found 0")
     if expected_mount_paths:
         expected_sorted = sorted(expected_mount_paths)
         actual_sorted = sorted(targets)
         if actual_sorted != expected_sorted:
             fail(f"Mount target mismatch: expected {expected_sorted}, got {actual_sorted}")
-    emit(f"PASS: Filesystem mounts restricted ({len(lines)} virtiofs mount(s))")
+    rosetta_note = " + RO Rosetta" if rosetta_mounted else ""
+    emit(f"PASS: Filesystem mounts restricted ({len(targets)} workspace virtiofs mount(s){rosetta_note})")
 
     # 3. Real ephemeral 127.0.0.1:0 TCP listener thread in-process
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -982,24 +1103,6 @@ def ensure_project_vm(mode: str, project_root: str) -> str:
 
     base_vm = "sbox-base-clean" if mode == "strict" else "sbox-base"
     seal_file = os.path.join(state_root, f"{base_vm}.seal")
-    header_printed = False
-
-    def _is_base_seal_newer(meta_path: str) -> bool:
-        if os.path.islink(seal_file) or not os.path.isfile(seal_file):
-            return False
-        try:
-            with open(seal_file, "r", encoding="utf-8") as sf:
-                sdata = json.load(sf)
-            if not isinstance(sdata, dict) or not sdata.get("sealed_at"):
-                return False
-            with open(meta_path, "r", encoding="utf-8") as mf:
-                mdata = json.load(mf)
-            if not isinstance(mdata, dict):
-                return True
-        except Exception:
-            return False
-        cur_sha = sha256_file(Path(seal_file))
-        return mdata.get("base_seal_sha256", "") != cur_sha
 
     status = lima_instance_status(instance)
     if status is not None:
@@ -1010,36 +1113,60 @@ def ensure_project_vm(mode: str, project_root: str) -> str:
                 f"Sandbox '{instance}' exists in Lima without verified metadata (interrupted setup?). "
                 f"Run 'sbox {flag_hint} destroy' to clean up and recreate."
             )
-        stale_base = _is_base_seal_newer(meta_path)
-        if stale_base and mode == "vm-dev":
-            base_status_chk = lima_instance_status(base_vm)
-            if base_status_chk == "Stopped":
-                check_base_seal(seal_file, base_vm, lima_yaml, contract_md)
-                if is_ui_tty():
-                    sys.stderr.write(f"\n  Arming isolated sandbox ({instance} · {mode})\n")
-                    sys.stderr.write("  ✓ Base image updated — refreshing project VM\n")
-                    header_printed = True
-                run_step(
-                    "Removing stale project VM",
-                    lambda: rollback_clone(instance),
+        meta_data: Dict[str, object] = {}
+        try:
+            with open(meta_path, "r", encoding="utf-8") as mf:
+                loaded_meta = json.load(mf)
+            if isinstance(loaded_meta, dict):
+                meta_data = loaded_meta
+        except Exception:
+            meta_data = {}
+
+        stale_image = is_meta_image_stale(meta_data, seal_file)
+        stale_auth = (mode == "vm-dev") and is_meta_auth_stale(meta_data, seal_file)
+
+        if is_ui_tty():
+            sys.stderr.write(f"\n  Arming isolated sandbox ({instance} · {mode})\n")
+        if stale_image:
+            if mode == "strict":
+                sys.stderr.write(
+                    "  ! Base image updated — run 'sbox --strict export-patch' then 'sbox --strict refresh' to rebuild\n"
                 )
-                status = None
-        if status is not None:
-            if is_ui_tty():
-                sys.stderr.write(f"\n  Arming isolated sandbox ({instance} · {mode})\n")
-                if stale_base and mode == "strict":
-                    sys.stderr.write(
-                        "  ! Base image updated — run 'sbox --strict export-patch' then 'sbox --strict destroy' to refresh\n"
-                    )
-            if status != "Running":
-                run_step(
-                    "Booting VM (Debian 13 · vz)",
-                    lambda: _run_checked(["limactl", "start", "--tty=false", instance], capture=True),
+            else:
+                sys.stderr.write(
+                    "  ! Base image updated — run 'sbox refresh' to rebuild this project VM (workspace files stay safe)\n"
                 )
-                refresh_control_master(instance)
-            elif is_ui_tty():
-                sys.stderr.write("  ✓ Sandbox VM already running (warm)\n")
-            return instance
+        if status != "Running":
+            run_step(
+                "Booting VM (Debian 13 · vz)",
+                lambda: _run_checked(["limactl", "start", "--tty=false", instance], capture=True),
+            )
+            refresh_control_master(instance)
+        elif is_ui_tty():
+            sys.stderr.write("  ✓ Sandbox VM already running (warm)\n")
+
+        if stale_auth:
+            sdata = read_seal_data(seal_file) or {}
+            want_auth_id = str(sdata.get("auth_id") or "")
+            if lima_instance_status("sbox-base") == "Stopped":
+                def _lazy_sync() -> None:
+                    _ensure_vm_running("sbox-base")
+                    try:
+                        payload = _export_agent_auth("sbox-base", load_enabled_agents())
+                    finally:
+                        subprocess.run(["limactl", "stop", "sbox-base"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    if payload:
+                        _import_agent_auth(instance, payload)
+                    if want_auth_id:
+                        update_instance_meta_auth_id(meta_path, want_auth_id)
+
+                try:
+                    run_step("Syncing updated agent sign-ins", _lazy_sync)
+                except StepFailedError as exc:
+                    sys.stderr.write(f"WARNING: Could not sync updated sign-ins into '{instance}': {exc.message}\n")
+            else:
+                sys.stderr.write("  ! Agent sign-ins updated in sbox-base; stop 'sbox-base' or run 'sbox login' to sync.\n")
+        return instance
 
     base_status = lima_instance_status(base_vm)
     if base_status is None:
@@ -1065,8 +1192,7 @@ def ensure_project_vm(mode: str, project_root: str) -> str:
         die(f"Base VM '{base_vm}' must be Stopped before cloning (status: {base_status or 'unknown'}). Run 'limactl stop {base_vm}' first.")
 
     if is_ui_tty():
-        if not header_printed:
-            sys.stderr.write(f"\n  Arming isolated sandbox ({instance} · {mode})\n")
+        sys.stderr.write(f"\n  Arming isolated sandbox ({instance} · {mode})\n")
         sys.stderr.write(f"  ✓ Base image seal verified ({base_vm})\n")
 
     mount_spec = project_root if mode == "strict" else f"{project_root}:w"
@@ -1224,24 +1350,49 @@ def cmd_exec(args: List[str], mode_flag: str) -> None:
     )
 
 
-def cmd_forward(args: List[str], mode_flag: str, allow_strict: bool) -> None:
-    if len(args) < 1 or len(args) > 2:
-        die("Usage: sbox [--strict|--vm-dev] [--allow-strict] forward <port> [host_port]")
-    guest_port_s = args[0]
-    host_port_s = args[1] if len(args) == 2 else args[0]
+def _parse_forward_specs(args: Sequence[str]) -> List[Tuple[int, int]]:
+    """Parse one or more <port|host:guest> specs into validated (host_port, guest_port) pairs."""
+    if not args:
+        die("Usage: sbox [--strict|--vm-dev] [--allow-strict] forward <port|host:guest>...")
+    pairs: List[Tuple[int, int]] = []
+    seen_host_ports: Set[int] = set()
+    for spec in args:
+        if spec in ("-h", "--help"):
+            usage()
+            sys.exit(0)
+        if ":" in spec:
+            parts = spec.split(":")
+            if len(parts) != 2 or not parts[0] or not parts[1]:
+                die(f"Invalid port spec '{spec}' (use <port> or <host_port>:<guest_port>)")
+            host_s, guest_s = parts
+        else:
+            host_s = guest_s = spec
 
-    if not re.fullmatch(r"[1-9][0-9]*", guest_port_s) or not (1 <= int(guest_port_s) <= 65535):
-        die(f"Invalid guest port '{guest_port_s}' (must be integer 1..65535)")
-    if not re.fullmatch(r"[1-9][0-9]*", host_port_s):
-        die(f"Invalid host_port '{host_port_s}' (must be integer 1024..65535)")
-    host_port = int(host_port_s)
-    if host_port < 1024:
-        die(f"Host port '{host_port_s}' must be in unprivileged range 1024..65535 (pass an explicit unprivileged port: sbox forward {guest_port_s} <host_port>)")
-    if host_port > 65535:
-        die(f"Host port '{host_port_s}' out of range (1024..65535)")
+        if not re.fullmatch(r"[1-9][0-9]*", guest_s) or not (1 <= int(guest_s) <= 65535):
+            die(f"Invalid guest port '{guest_s}' in '{spec}' (must be integer 1..65535)")
+        if not re.fullmatch(r"[1-9][0-9]*", host_s):
+            die(f"Invalid host port '{host_s}' in '{spec}' (must be integer 1024..65535)")
+        host_port = int(host_s)
+        guest_port = int(guest_s)
+        if host_port < 1024:
+            die(
+                f"Host port '{host_s}' must be in unprivileged range 1024..65535 "
+                f"(use <host_port>:<guest_port>, e.g. sbox forward 8080:{guest_s})"
+            )
+        if host_port > 65535:
+            die(f"Host port '{host_s}' out of range (1024..65535)")
+        if host_port in seen_host_ports:
+            die(f"Duplicate host port '{host_port}' in forward specs")
+        seen_host_ports.add(host_port)
+        pairs.append((host_port, guest_port))
+    return pairs
+
+
+def cmd_forward(args: List[str], mode_flag: str, allow_strict: bool) -> None:
+    pairs = _parse_forward_specs(args)
 
     check_lima_version()
-    _, project_root, _ = compute_cwd_context()
+    _, project_root, _ = compute_cwd_context(allow_worktree=True)
     inst, mode, status = resolve_existing_project_vm(project_root, mode_flag)
     if (mode == "strict" or mode_flag == "strict") and not allow_strict:
         die(f"Refusing to forward ports from --strict sandbox '{inst}' without --allow-strict")
@@ -1252,6 +1403,14 @@ def cmd_forward(args: List[str], mode_flag: str, allow_strict: bool) -> None:
             lambda: _run_checked(["limactl", "start", "--tty=false", inst], capture=True),
         )
         refresh_control_master(inst)
+
+    fwd_flags: List[str] = []
+    summary_parts: List[str] = []
+    for host_port, guest_port in pairs:
+        fwd_flags.extend(["-L", f"127.0.0.1:{host_port}:127.0.0.1:{guest_port}"])
+        summary_parts.append(f"127.0.0.1:{host_port} -> guest:{guest_port}")
+    sys.stderr.write(f"Forwarding {', '.join(summary_parts)} (Ctrl-C to stop)...\n")
+    sys.stderr.flush()
 
     ssh_cfg = os.path.join(get_lima_home(), inst, "ssh.config")
     os.execvp(
@@ -1264,7 +1423,7 @@ def cmd_forward(args: List[str], mode_flag: str, allow_strict: bool) -> None:
             "-o", "GatewayPorts=no",
             "-o", "ForwardAgent=no",
             "-o", "ForwardX11=no",
-            "-L", f"127.0.0.1:{host_port_s}:127.0.0.1:{guest_port_s}",
+            *fwd_flags,
             f"lima-{inst}",
         ],
     )
@@ -1360,10 +1519,7 @@ def _export_agent_auth(src: str, agents_clean: str) -> bytes:
     return export.stdout
 
 
-def _import_agent_auth_and_probe(dst: str, payload: bytes, agents_clean: str) -> Set[str]:
-    # Restores the tar stream into the rebuilt base and reports which agents are now signed in.
-    # Raises StepFailedError if the restore failed. A failed probe only means "unknown", so it
-    # yields an empty set and sign-in is offered again rather than silently skipped.
+def _import_agent_auth(dst: str, payload: bytes) -> None:
     imp = subprocess.run(
         ["limactl", "shell", "--tty=false", dst, "--", "bash", "-euo", "pipefail", "-c", AGENT_AUTH_IMPORT_SH],
         input=payload,
@@ -1372,9 +1528,22 @@ def _import_agent_auth_and_probe(dst: str, payload: bytes, agents_clean: str) ->
     if imp.returncode != 0:
         err = ((imp.stdout or b"") + b"\n" + (imp.stderr or b"")).decode("utf-8", "replace").strip()
         raise StepFailedError(
+            f"Could not restore agent sign-ins into '{dst}'.",
+            err,
+        )
+
+
+def _import_agent_auth_and_probe(dst: str, payload: bytes, agents_clean: str) -> Set[str]:
+    # Restores the tar stream into the rebuilt base and reports which agents are now signed in.
+    # Raises StepFailedError if the restore failed. A failed probe only means "unknown", so it
+    # yields an empty set and sign-in is offered again rather than silently skipped.
+    try:
+        _import_agent_auth(dst, payload)
+    except StepFailedError as exc:
+        raise StepFailedError(
             "Could not restore agent sign-ins into the rebuilt base; left 'sbox-base' and its seal untouched. "
             "Re-run 'sbox update' to retry.",
-            err,
+            exc.output,
         )
     probe = subprocess.run(
         ["limactl", "shell", "--tty=false", dst, "--", "python3", "-c", AGENT_SIGNIN_PROBE_PY, agents_clean],
@@ -1456,7 +1625,8 @@ def cmd_update(args: List[str]) -> Set[str]:
         os.chmod(base_dir, 0o700)
 
         lima_config = os.path.join(base_dir, "lima.yaml")
-        write_atomic(lima_config, lima_yaml.read_text(encoding="utf-8"), mode=0o600, dir_mode=0o700)
+        yaml_text = prepare_lima_yaml_for_host(lima_yaml.read_text(encoding="utf-8"))
+        write_atomic(lima_config, yaml_text, mode=0o600, dir_mode=0o700)
 
         run_step(
             "Creating temporary base VM",
@@ -1562,6 +1732,7 @@ def cmd_update(args: List[str]) -> Set[str]:
         run_step("Preparing base image", _prep_image)
 
         # Swap into zero-credential 'sbox-base-clean' and APFS CoW 'sbox-base' before deleting 'sbox-base-new'
+        new_image_id = uuid.uuid4().hex[:16]
         clean_seal = os.path.join(state_root, "sbox-base-clean.seal")
 
         def _seal_clean() -> None:
@@ -1572,7 +1743,10 @@ def cmd_update(args: List[str]) -> Set[str]:
             subprocess.run(["limactl", "stop", "sbox-base-clean"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             subprocess.run(["limactl", "delete", "--force", "sbox-base-clean"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             _run_checked(["limactl", "clone", "--tty=false", "sbox-base-new", "sbox-base-clean"], capture=True)
-            write_seal(clean_seal, "sbox-base-clean", agents_clean, agent_versions, lima_yaml, contract_md, lima_version)
+            write_seal(
+                clean_seal, "sbox-base-clean", agents_clean, agent_versions, lima_yaml, contract_md, lima_version,
+                image_id=new_image_id, auth_id="",
+            )
 
         run_step("Sealing clean base", _seal_clean)
 
@@ -1582,6 +1756,8 @@ def cmd_update(args: List[str]) -> Set[str]:
         # If there is nothing to carry, sbox-base is cloned directly from sbox-base-clean with zero
         # extra boots or intermediate clones. If the carry fails, sbox-base and its seal stay untouched.
         base_seal = os.path.join(state_root, "sbox-base.seal")
+        prev_base_seal_data = read_seal_data(base_seal) or {}
+        prev_auth_id = str(prev_base_seal_data.get("auth_id") or "")
         had_base = lima_instance_status("sbox-base") is not None
         auth_payload: bytes = b""
         if had_base:
@@ -1619,6 +1795,8 @@ def cmd_update(args: List[str]) -> Set[str]:
             signed_in = restore_result[0] if restore_result else set()
             clone_src = "sbox-base-next"
 
+        carried_auth_id = (prev_auth_id or uuid.uuid4().hex[:16]) if auth_payload else ""
+
         def _seal_base() -> None:
             try:
                 os.unlink(base_seal)
@@ -1630,7 +1808,10 @@ def cmd_update(args: List[str]) -> Set[str]:
             if clone_src == "sbox-base-next":
                 subprocess.run(["limactl", "stop", "sbox-base-next"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 subprocess.run(["limactl", "delete", "--force", "sbox-base-next"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            write_seal(base_seal, "sbox-base", agents_clean, agent_versions, lima_yaml, contract_md, lima_version)
+            write_seal(
+                base_seal, "sbox-base", agents_clean, agent_versions, lima_yaml, contract_md, lima_version,
+                image_id=new_image_id, auth_id=carried_auth_id,
+            )
 
         run_step("Sealing sbox-base", _seal_base)
     finally:
@@ -1776,14 +1957,12 @@ def cmd_login(args: List[str], only_agents: Optional[Sequence[str]] = None) -> N
     seal_file = os.path.join(state_root, "sbox-base.seal")
 
     prev_versions: Dict[str, str] = {}
-    if os.path.isfile(seal_file):
-        try:
-            with open(seal_file, "r", encoding="utf-8") as f:
-                loaded = json.load(f)
-            if isinstance(loaded, dict) and isinstance(loaded.get("agent_versions"), dict):
-                prev_versions = {str(k): str(v) for k, v in loaded["agent_versions"].items()}
-        except Exception:
-            prev_versions = {}
+    prev_image_id = ""
+    prev_seal = read_seal_data(seal_file)
+    if prev_seal:
+        if isinstance(prev_seal.get("agent_versions"), dict):
+            prev_versions = {str(k): str(v) for k, v in prev_seal["agent_versions"].items()}
+        prev_image_id = str(prev_seal.get("image_id") or "")
 
     try:
         os.unlink(seal_file)
@@ -1802,6 +1981,7 @@ def cmd_login(args: List[str], only_agents: Optional[Sequence[str]] = None) -> N
             signal.signal(signal.SIGINT, old_int)
             signal.signal(signal.SIGTERM, old_term)
 
+    sync_payload: bytes = b""
     try:
         if base_status == "Running":
             subprocess.run(["limactl", "stop", "sbox-base"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -1818,6 +1998,13 @@ def cmd_login(args: List[str], only_agents: Optional[Sequence[str]] = None) -> N
             r = subprocess.run(["limactl", "shell", "sbox-base", "--", "bash", "-lc", f"export BROWSER=echo; {login_cmd}"])
             if r.returncode != 0:
                 sys.stderr.write(f"WARNING: '{agent}' sign-in exited non-zero; continuing sbox-base seal.\n")
+
+        # Export refreshed auth files in memory while sbox-base is already running, so we can
+        # sync them into running vm-dev project VMs with zero extra boots and zero data loss.
+        try:
+            sync_payload = _export_agent_auth("sbox-base", ",".join(login_agents))
+        except StepFailedError:
+            sync_payload = b""
     except BaseException:
         try:
             _restore_locked()
@@ -1837,8 +2024,49 @@ def cmd_login(args: List[str], only_agents: Optional[Sequence[str]] = None) -> N
             if re.search(r"^\s*hostPort(?:Range)?:", f.read(), re.MULTILINE):
                 die("Failed to lock portForwards on 'sbox-base' after login; leaving unsealed.")
 
-    write_seal(seal_file, "sbox-base", agents_clean, prev_versions, lima_yaml, contract_md, lima_version)
+    new_auth_id = uuid.uuid4().hex[:16]
+    write_seal(
+        seal_file, "sbox-base", agents_clean, prev_versions, lima_yaml, contract_md, lima_version,
+        image_id=prev_image_id, auth_id=new_auth_id,
+    )
     sys.stdout.write("Updated agent logins, locked port forwards, and re-sealed sbox-base.\n")
+
+    # Eagerly sync refreshed sign-ins into currently Running vm-dev project VMs (never --strict).
+    # Stopped vm-dev project VMs stay stopped and sync lazily on their next start.
+    meta_dir = os.path.join(state_root, "instances")
+    if sync_payload and os.path.isdir(meta_dir):
+        synced_running = 0
+        deferred_stopped = 0
+        for mf in sorted(glob.glob(os.path.join(meta_dir, "*.meta"))):
+            if os.path.islink(mf):
+                continue
+            try:
+                with open(mf, "r", encoding="utf-8") as fh:
+                    mdata = json.load(fh)
+                if not isinstance(mdata, dict) or mdata.get("mode") != "vm-dev":
+                    continue
+                inst_name = str(mdata.get("instance") or os.path.basename(mf)[:-5])
+            except Exception:
+                continue
+            if not inst_name or inst_name in BASE_NAMES:
+                continue
+            st = lima_instance_status(inst_name)
+            if st == "Running":
+                try:
+                    _import_agent_auth(inst_name, sync_payload)
+                    update_instance_meta_auth_id(mf, new_auth_id)
+                    synced_running += 1
+                except StepFailedError as exc:
+                    sys.stderr.write(f"WARNING: Could not sync sign-in into running '{inst_name}': {exc.message}\n")
+            elif st is not None:
+                deferred_stopped += 1
+        if synced_running or deferred_stopped:
+            parts: List[str] = []
+            if synced_running:
+                parts.append(f"synced to {synced_running} running vm-dev sandbox(es)")
+            if deferred_stopped:
+                parts.append(f"{deferred_stopped} stopped vm-dev sandbox(es) will sync automatically on next start")
+            sys.stdout.write(f"Sign-in propagation: {'; '.join(parts)}.\n")
 
 
 def edit_rc_file_for_hook(mode: str, rc: str) -> None:
@@ -2459,7 +2687,9 @@ def cmd_list(args: List[str]) -> None:
             workspace = "-"
         else:
             meta = meta_by_name.get(name, {})
-            mode = str(meta.get("mode") or ("strict" if name.endswith("-s") else "vm-dev"))
+            raw_mode = str(meta.get("mode") or ("strict" if name.endswith("-s") else "vm-dev"))
+            base_seal_p = os.path.join(get_state_root(), "sbox-base-clean.seal" if raw_mode == "strict" else "sbox-base.seal")
+            mode = f"{raw_mode} (stale)" if (meta and is_meta_image_stale(meta, base_seal_p)) else raw_mode
             workspace = str(meta.get("workspace") or "-")
         rows.append((name, mode, status, disk, workspace))
 
@@ -2478,11 +2708,67 @@ def cmd_list(args: List[str]) -> None:
         sys.stdout.write(fmt.format(*row) + "\n")
 
 
+def cmd_refresh(args: List[str], mode_flag: str) -> None:
+    assume_yes = False
+    for arg in args:
+        if arg in ("-y", "--yes"):
+            assume_yes = True
+        elif arg in ("-h", "--help"):
+            usage()
+            sys.exit(0)
+        else:
+            die(f"Unknown option for refresh: {arg}")
+
+    check_lima_version()
+    _, project_root, _ = compute_cwd_context(allow_worktree=True)
+    inst, mode, _ = resolve_existing_project_vm(project_root, mode_flag)
+
+    skill_dir = resolve_skill_dir()
+    lima_yaml = skill_dir / "assets" / "lima-dev.yaml"
+    contract_md = skill_dir / "references" / "escalation-contract.md"
+    base_vm = "sbox-base-clean" if mode == "strict" else "sbox-base"
+    seal_file = os.path.join(get_state_root(), f"{base_vm}.seal")
+
+    base_status = lima_instance_status(base_vm)
+    if base_status is None:
+        die(f"Base VM '{base_vm}' does not exist. Run 'sbox update' first.")
+    check_base_seal(seal_file, base_vm, lima_yaml, contract_md)
+    if base_status != "Stopped":
+        die(f"Base VM '{base_vm}' must be Stopped before refreshing (status: {base_status}). Run 'limactl stop {base_vm}' first.")
+
+    if not assume_yes:
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            die("Refusing non-interactive refresh without -y/--yes.")
+        if mode == "strict":
+            sys.stderr.write(
+                f"WARNING: Refreshing --strict sandbox '{inst}' will permanently delete /workspace-rw inside the VM.\n"
+                "Run 'sbox --strict export-patch' first if you have unexported work.\n"
+            )
+        else:
+            sys.stderr.write(
+                f"Refreshing '{inst}' from '{base_vm}' will keep host workspace files intact, "
+                "but reset in-VM Docker volumes/images, mise caches, and VM-local state.\n"
+            )
+        sys.stderr.write(f"Rebuild '{inst}' now? [y/N]: ")
+        sys.stderr.flush()
+        try:
+            with open("/dev/tty", "r", encoding="utf-8", errors="replace") as tty_in:
+                reply = tty_in.readline().rstrip("\r\n")
+        except OSError:
+            die("Refresh aborted.")
+            return
+        if reply.lower() not in ("y", "yes"):
+            die("Refresh cancelled.")
+
+    run_step(f"Removing old sandbox '{inst}'", lambda: rollback_clone(inst))
+    ensure_project_vm(mode, project_root)
+
+
 def cmd_stop(args: List[str], mode_flag: str) -> None:
     if args:
         die("Usage: sbox [--strict|--vm-dev] stop")
     check_lima_version()
-    _, project_root, _ = compute_cwd_context()
+    _, project_root, _ = compute_cwd_context(allow_worktree=True)
     inst, _, _ = resolve_existing_project_vm(project_root, mode_flag)
     _run_checked(["limactl", "stop", inst])
 
@@ -2520,7 +2806,7 @@ def cmd_destroy(args: List[str], mode_flag: str) -> None:
             )
         inst = name_arg
     else:
-        _, project_root, _ = compute_cwd_context()
+        _, project_root, _ = compute_cwd_context(allow_worktree=True)
         inst, _, _ = resolve_existing_project_vm(project_root, mode_flag)
 
     subprocess.run(["limactl", "stop", inst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -3194,7 +3480,7 @@ def main() -> None:
     os.chmod(state_dir, 0o700)
 
     lima_config = os.path.join(state_dir, "lima.yaml")
-    write_atomic(lima_config, LIMA_YAML_CONTENT, mode=0o600, dir_mode=0o700)
+    write_atomic(lima_config, prepare_lima_yaml_for_host(LIMA_YAML_CONTENT), mode=0o600, dir_mode=0o700)
 
     mount_args: List[str] = []
     for ws in resolved_workspaces:
@@ -3274,6 +3560,8 @@ _BOOTSTRAP_SHARED_FUNCS = (
     lima_instance_status,
     refresh_control_master,
     write_atomic,
+    host_has_rosetta,
+    prepare_lima_yaml_for_host,
 )
 
 
@@ -3902,6 +4190,8 @@ def main() -> int:
         cmd_uninstall(sub_args)
     elif subcmd == "list":
         cmd_list(sub_args)
+    elif subcmd == "refresh":
+        cmd_refresh(sub_args, mode_flag)
     elif subcmd == "stop":
         cmd_stop(sub_args, mode_flag)
     elif subcmd == "destroy":

@@ -70,10 +70,10 @@ Skip any question the user already answered. Keep questions outcome-focused:
    - **Everyday commands:**
      - `claude` / `agy` / `codex` *(if terminal prompt enabled)* or `sbox claude` — Open inside the current project’s isolated sandbox (~5–10s first time, ~1s warm)
      - `sbox --strict [claude]` — Read-only host mount + zero-credential clean base (for untrusted repos)
-     - `sbox forward 3000` — Preview a local dev server from the sandbox on your Mac browser (`Ctrl-C` to close)
+     - `sbox forward 3000 [8080:8000 ...]` — Preview one or more local dev servers from the sandbox on your Mac browser (`<port>` or `<host>:<guest>`, `Ctrl-C` to close)
      - `sbox --strict export-patch [--out <dir>]` — Export validated per-repo `.patch` files (commits, working-tree edits, and untracked files) into an output directory
-     - `sbox list` / `sbox stop` / `sbox destroy` / `sbox forget` / `sbox --version`
-     - `sbox login [agent...] [--auth <agent>=<mode>]` — Re-run base sandbox sign-in anytime for all or specific agents (e.g. switch an agent between subscription and API billing)
+     - `sbox list` / `sbox refresh` / `sbox stop` / `sbox destroy` / `sbox forget` / `sbox --version`
+     - `sbox login [agent...] [--auth <agent>=<mode>]` — Re-run base sandbox sign-in anytime and sync to existing `vm-dev` sandboxes without wiping them
      - `sbox uninstall` — Clean removal of tracked sandbox VMs, CLI, and terminal prompts (leaves this skill intact)
 
 ---

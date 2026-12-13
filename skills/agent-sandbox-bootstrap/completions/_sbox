@@ -21,13 +21,14 @@ _sbox() {
     'shell:Open interactive shell inside project sandbox'
     'ensure:Ensure base is sealed and project VM is ready'
     'exec:Run command inside project sandbox'
-    'forward:Forward guest port to host 127.0.0.1'
+    'forward:Forward one or more guest ports to host 127.0.0.1'
     'setup:Interactive one-shot setup (install + update + login)'
     'update:Build/rebuild and seal base sandboxes'
-    'login:Sign enabled agents into sbox-base and re-seal'
+    'login:Sign enabled agents into sbox-base and sync to vm-dev VMs'
     'install:Install CLI, runtime assets, and optional shell hook'
     'uninstall:Remove tracked sbox VMs, CLI, state, and RC blocks'
     'list:List all sbox VMs, modes, status, disk, and workspace'
+    'refresh:Rebuild project sandbox VM from latest sealed base'
     'stop:Stop project sandbox VM'
     'destroy:Delete project sandbox VM and metadata'
     'export-patch:Export validated per-repo patches from --strict VM'
@@ -107,7 +108,7 @@ _sbox() {
         '--no-shell-hook[Skip terminal prompt setup]' \
         '(-h --help)'{-h,--help}'[Show help]'
       ;;
-    uninstall)
+    uninstall|refresh)
       _arguments \
         '(-y --yes)'{-y,--yes}'[Skip confirmation prompt]' \
         '(-h --help)'{-h,--help}'[Show help]'

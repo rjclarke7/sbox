@@ -72,16 +72,38 @@ else
   fail "Private Docker or custom bridge subnet failed"
 fi
 
-# 4. mise installed & Playwright Chromium OS libs present
+# 4. mise, Playwright Chromium OS libs, lightweight CLI utils, inotify limits, env, and Rosetta (when present)
 if limactl shell "$INSTANCE" -- bash -euo pipefail -c '
   mise --version >/dev/null
   ld_cache="$(ldconfig -p)"
   grep -Fq "libnss3.so" <<< "$ld_cache"
   grep -Fq "libgbm.so" <<< "$ld_cache"
+  for bin in xvfb-run zip sqlite3 lsof strace dig; do
+    command -v "$bin" >/dev/null || { echo "Missing utility: $bin" >&2; exit 1; }
+  done
+  [[ "$(cat /proc/sys/fs/inotify/max_user_watches)" -ge 524288 ]]
+  [[ "$(cat /proc/sys/fs/inotify/max_user_instances)" -ge 1024 ]]
+  [[ "${UV_LINK_MODE:-}" == "copy" ]]
+  [[ "${npm_config_package_import_method:-}" == "copy" ]]
+  [[ "${npm_config_store_dir:-}" == *"/.local/share/pnpm/store" ]]
+  [[ ":$PATH:" == *":$HOME/go/bin:"* ]]
+  [[ ":$PATH:" == *":$HOME/.cargo/bin:"* ]]
+  [[ ":$PATH:" == *":$HOME/.local/share/mise/shims:"* ]]
 '; then
-  pass "mise and Playwright Chromium OS libs present"
+  pass "mise, Playwright libs, CLI utils (U-09), inotify (U-04), and guest env/PATH (U-01/U-06) verified"
 else
-  fail "mise or Playwright Chromium OS libs missing"
+  fail "mise, Playwright libs, CLI utils, inotify, or guest env/PATH check failed"
+fi
+
+if [[ -f /Library/Apple/usr/share/rosetta/rosetta ]]; then
+  if limactl shell "$INSTANCE" -- bash -euo pipefail -c '
+    arch="$(docker run --rm --platform linux/amd64 alpine:3.20 uname -m)"
+    [[ "$arch" == "x86_64" ]]
+  '; then
+    pass "Rosetta 2 linux/amd64 Docker execution verified (U-02)"
+  else
+    fail "Rosetta 2 linux/amd64 Docker execution failed"
+  fi
 fi
 
 # 5. Steady-state port-forwarding lock (H1: guest 127.0.0.1:54545 must NOT auto-forward on project VMs)

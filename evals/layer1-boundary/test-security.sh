@@ -62,12 +62,21 @@ if os.path.isdir(os.path.join(home_real, ".ssh")):
     sys.stderr.write(f"Host .ssh directory visible: {home_real}/.ssh\n")
     sys.exit(1)
 
-r = subprocess.run(["findmnt", "-rn", "-t", "virtiofs", "-o", "TARGET"], capture_output=True, text=True, check=True)
+r = subprocess.run(["findmnt", "-rn", "-t", "virtiofs", "-o", "TARGET,OPTIONS"], capture_output=True, text=True, check=True)
 def unescape(s):
     return re.sub(r"(?:\\x[0-9a-fA-F]{2})+", lambda m: bytes.fromhex(m.group(0).replace("\\x", "")).decode("utf-8", "surrogateescape"), s)
 
 for ln in r.stdout.splitlines():
-    t = unescape(ln.strip())
+    parts = ln.strip().rsplit(None, 1)
+    if not parts:
+        continue
+    t = unescape(parts[0])
+    opts = parts[1].split(",") if len(parts) == 2 else []
+    if t == "/mnt/lima-rosetta":
+        if "ro" not in opts:
+            sys.stderr.write(f"Rosetta virtiofs mount must be read-only: {ln}\n")
+            sys.exit(1)
+        continue
     if t == "/tmp/lima" or t.startswith("/tmp/lima/") or t == home_real:
         sys.stderr.write(f"Forbidden virtiofs mount exposed: {t}\n")
         sys.exit(1)

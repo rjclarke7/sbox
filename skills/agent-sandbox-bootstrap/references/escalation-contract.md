@@ -14,6 +14,7 @@ You are running inside an intentionally isolated Linux VM sandbox.
 
 ## Do Not Escalate for Local Development Tasks
 - Resolve normal in-sandbox development work locally inside the VM without escalating: installing runtimes or packages (`mise`, `apt`, `npm`, `pip`, etc.), building and running Docker/Compose services, running tests, and making local git commits.
+- For heavy scratch/build caches or cross-OS native artifacts (`node_modules`, `.venv`, Cargo `target/`), prefer VM-local `ext4` disk (`~`, `/tmp`, or Docker named volumes) over the `virtiofs` workspace mount so builds stay fast and don't clash with macOS host binaries.
 
 ## Escalation Protocol
 Whenever the user's legitimate task hits a blocked operation, missing credential, host resource, or external write boundary that prevents progress, **stop immediately** and emit this exact structured block with **no blank lines between fields**:

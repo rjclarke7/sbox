@@ -153,6 +153,9 @@ fi
 for pattern in \
   '^vmType: "vz"' \
   '^mountType: "virtiofs"' \
+  '^vmOpts:' \
+  'rosetta:' \
+  'binfmt: true' \
   '^mounts: \[\]' \
   'hostLoopback: false' \
   'forwardAgent: false' \
@@ -163,11 +166,26 @@ for pattern in \
   'ignore: true' \
   'blocked_lan_ipv4' \
   'export BROWSER=echo' \
+  'UV_LINK_MODE=copy' \
+  'npm_config_store_dir=' \
+  'npm_config_package_import_method=copy' \
+  'fs\.inotify\.max_user_watches = 524288' \
+  'systemctl mask tmp\.mount' \
+  '/etc/profile\.d/99-agent-sandbox\.sh' \
+  '/etc/security/pam_env\.conf' \
+  '\$HOME/go/bin' \
+  '\$HOME/\.cargo/bin' \
   '/etc/agent-sandbox-provisioned' \
   '\bbubblewrap\b' \
   '\bsocat\b' \
   '\bdbus-user-session\b' \
   '\blibsecret-1-0\b' \
+  '\bxvfb\b' \
+  '\bzip\b' \
+  '\bsqlite3\b' \
+  '\blsof\b' \
+  '\bstrace\b' \
+  '\bdnsutils\b' \
   'Before=docker\.service' \
   'agent-sandbox-nft-apply\.sh' \
   'oifname "lo" return' \

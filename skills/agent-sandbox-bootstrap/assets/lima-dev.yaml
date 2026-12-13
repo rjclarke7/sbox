@@ -8,6 +8,14 @@
 vmType: "vz"
 mountType: "virtiofs"
 
+# Enable Apple Silicon Rosetta 2 for linux/amd64 binaries & Docker images.
+# Automatically disabled by sbox on host Macs that do not have Rosetta 2 installed.
+vmOpts:
+  vz:
+    rosetta:
+      enabled: true
+      binfmt: true
+
 # Inherit only the Debian 13 (Trixie) genericcloud image (minimal surface, no snapd,
 # full glibc compatibility for Playwright/mise/CLI agents; omits _default/mounts so ~ is never mounted).
 base:
@@ -64,12 +72,18 @@ provision:
         apt-get install -y -qq --no-install-recommends \
           ca-certificates \
           curl \
+          dnsutils \
           git \
           gnupg \
           jq \
+          lsof \
           nftables \
           ripgrep \
+          sqlite3 \
+          strace \
           unzip \
+          xvfb \
+          zip \
           bubblewrap \
           socat \
           dbus-user-session \
@@ -253,12 +267,41 @@ provision:
       DefaultLimitNOFILE=65536
       EOF
 
-        # Kernel defense-in-depth sysctls
+        # Kernel defense-in-depth & developer watcher sysctls
         cat <<'EOF' > /etc/sysctl.d/99-agent-sandbox.conf
       kernel.kptr_restrict = 1
       kernel.yama.ptrace_scope = 1
+      fs.inotify.max_user_watches = 524288
+      fs.inotify.max_user_instances = 1024
+      fs.inotify.max_queued_events = 32768
       EOF
         sysctl -p /etc/sysctl.d/99-agent-sandbox.conf >/dev/null 2>&1 || true
+
+        # Back /tmp with the 60 GiB root ext4 disk instead of a 3.9 GiB RAM tmpfs (takes effect on next boot)
+        systemctl mask tmp.mount || true
+
+        # System-wide sandbox environment for login shells and non-interactive SSH / bash -c sessions
+        cat <<'EOF' > /etc/profile.d/99-agent-sandbox.sh
+      # AGENT_SANDBOX_ENV
+      export BROWSER=echo
+      export UV_LINK_MODE=copy
+      export npm_config_store_dir="$HOME/.local/share/pnpm/store"
+      export npm_config_package_import_method=copy
+      export PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:$HOME/go/bin:$HOME/.cargo/bin:$PATH"
+      EOF
+        chmod 0644 /etc/profile.d/99-agent-sandbox.sh
+
+        if ! grep -q 'AGENT_SANDBOX_ENV' /etc/security/pam_env.conf 2>/dev/null; then
+          cat <<'EOF' >> /etc/security/pam_env.conf
+
+      # AGENT_SANDBOX_ENV
+      BROWSER DEFAULT=echo
+      UV_LINK_MODE DEFAULT=copy
+      npm_config_store_dir DEFAULT=@{HOME}/.local/share/pnpm/store
+      npm_config_package_import_method DEFAULT=copy
+      PATH DEFAULT=@{HOME}/.local/bin:@{HOME}/.local/share/mise/shims:@{HOME}/go/bin:@{HOME}/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+      EOF
+        fi
 
         # Default git committer identity (overridable per repo) so local commits work out of the box
         git config --system user.name "Sandbox Agent"
@@ -281,19 +324,26 @@ provision:
       #!/usr/bin/env bash
       set -euo pipefail
 
-      # Ensure OAuth CLIs print clean URLs for the host macOS browser instead of
-      # attempting to launch a headless browser inside the VM.
-      for rc in "$HOME/.bashrc" "$HOME/.profile"; do
-        touch "$rc"
-        if ! grep -q 'AGENT_SANDBOX_ENV' "$rc"; then
-          cat <<'EOF' >> "$rc"
-
-      # AGENT_SANDBOX_ENV
+      # Ensure OAuth CLIs print clean URLs for the host macOS browser, keep pnpm/uv caches
+      # off virtiofs, and expose mise/go/cargo user bins in interactive & login shells.
+      # Prepend to ~/.bashrc (above Debian's interactive-only guard) and append to ~/.profile.
+      env_block='# AGENT_SANDBOX_ENV
       export BROWSER=echo
-      export PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:$PATH"
-      EOF
-        fi
-      done
+      export UV_LINK_MODE=copy
+      export npm_config_store_dir="$HOME/.local/share/pnpm/store"
+      export npm_config_package_import_method=copy
+      export PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:$HOME/go/bin:$HOME/.cargo/bin:$PATH"'
+
+      touch "$HOME/.bashrc" "$HOME/.profile"
+      if ! grep -q 'AGENT_SANDBOX_ENV' "$HOME/.bashrc"; then
+        tmp_rc="$(mktemp)"
+        printf '%s\n\n' "$env_block" > "$tmp_rc"
+        cat "$HOME/.bashrc" >> "$tmp_rc"
+        mv "$tmp_rc" "$HOME/.bashrc"
+      fi
+      if ! grep -q 'AGENT_SANDBOX_ENV' "$HOME/.profile"; then
+        printf '\n%s\n' "$env_block" >> "$HOME/.profile"
+      fi
 
       # Configure streamlined in-VM agent permission defaults (the Lima VM is the primary isolation
       # boundary): Claude Code uses classifier-gated `auto` mode, Codex uses `auto_review` with

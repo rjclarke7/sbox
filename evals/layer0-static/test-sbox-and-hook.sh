@@ -669,6 +669,11 @@ case "$cmd" in
     joined="$*"
     # Respond to sbox verify and sbox probes cleanly
     if [[ "$joined" == findmnt* ]]; then
+      if [[ "${MOCK_LIMA_ROSETTA_MOUNT:-0}" -eq 1 ]]; then
+        printf '/mnt/lima-rosetta ro,relatime\n'
+      elif [[ "${MOCK_LIMA_ROSETTA_MOUNT:-0}" == "rw" ]]; then
+        printf '/mnt/lima-rosetta rw,relatime\n'
+      fi
       if [[ -f "$LIMA_HOME_DIR/${inst:-}/mount_spec" ]]; then
         while IFS= read -r spec; do
           [[ -n "$spec" ]] || continue
@@ -795,6 +800,8 @@ run_sbox() {
       MOCK_LIMA_FAIL_AUTH_EXPORT="${MOCK_LIMA_FAIL_AUTH_EXPORT:-0}" \
       MOCK_LIMA_FAIL_AUTH_IMPORT="${MOCK_LIMA_FAIL_AUTH_IMPORT:-0}" \
       MOCK_LIMA_SIGNED_IN_JSON="${MOCK_LIMA_SIGNED_IN_JSON:-[]}" \
+      MOCK_LIMA_ROSETTA_MOUNT="${MOCK_LIMA_ROSETTA_MOUNT:-0}" \
+      SBOX_ROSETTA="${SBOX_ROSETTA:-1}" \
       PATH="$MOCK_BIN:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" \
       "$SBOX_BIN" "$@" < /dev/null > "$out_file" 2> "$err_file"
   ) || rc=$?
@@ -807,7 +814,7 @@ run_sbox() {
 # 0. Version flag
 run_sbox "$NORMAL_REPO" --version
 assert_eq "0" "$SBOX_LAST_RC" "sbox --version exits 0"
-assert_contains "$SBOX_LAST_OUT" "sbox 0.1.2" "sbox --version prints version"
+assert_contains "$SBOX_LAST_OUT" "sbox 0.2.0" "sbox --version prints version"
 
 # 1. Sealing guards: missing sbox-base -> fail
 run_sbox "$NORMAL_REPO" ensure
@@ -913,7 +920,7 @@ run_sbox "$SPACE_REPO" ensure
 assert_eq "0" "$SBOX_LAST_RC" "sbox ensure succeeds for workspace path containing spaces (err: $SBOX_LAST_ERR)"
 
 # 5. Ambiguity error when both vm-dev and strict exist for NORMAL_REPO
-for sub in stop destroy "forward 8080 18080" export-patch; do
+for sub in stop destroy "forward 18080:8080" export-patch "refresh -y"; do
   # shellcheck disable=SC2086
   run_sbox "$NORMAL_REPO" $sub
   if [[ "$SBOX_LAST_RC" -ne 0 ]] && grep -Fq "Both vm-dev" <<< "$SBOX_LAST_ERR"; then
@@ -923,8 +930,8 @@ for sub in stop destroy "forward 8080 18080" export-patch; do
   fi
 done
 
-# 6. forward port validation & --strict block unless --allow-strict & SSH flags
-for bad_fwd in "0" "65536" "80" "abc" "08080" "8080 1023" "8080 08080"; do
+# 6. forward port validation (multi-port <port|host:guest>...) & --strict block unless --allow-strict & SSH flags
+for bad_fwd in "0" "65536" "80" "abc" "08080" "1023:8080" "08080:8080" "8080:" ":8080" "1:2:3" "3000 3000" "18080:8080 18080:9090"; do
   # shellcheck disable=SC2086
   run_sbox "$NORMAL_REPO" --vm-dev forward $bad_fwd
   if [[ "$SBOX_LAST_RC" -ne 0 ]]; then
@@ -934,7 +941,7 @@ for bad_fwd in "0" "65536" "80" "abc" "08080" "8080 1023" "8080 08080"; do
   fi
 done
 
-run_sbox "$NORMAL_REPO" --strict forward 8080 18080
+run_sbox "$NORMAL_REPO" --strict forward 18080:8080
 if [[ "$SBOX_LAST_RC" -ne 0 ]] && grep -Fq -- "--allow-strict" <<< "$SBOX_LAST_ERR"; then
   pass "sbox --strict forward blocked without --allow-strict"
 else
@@ -942,15 +949,17 @@ else
 fi
 
 : > "$MOCK_SSH_LOG"
-run_sbox "$NORMAL_REPO" --vm-dev forward 8080 18080
-assert_eq "0" "$SBOX_LAST_RC" "sbox --vm-dev forward 8080 18080 exits 0"
+run_sbox "$NORMAL_REPO" --vm-dev forward 3000 18080:8080 5432
+assert_eq "0" "$SBOX_LAST_RC" "sbox --vm-dev forward multi-port exits 0"
 SSH_CMD_LINE="$(cat "$MOCK_SSH_LOG")"
 assert_contains "$SSH_CMD_LINE" "-o ControlMaster=no" "sbox forward passes ControlMaster=no"
 assert_contains "$SSH_CMD_LINE" "-o ControlPath=none" "sbox forward passes ControlPath=none"
-assert_contains "$SSH_CMD_LINE" "-L 127.0.0.1:18080:127.0.0.1:8080" "sbox forward binds 127.0.0.1"
+assert_contains "$SSH_CMD_LINE" "-L 127.0.0.1:3000:127.0.0.1:3000" "sbox forward binds bare port 3000"
+assert_contains "$SSH_CMD_LINE" "-L 127.0.0.1:18080:127.0.0.1:8080" "sbox forward binds host:guest 18080:8080"
+assert_contains "$SSH_CMD_LINE" "-L 127.0.0.1:5432:127.0.0.1:5432" "sbox forward binds bare port 5432"
 
 : > "$MOCK_SSH_LOG"
-run_sbox "$NORMAL_REPO" --strict --allow-strict forward 8080 18081
+run_sbox "$NORMAL_REPO" --strict --allow-strict forward 18081:8080
 assert_eq "0" "$SBOX_LAST_RC" "sbox --strict --allow-strict forward exits 0"
 assert_contains "$(cat "$MOCK_SSH_LOG")" "-L 127.0.0.1:18081:127.0.0.1:8080" "sbox --strict --allow-strict forward invokes ssh tunnel"
 
@@ -1521,7 +1530,7 @@ assert_eq "126" "$SENS_RC" "F-10: shell-hook blocks ~/.aws in non-TTY even with 
 
 # 7. Homebrew layout tests (libexec + write_env_script wrapper, HOMEBREW_PREFIX hook resolution, uninstall reminder)
 HB_ROOT="$TMP_ROOT/homebrew-sim"
-HB_CELLAR="$HB_ROOT/Cellar/sbox/0.1.2"
+HB_CELLAR="$HB_ROOT/Cellar/sbox/0.2.0"
 HB_HOME="$TMP_ROOT/hb-home"
 HB_STATE="$TMP_ROOT/hb-state"
 mkdir -p "$HB_CELLAR/libexec" "$HB_CELLAR/bin" "$HB_CELLAR/share/sbox/assets" "$HB_CELLAR/share/sbox/references" "$HB_CELLAR/share/sbox/scripts" "$HB_ROOT/opt" "$HB_ROOT/bin" "$HB_HOME"
@@ -1778,51 +1787,168 @@ else
   fail "sbox setup cancelled via Ctrl-C unexpectedly created state dir"
 fi
 
-# 9. Auto-refresh stale vm-dev project VM when sbox-base.seal is updated (while leaving --strict untouched)
+# 9. U-03: Auth sync (eager for running, lazy for stopped), non-destructive sbox update + sbox refresh, U-02 Rosetta, U-07 worktrees
 REFRESH_REPO="$SBOX_WS/refresh-repo"
-mkdir -p "$REFRESH_REPO"
+REFRESH_STOPPED="$SBOX_WS/refresh-stopped"
+mkdir -p "$REFRESH_REPO" "$REFRESH_STOPPED"
 git -C "$REFRESH_REPO" init -q
+git -C "$REFRESH_STOPPED" init -q
 python3 - "$SBOX_STATE/sbox-base.seal" "$SBOX_STATE/sbox-base-clean.seal" <<'PY'
 import json, sys
 for p, inst in [(sys.argv[1], "sbox-base"), (sys.argv[2], "sbox-base-clean")]:
     with open(p, "w", encoding="utf-8") as f:
-        json.dump({"version": 2, "instance": inst, "agents": ["claude"], "sealed_at": "2026-12-12T00:00:01Z"}, f)
+        json.dump({
+            "version": 2, "instance": inst, "agents": ["claude"],
+            "image_id": "img-v1", "auth_id": "auth-v1" if inst == "sbox-base" else "",
+            "sealed_at": "2026-12-12T00:00:01Z",
+        }, f)
 PY
 
 : > "$MOCK_LIMA_LOG"
 run_sbox "$REFRESH_REPO" ensure
-assert_eq "0" "$SBOX_LAST_RC" "Initial vm-dev clone succeeds with sealed_at"
+assert_eq "0" "$SBOX_LAST_RC" "Initial vm-dev clone succeeds with image_id/auth_id"
 run_sbox "$REFRESH_REPO" --strict ensure
-assert_eq "0" "$SBOX_LAST_RC" "Initial --strict clone succeeds with sealed_at"
+assert_eq "0" "$SBOX_LAST_RC" "Initial --strict clone succeeds with image_id"
+run_sbox "$REFRESH_STOPPED" ensure
+assert_eq "0" "$SBOX_LAST_RC" "Second vm-dev clone succeeds"
+run_sbox "$REFRESH_STOPPED" --vm-dev stop
+assert_eq "0" "$SBOX_LAST_RC" "Second vm-dev VM stopped cleanly"
 
-# Re-entering without base update must NOT re-clone
+REFRESH_RUN_VM="$(python3 -c 'import hashlib, os, sys; p=os.path.realpath(sys.argv[1]); print("sbox-refresh-repo-" + hashlib.sha256(p.encode()).hexdigest()[:8])' "$REFRESH_REPO")"
+REFRESH_STRICT_VM="${REFRESH_RUN_VM}-s"
+REFRESH_STOP_VM="$(python3 -c 'import hashlib, os, sys; p=os.path.realpath(sys.argv[1]); print("sbox-refresh-stoppe-" + hashlib.sha256(p.encode()).hexdigest()[:8])' "$REFRESH_STOPPED")"
+
+# U-03a: sbox login eagerly syncs auth into Running vm-dev VM, leaves Stopped vm-dev VM stopped, never touches --strict or deletes VMs
+printf 'NEW-OAUTH-TOKEN-V2' > "$SBOX_LIMA/sbox-base/auth_payload"
+rm -f "$SBOX_LIMA/$REFRESH_RUN_VM/auth_payload" "$SBOX_LIMA/$REFRESH_STOP_VM/auth_payload" "$SBOX_LIMA/$REFRESH_STRICT_VM/auth_payload"
+: > "$MOCK_LIMA_LOG"
+LOGIN_SYNC_RC=0
+python3 - "$SBOX_BIN" "$REFRESH_REPO" "$SBOX_HOME" "$SBOX_STATE" "$SBOX_LIMA" "$MOCK_LIMA_LOG" "$MOCK_SSH_LOG" "$MOCK_BIN:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" <<'PY' || LOGIN_SYNC_RC=$?
+import fcntl, os, pty, select, subprocess, sys, termios
+sbox_bin, cwd, home, state, lima, lima_log, ssh_log, path = sys.argv[1:]
+master, slave = pty.openpty()
+def preexec():
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+env = {"HOME": home, "AGENT_SANDBOX_STATE_ROOT": state, "LIMA_HOME": lima, "MOCK_LIMA_LOG": lima_log, "MOCK_SSH_LOG": ssh_log, "PATH": path, "TERM": "xterm-256color"}
+p = subprocess.Popen([sbox_bin, "login", "claude", "--auth", "claude=claudeai"], cwd=cwd, stdin=slave, stdout=slave, stderr=slave, preexec_fn=preexec, close_fds=True, env=env)
+os.close(slave)
+while True:
+    r, _, _ = select.select([master], [], [], 2.0)
+    if not r:
+        if p.poll() is not None:
+            break
+        continue
+    try:
+        if not os.read(master, 4096):
+            break
+    except OSError:
+        break
+os.close(master)
+sys.exit(p.wait(timeout=5))
+PY
+assert_eq "0" "$LOGIN_SYNC_RC" "U-03: sbox login exits 0 while syncing running vm-dev VMs"
+assert_eq "NEW-OAUTH-TOKEN-V2" "$(cat "$SBOX_LIMA/$REFRESH_RUN_VM/auth_payload" 2>/dev/null || true)" "U-03: sbox login eagerly synced auth into running vm-dev VM"
+assert_eq "Stopped" "$(cat "$SBOX_LIMA/$REFRESH_STOP_VM/status")" "U-03: sbox login did not boot stopped vm-dev VM"
+if [[ ! -e "$SBOX_LIMA/$REFRESH_STRICT_VM/auth_payload" ]]; then
+  pass "U-03: sbox login never writes auth into --strict VM"
+else
+  fail "U-03: sbox login leaked auth into --strict VM"
+fi
+
+# Entering running vm-dev VM after login must NOT destroy or re-clone it
 : > "$MOCK_LIMA_LOG"
 run_sbox "$REFRESH_REPO" ensure
-assert_eq "0" "$SBOX_LAST_RC" "Warm vm-dev re-entry succeeds"
-assert_not_contains "$(cat "$MOCK_LIMA_LOG")" "CLONE:" "Unchanged sbox-base.seal does NOT re-clone vm-dev VM"
+assert_eq "0" "$SBOX_LAST_RC" "U-03: warm vm-dev re-entry after sbox login succeeds"
+assert_not_contains "$(cat "$MOCK_LIMA_LOG")" "DELETE:" "U-03: sbox login does NOT trigger destroy/re-clone of vm-dev VM"
 
-# Simulate sbox update / sbox login updating sbox-base.seal & sbox-base-clean.seal
+# Entering previously stopped vm-dev VM lazily syncs auth without destroying it
+: > "$MOCK_LIMA_LOG"
+run_sbox "$REFRESH_STOPPED" ensure
+assert_eq "0" "$SBOX_LAST_RC" "U-03: previously stopped vm-dev VM starts and lazily syncs auth"
+assert_not_contains "$(cat "$MOCK_LIMA_LOG")" "DELETE:" "U-03: lazy auth sync does NOT destroy stopped vm-dev VM"
+assert_eq "NEW-OAUTH-TOKEN-V2" "$(cat "$SBOX_LIMA/$REFRESH_STOP_VM/auth_payload" 2>/dev/null || true)" "U-03: lazy auth sync delivered updated auth to previously stopped vm-dev VM"
+assert_eq "Stopped" "$(cat "$SBOX_LIMA/sbox-base/status")" "U-03: lazy auth sync left sbox-base Stopped"
+
+# U-03b: Base image update must NOT auto-destroy vm-dev or --strict; shows (stale) in list and notice on entry; explicit sbox refresh rebuilds
 python3 - "$SBOX_STATE/sbox-base.seal" "$SBOX_STATE/sbox-base-clean.seal" <<'PY'
 import json, sys
 for p, inst in [(sys.argv[1], "sbox-base"), (sys.argv[2], "sbox-base-clean")]:
     with open(p, "w", encoding="utf-8") as f:
-        json.dump({"version": 2, "instance": inst, "agents": ["claude", "codex"], "sealed_at": "2026-12-12T00:05:00Z"}, f)
+        json.dump({
+            "version": 2, "instance": inst, "agents": ["claude", "codex"],
+            "image_id": "img-v2", "auth_id": "auth-v2" if inst == "sbox-base" else "",
+            "sealed_at": "2026-12-12T00:05:00Z",
+        }, f)
 PY
 
 : > "$MOCK_LIMA_LOG"
 run_sbox "$REFRESH_REPO" ensure
-assert_eq "0" "$SBOX_LAST_RC" "Stale vm-dev VM auto-refreshes cleanly on re-entry"
-assert_contains "$(cat "$MOCK_LIMA_LOG")" "DELETE:" "Stale vm-dev VM is automatically deleted before re-clone"
-assert_contains "$(cat "$MOCK_LIMA_LOG")" "CLONE:--tty=false --mount-only" "Stale vm-dev VM is automatically re-cloned from updated sbox-base"
+assert_eq "0" "$SBOX_LAST_RC" "U-03: stale vm-dev VM entry succeeds without silent auto-destroy"
+assert_not_contains "$(cat "$MOCK_LIMA_LOG")" "DELETE:" "U-03: base image update does NOT auto-destroy vm-dev VM"
+assert_contains "$SBOX_LAST_ERR" "sbox refresh" "U-03: stale vm-dev entry prints non-destructive sbox refresh notice"
 
-# --strict must NEVER be auto-destroyed when sbox-base-clean.seal changes
+run_sbox "$REFRESH_REPO" list
+assert_contains "$SBOX_LAST_OUT" "vm-dev (stale)" "U-03: sbox list marks stale vm-dev VM as (stale)"
+assert_contains "$SBOX_LAST_OUT" "strict (stale)" "U-03: sbox list marks stale --strict VM as (stale)"
+
+# Non-TTY sbox refresh without -y fails closed
+run_sbox "$REFRESH_REPO" --vm-dev refresh
+if [[ "$SBOX_LAST_RC" -ne 0 ]]; then
+  pass "U-03: non-TTY sbox refresh refuses without -y/--yes"
+else
+  fail "U-03: non-TTY sbox refresh should fail closed without -y/--yes"
+fi
+
+# Explicit sbox --vm-dev refresh -y deletes and re-clones from updated sbox-base
+: > "$MOCK_LIMA_LOG"
+run_sbox "$REFRESH_REPO" --vm-dev refresh -y
+assert_eq "0" "$SBOX_LAST_RC" "U-03: sbox --vm-dev refresh -y succeeds"
+assert_contains "$(cat "$MOCK_LIMA_LOG")" "DELETE:" "U-03: sbox refresh -y removes stale VM"
+assert_contains "$(cat "$MOCK_LIMA_LOG")" "CLONE:--tty=false --mount-only" "U-03: sbox refresh -y re-clones from updated sbox-base"
+
+# --strict remains untouched unless explicitly refreshed
 : > "$MOCK_LIMA_LOG"
 run_sbox "$REFRESH_REPO" --strict ensure
-assert_eq "0" "$SBOX_LAST_RC" "Stale --strict VM re-entry succeeds without auto-destroy"
-assert_not_contains "$(cat "$MOCK_LIMA_LOG")" "DELETE:" "Stale --strict VM is NOT auto-destroyed (protects /workspace-rw)"
+assert_eq "0" "$SBOX_LAST_RC" "U-03: stale --strict VM re-entry succeeds without auto-destroy"
+assert_not_contains "$(cat "$MOCK_LIMA_LOG")" "DELETE:" "U-03: stale --strict VM is NOT auto-destroyed (protects /workspace-rw)"
+
+# U-02: Rosetta host fallback (SBOX_ROSETTA=0) and verify allowlist for RO /mnt/lima-rosetta
+SBOX_ROSETTA=0 run_sbox "$REFRESH_REPO" update --no-login
+assert_eq "0" "$SBOX_LAST_RC" "U-02: sbox update succeeds when Rosetta 2 is absent (SBOX_ROSETTA=0)"
+assert_contains "$SBOX_LAST_ERR" "Rosetta 2 is not installed" "U-02: sbox update prints Rosetta fallback note when absent"
+assert_contains "$(cat "$SBOX_STATE/sbox-base/lima.yaml")" "enabled: false" "U-02: generated lima.yaml disables Rosetta when absent on host"
+
+MOCK_LIMA_ROSETTA_MOUNT=1 run_sbox "$REFRESH_REPO" verify "$REFRESH_RUN_VM" --expected-mounts 1 --expected-mount "$(realpath "$REFRESH_REPO")"
+assert_eq "0" "$SBOX_LAST_RC" "U-02: sbox verify accepts read-only /mnt/lima-rosetta alongside 1 workspace mount"
+
+MOCK_LIMA_ROSETTA_MOUNT=rw run_sbox "$REFRESH_REPO" verify "$REFRESH_RUN_VM" --expected-mounts 1 --expected-mount "$(realpath "$REFRESH_REPO")"
+if [[ "$SBOX_LAST_RC" -ne 0 ]]; then
+  pass "U-02: sbox verify rejects writable /mnt/lima-rosetta"
+else
+  fail "U-02: sbox verify should reject writable /mnt/lima-rosetta"
+fi
+
+# U-07: Standalone Git worktree detection (and normal submodule inside real repo still works)
+WT_DIR="$SBOX_WS/standalone-worktree"
+mkdir -p "$WT_DIR"
+printf 'gitdir: /tmp/other-repo/.git/worktrees/standalone-worktree\n' > "$WT_DIR/.git"
+run_sbox "$WT_DIR" ensure
+if [[ "$SBOX_LAST_RC" -ne 0 ]] && grep -Fq "worktree" <<< "$SBOX_LAST_ERR"; then
+  pass "U-07: sbox detects standalone Git worktree (.git file) and exits with actionable error"
+else
+  fail "U-07: sbox should reject standalone Git worktree with actionable message (rc=$SBOX_LAST_RC err=$SBOX_LAST_ERR)"
+fi
+
+SUBMOD_DIR="$REFRESH_REPO/nested-submod"
+mkdir -p "$SUBMOD_DIR"
+printf 'gitdir: ../.git/modules/nested-submod\n' > "$SUBMOD_DIR/.git"
+run_sbox "$SUBMOD_DIR" ensure
+assert_eq "0" "$SBOX_LAST_RC" "U-07: submodule inside real parent repo still resolves parent repo cleanly"
 
 run_sbox "$REFRESH_REPO" --vm-dev destroy
 run_sbox "$REFRESH_REPO" --strict destroy
+run_sbox "$REFRESH_STOPPED" --vm-dev destroy
 
 echo ""
 echo "Layer 0 (sbox & shell-hook) Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed."

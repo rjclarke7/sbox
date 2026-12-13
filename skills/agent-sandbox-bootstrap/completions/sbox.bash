@@ -38,7 +38,7 @@ _sbox_completions() {
 
   local preflags="--strict --vm-dev --allow-strict --version --help -h"
   local agents="claude codex agy"
-  local subcommands="shell ensure exec forward setup update login install uninstall list stop destroy export-patch validate-patch verify stage-strict create export-script forget"
+  local subcommands="shell ensure exec forward setup update login install uninstall list refresh stop destroy export-patch validate-patch verify stage-strict create export-script forget"
   local auth_modes="claude=claudeai claude=console claude=sso codex=chatgpt codex=device codex=api-key agy=google"
 
   cmd=""
@@ -90,7 +90,7 @@ _sbox_completions() {
         _sbox_reply_words "$cur" "--agents --no-shell-hook --help -h"
       fi
       ;;
-    uninstall)
+    uninstall|refresh)
       _sbox_reply_words "$cur" "-y --yes --help -h"
       ;;
     export-patch)
