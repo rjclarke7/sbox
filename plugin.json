@@ -1,5 +1,5 @@
 {
   "name": "agent-sandbox-bootstrap",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Bootstraps an isolated Apple Silicon macOS Lima VM sandbox (Debian 13, private Docker, Playwright OS deps, mise, isolated browser OAuth, and zero-trust Escalation Contract) for CLI coding agents."
 }

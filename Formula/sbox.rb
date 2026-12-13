@@ -1,7 +1,7 @@
 class Sbox < Formula
   desc "Isolated Linux VM sandboxes for autonomous CLI coding agents"
   homepage "https://github.com/rjclarke7/sbox"
-  url "https://github.com/rjclarke7/sbox/archive/refs/tags/v0.1.0.tar.gz"
+  url "https://github.com/rjclarke7/sbox/archive/refs/tags/v0.1.1.tar.gz"
   sha256 "REPLACE_WITH_RELEASE_TARBALL_SHA256"
   license "MIT"
   head "https://github.com/rjclarke7/sbox.git", branch: "main"
@@ -39,8 +39,14 @@ class Sbox < Formula
     assert_match "sbox ", shell_output("#{bin}/sbox --version")
     assert_match "Usage:", shell_output("#{bin}/sbox --help")
 
-    script_path = testpath/"sbox-bootstrap.py"
-    system bin/"sbox", "export-script", "--out", script_path
+    work_dir = testpath/"work"
+    out_dir = testpath/"out"
+    work_dir.mkpath
+    out_dir.mkpath
+    script_path = out_dir/"sbox-bootstrap.py"
+    cd work_dir do
+      system bin/"sbox", "export-script", "--out", script_path
+    end
     assert_path_exists script_path
     system "/usr/bin/python3", "-m", "py_compile", script_path
 

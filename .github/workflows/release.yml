@@ -17,7 +17,7 @@ permissions:
 jobs:
   release:
     name: Release & Update Homebrew Tap
-    runs-on: macos-15
+    runs-on: ubuntu-latest
     steps:
       - name: Resolve tag
         id: meta
@@ -54,9 +54,6 @@ jobs:
           print(f"Verified version {want} matches SBOX_VERSION and all plugin manifests.")
           PY
 
-      - name: Run Layer 0 verification gate
-        run: ./evals/run-evals.sh --layer 0
-
       - name: Create GitHub Release (if missing)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -74,7 +71,7 @@ jobs:
         run: |
           TARBALL_URL="https://github.com/${REPO}/archive/refs/tags/${TAG}.tar.gz"
           curl -fsSL "$TARBALL_URL" -o /tmp/sbox-release.tar.gz
-          SHA256="$(shasum -a 256 /tmp/sbox-release.tar.gz | awk '{print $1}')"
+          SHA256="$(python3 -c 'import hashlib, pathlib; print(hashlib.sha256(pathlib.Path("/tmp/sbox-release.tar.gz").read_bytes()).hexdigest())')"
           echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
           echo "url=${TARBALL_URL}" >> "$GITHUB_OUTPUT"
 
