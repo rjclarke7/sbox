@@ -125,7 +125,9 @@ Port Forwarding & Lifecycle:
                                           Interactive one-shot setup (install + update + login)
   sbox update [--agents <list>] [--login|--no-login]
                                           Build/rebuild and seal sbox-base (keeps existing agent sign-ins)
-  sbox login                              Sign each enabled agent into sbox-base (no agent UI opens) and re-seal
+  sbox login [--auth <agent>=<mode>]...   Sign each enabled agent into sbox-base and re-seal. Asks which sign-in
+                                          method to use per agent (claude: claudeai|console|sso; codex: chatgpt|device|api-key;
+                                          agy: google). --auth picks one without asking, e.g. --auth claude=console
   sbox install [--agents <list>] [--no-shell-hook]
                                           Install ~/.local/bin/sbox, runtime assets, enabled agents, and optional shell hook
   sbox uninstall [-y|--yes]               Remove tracked sbox VMs, ~/.local/bin/sbox, state/runtime, and RC blocks
@@ -1273,9 +1275,40 @@ def _ensure_vm_running(inst: str) -> None:
         _run_checked(["limactl", "start", "--tty=false", inst])
 
 
-def _carry_agent_auth(src: str, dst: str, agents_clean: str) -> bool:
-    # Export is captured in memory (never written to the host disk) and only then imported,
-    # so a fresh base with nothing to carry doesn't trigger an import of empty input.
+# Guest-side sign-in probe, run in the same VM session as the import so no extra boot is needed.
+# Prints a JSON list of the agents that report a valid sign-in.
+AGENT_SIGNIN_PROBE_PY = (
+    "import json, subprocess, sys\n"
+    "signed = []\n"
+    "for agent in sys.argv[1].split(','):\n"
+    "    if agent == 'claude':\n"
+    "        argv = ['/usr/local/bin/claude', 'auth', 'status', '--json']\n"
+    "    elif agent == 'codex':\n"
+    "        argv = ['/usr/local/bin/codex', 'login', 'status']\n"
+    "    elif agent == 'agy':\n"
+    "        argv = ['/usr/local/bin/agy', 'login', '--status']\n"
+    "    else:\n"
+    "        continue\n"
+    "    try:\n"
+    "        r = subprocess.run(argv, capture_output=True, text=True, timeout=30)\n"
+    "    except Exception:\n"
+    "        continue\n"
+    "    if r.returncode != 0:\n"
+    "        continue\n"
+    "    if agent == 'claude':\n"
+    "        try:\n"
+    "            if json.loads(r.stdout).get('loggedIn') is not True:\n"
+    "                continue\n"
+    "        except Exception:\n"
+    "            continue\n"
+    "    signed.append(agent)\n"
+    "print(json.dumps(signed))\n"
+)
+
+
+def _export_agent_auth(src: str, agents_clean: str) -> Optional[bytes]:
+    # Returns the tar stream of sign-in files held in memory (never written to the host disk).
+    # b"" = nothing to carry over; None = the export failed.
     paths = [p for agent in agents_clean.split(",") for p in AGENT_AUTH_PATHS.get(agent, [])]
     export = subprocess.run(
         ["limactl", "shell", "--tty=false", src, "--", "bash", "-euo", "pipefail", "-c", AGENT_AUTH_EXPORT_SH, "_", *paths],
@@ -1283,17 +1316,39 @@ def _carry_agent_auth(src: str, dst: str, agents_clean: str) -> bool:
         capture_output=True,
     )
     if export.returncode == 3:
-        return True
+        return b""
     if export.returncode != 0:
-        return False
+        return None
+    return export.stdout
+
+
+def _import_agent_auth_and_probe(dst: str, payload: bytes, agents_clean: str) -> Optional[Set[str]]:
+    # Restores the tar stream into the rebuilt base and reports which agents are now signed in.
+    # Returns None if the restore failed. A failed probe only means "unknown", so it yields an
+    # empty set and sign-in is offered again rather than silently skipped.
     imp = subprocess.run(
         ["limactl", "shell", "--tty=false", dst, "--", "bash", "-euo", "pipefail", "-c", AGENT_AUTH_IMPORT_SH],
-        input=export.stdout,
+        input=payload,
     )
-    return imp.returncode == 0
+    if imp.returncode != 0:
+        return None
+    probe = subprocess.run(
+        ["limactl", "shell", "--tty=false", dst, "--", "python3", "-c", AGENT_SIGNIN_PROBE_PY, agents_clean],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+    )
+    if probe.returncode != 0:
+        return set()
+    try:
+        loaded = json.loads(probe.stdout)
+    except Exception:
+        return set()
+    return {str(a) for a in loaded} if isinstance(loaded, list) else set()
 
 
-def cmd_update(args: List[str]) -> None:
+def cmd_update(args: List[str]) -> Set[str]:
+    """Rebuild and seal the bases. Returns the agents already signed in (carried over from sbox-base)."""
     agents_raw = ""
     login_mode = "skip"
     i = 0
@@ -1451,23 +1506,41 @@ def cmd_update(args: List[str]) -> None:
         _run_checked(["limactl", "clone", "--tty=false", "sbox-base-new", "sbox-base-clean"])
         write_seal(clean_seal, "sbox-base-clean", agents_clean, agent_versions, lima_yaml, contract_md, lima_version)
 
-        # Build the replacement working base as a clone of the clean base, carry the existing
-        # sbox-base's agent sign-ins into it, and only then delete the old VM. If the carry fails
-        # we stop before touching sbox-base or its seal, so the old base stays usable.
+        # Carry the existing sbox-base's agent sign-ins into the rebuilt base, then replace sbox-base.
+        # Boots: the old base is booted once to read its sign-ins, and the new base is booted once
+        # to restore them and check sign-in status in that same session. Nothing is booted after
+        # that, so sbox-base is handed over stopped and a later login doesn't need a second boot
+        # just to see what is already signed in. If the carry fails we stop before touching
+        # sbox-base or its seal, so the old base stays usable.
         base_seal = os.path.join(state_root, "sbox-base.seal")
         had_base = lima_instance_status("sbox-base") is not None
+        auth_payload: bytes = b""
+        if had_base:
+            sys.stderr.write("Reading existing agent sign-ins from 'sbox-base'...\n")
+            _ensure_vm_running("sbox-base")
+            exported = _export_agent_auth("sbox-base", agents_clean)
+            subprocess.run(["limactl", "stop", "sbox-base"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if exported is None:
+                die(
+                    "Could not read agent sign-ins from 'sbox-base'; left 'sbox-base' and its seal untouched. "
+                    "Re-run 'sbox update' to retry."
+                )
+            auth_payload = exported
+
         subprocess.run(["limactl", "stop", "sbox-base-next"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(["limactl", "delete", "--force", "sbox-base-next"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         _run_checked(["limactl", "clone", "--tty=false", "sbox-base-clean", "sbox-base-next"])
-        if had_base:
-            sys.stderr.write("Carrying existing agent sign-ins from 'sbox-base' into the rebuilt base...\n")
-            _ensure_vm_running("sbox-base")
+        signed_in: Set[str] = set()
+        if auth_payload:
+            sys.stderr.write("Restoring agent sign-ins into the rebuilt base...\n")
             _ensure_vm_running("sbox-base-next")
-            if not _carry_agent_auth("sbox-base", "sbox-base-next", agents_clean):
+            restored = _import_agent_auth_and_probe("sbox-base-next", auth_payload, agents_clean)
+            if restored is None:
                 die(
-                    "Could not carry agent sign-ins over from 'sbox-base'; left 'sbox-base' and its seal untouched. "
+                    "Could not restore agent sign-ins into the rebuilt base; left 'sbox-base' and its seal untouched. "
                     "Re-run 'sbox update' to retry."
                 )
+            signed_in = restored
             subprocess.run(["limactl", "stop", "sbox-base-next"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             os.unlink(base_seal)
@@ -1488,27 +1561,108 @@ def cmd_update(args: List[str]) -> None:
 
     if login_mode == "force":
         cmd_login([])
+        return set()
+    return signed_in
 
 
-# Each agent's non-interactive sign-in subcommand. Running these (rather than the agent's TUI)
-# means 'sbox login' returns as soon as sign-in completes, with no session to quit.
-AGENT_LOGIN_CMDS: Dict[str, str] = {
-    "claude": "claude auth login",
-    "codex": "codex login",
-    "agy": "agy login --no-browser",
+# Each agent's sign-in modes: (mode id, menu label, guest command). Every command is a
+# non-interactive sign-in subcommand that returns when sign-in completes, rather than the agent's
+# TUI. The first entry is the default. Each command's flags are the agent's own (see `<agent> login --help`).
+AGENT_LOGIN_MODES: Dict[str, List[Tuple[str, str, str]]] = {
+    "claude": [
+        ("claudeai", "Claude subscription (claude.ai)", "claude auth login --claudeai"),
+        ("console", "Anthropic Console (API usage billing)", "claude auth login --console"),
+        ("sso", "Single sign-on (SSO)", "claude auth login --sso"),
+    ],
+    "codex": [
+        ("chatgpt", "ChatGPT account (browser)", "codex login"),
+        ("device", "ChatGPT account (device code, no browser)", "codex login --device-auth"),
+        # The key is read from the terminal inside the VM (never stored on the host). Echo is turned
+        # off so it isn't shown on screen while it is pasted.
+        ("api-key", "OpenAI API key (paste the key, then Ctrl-D)",
+         "stty -echo 2>/dev/null; trap 'stty echo 2>/dev/null' EXIT; codex login --with-api-key"),
+    ],
+    "agy": [
+        ("google", "Google account (paste authorization code)", "agy login --no-browser"),
+    ],
 }
 
 
-def cmd_login(args: List[str]) -> None:
-    for arg in args:
-        if arg in ("-h", "--help"):
+def _parse_login_auth_flag(value: str) -> Tuple[str, str]:
+    agent, sep, mode = value.partition("=")
+    if not sep or not agent or not mode:
+        die(f"--auth expects <agent>=<mode>, got '{value}'")
+    if agent not in AGENT_LOGIN_MODES:
+        die(f"Unknown agent '{agent}' for --auth (choose from: {', '.join(AGENT_LOGIN_MODES)})")
+    if mode not in [m[0] for m in AGENT_LOGIN_MODES[agent]]:
+        choices = ", ".join(m[0] for m in AGENT_LOGIN_MODES[agent])
+        die(f"Unknown sign-in mode '{mode}' for '{agent}' (choose from: {choices})")
+    return agent, mode
+
+
+def _choose_login_mode(agent: str, requested: Optional[str]) -> Tuple[str, str, str]:
+    modes = AGENT_LOGIN_MODES[agent]
+    if requested is not None:
+        return next(m for m in modes if m[0] == requested)
+    if len(modes) == 1:
+        return modes[0]
+    sys.stderr.write(f"\nSign-in method for '{agent}':\n")
+    for n, (_mode_id, label, _cmd) in enumerate(modes, 1):
+        sys.stderr.write(f"  {n}) {label}{'  [default]' if n == 1 else ''}\n")
+    sys.stderr.write(f"Choose [1-{len(modes)}, Enter for 1]: ")
+    sys.stderr.flush()
+    reply = sys.stdin.readline()
+    if reply == "":
+        die("Sign-in cancelled.", code=130)
+    reply = reply.strip()
+    if reply == "":
+        return modes[0]
+    if reply.isdigit() and 1 <= int(reply) <= len(modes):
+        return modes[int(reply) - 1]
+    die(f"Invalid choice '{reply}' for '{agent}'. Re-run 'sbox login'.")
+    return modes[0]  # unreachable; die() exits
+
+
+def cmd_login(args: List[str], only_agents: Optional[Sequence[str]] = None) -> None:
+    """Sign agents into sbox-base. only_agents limits it to those agents (setup uses this to skip
+    agents that a rebuild already carried over); with an empty selection nothing is booted."""
+    requested: Dict[str, str] = {}
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--auth":
+            if i + 1 >= len(args):
+                die("--auth requires <agent>=<mode>")
+            agent, mode = _parse_login_auth_flag(args[i + 1])
+            requested[agent] = mode
+            i += 2
+        elif arg.startswith("--auth="):
+            agent, mode = _parse_login_auth_flag(arg[len("--auth="):])
+            requested[agent] = mode
+            i += 1
+        elif arg in ("-h", "--help"):
             usage()
             sys.exit(0)
-        die(f"Unknown option for login: {arg}")
+        else:
+            die(f"Unknown option for login: {arg}")
 
     # S-2: Check TTY FIRST before touching seal or VM
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         die("'sbox login' requires an interactive terminal (run it in your shell to complete sign-in).")
+
+    agents_clean_all = load_enabled_agents()
+    for agent in requested:
+        if agent not in agents_clean_all.split(","):
+            die(f"Agent '{agent}' is not enabled; run 'sbox setup --agents ...' to enable it first.")
+    login_agents = [
+        a for a in agents_clean_all.split(",")
+        if a in AGENT_LOGIN_MODES and (only_agents is None or a in only_agents)
+    ]
+    if only_agents is not None and not login_agents:
+        sys.stderr.write("All enabled agents are already signed in; skipping sign-in. Run 'sbox login' to change one.\n")
+        return
+    # Pick every agent's sign-in method before touching the seal or VM, so a bad answer costs nothing.
+    chosen = {a: _choose_login_mode(a, requested.get(a)) for a in login_agents}
 
     lima_version = check_lima_version()
     skill_dir = resolve_skill_dir()
@@ -1557,12 +1711,10 @@ def cmd_login(args: List[str]) -> None:
         _run_checked(["limactl", "start", "--tty=false", "sbox-base"])
         refresh_control_master("sbox-base")
 
-        for agent in agents_clean.split(","):
-            login_cmd = AGENT_LOGIN_CMDS.get(agent)
-            if login_cmd is None:
-                continue
-            sys.stderr.write(f"\nSigning '{agent}' in inside sbox-base — follow the prompts; it exits when sign-in completes...\n")
-            r = subprocess.run(["limactl", "shell", "sbox-base", "--", "bash", "-lc", f"BROWSER=echo {login_cmd}"])
+        for agent in login_agents:
+            mode_id, label, login_cmd = chosen[agent]
+            sys.stderr.write(f"\nSigning '{agent}' in inside sbox-base ({label}) — follow the prompts; it exits when sign-in completes...\n")
+            r = subprocess.run(["limactl", "shell", "sbox-base", "--", "bash", "-lc", f"export BROWSER=echo; {login_cmd}"])
             if r.returncode != 0:
                 sys.stderr.write(f"WARNING: '{agent}' sign-in exited non-zero; continuing sbox-base seal.\n")
     except BaseException:
@@ -2003,12 +2155,19 @@ def cmd_setup(args: List[str]) -> None:
 
     sys.stderr.write(f"\n[2/{total_steps}] Building and sealing reusable base sandboxes (this may take 2-4 minutes)...\n")
     sys.stderr.flush()
-    cmd_update(["--agents", agents_clean, "--no-login"])
+    signed_in = cmd_update(["--agents", agents_clean, "--no-login"])
 
     if run_login:
-        sys.stderr.write(f"\n[3/{total_steps}] Signing each agent into sbox-base...\n")
-        sys.stderr.flush()
-        cmd_login([])
+        # Agents whose sign-in was carried over from the previous sbox-base are already done. Skipping
+        # them avoids booting sbox-base again just to sign in agents that need nothing.
+        pending = [a for a in agents_clean.split(",") if a not in signed_in]
+        if pending:
+            sys.stderr.write(f"\n[3/{total_steps}] Signing {', '.join(pending)} into sbox-base...\n")
+            sys.stderr.flush()
+            cmd_login([], only_agents=pending)
+        else:
+            sys.stderr.write(f"\n[3/{total_steps}] Existing sign-ins carried over; nothing to sign in.\n")
+            sys.stderr.flush()
 
     sys.stderr.write("\nSetup complete!\n")
     if shell_hook_opt:

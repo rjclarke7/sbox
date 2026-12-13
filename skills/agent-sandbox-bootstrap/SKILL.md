@@ -66,14 +66,14 @@ Skip any question the user already answered. Keep questions outcome-focused:
 
 3. **Prompt the user for their one-time terminal sign-in & wrap up with a short cheat sheet:**
    - If `--no-shell-hook` was chosen and `~/.local/bin` is not on the user's `$PATH`, note that they can either add `export PATH="$HOME/.local/bin:$PATH"` to their shell profile or invoke `~/.local/bin/sbox` directly (so dotfiles stay untouched and a future Homebrew install won't collide).
-   - Tell the user to open a new terminal tab and run **`sbox login`** (or `~/.local/bin/sbox login` if not on `$PATH`) once: it launches each chosen agent inside `sbox-base` (temporarily opening localhost OAuth callback ports during login only) using each agent's own sign-in command (`claude auth login`, `codex login`, `agy login --no-browser`), which exits when sign-in completes; ports are then locked and `sbox-base` re-sealed.
+   - Tell the user to open a new terminal tab and run **`sbox login`** (or `~/.local/bin/sbox login` if not on `$PATH`) once: it asks which sign-in method to use for each agent (e.g. Claude subscription or Anthropic Console, ChatGPT browser/device code or an OpenAI API key, Google code paste), then runs that agent's own sign-in command inside `sbox-base` (temporarily opening localhost OAuth callback ports during login only); ports are then locked and `sbox-base` re-sealed. Use `--auth <agent>=<mode>` to pick a method without the prompt. Agents already signed in carry over from `sbox update` and are skipped.
    - **Everyday commands:**
      - `claude` / `agy` / `codex` *(if terminal prompt enabled)* or `sbox claude` — Open inside the current project’s isolated sandbox (~5–10s first time, ~1s warm)
      - `sbox --strict [claude]` — Read-only host mount + zero-credential clean base (for untrusted repos)
      - `sbox forward 3000` — Preview a local dev server from the sandbox on your Mac browser (`Ctrl-C` to close)
      - `sbox --strict export-patch [--out <dir>]` — Export validated per-repo `.patch` files (commits, working-tree edits, and untracked files) into an output directory
      - `sbox list` / `sbox stop` / `sbox destroy` / `sbox forget` / `sbox --version`
-     - `sbox login` — Re-run base sandbox sign-in anytime
+     - `sbox login [--auth <agent>=<mode>]` — Re-run base sandbox sign-in anytime (e.g. switch an agent between subscription and API billing)
      - `sbox uninstall` — Clean removal of tracked sandbox VMs, CLI, and terminal prompts (leaves this skill intact)
 
 ---
