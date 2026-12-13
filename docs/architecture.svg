@@ -1,0 +1,242 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 578" width="920" height="578" role="img" aria-label="sbox architecture diagram showing isolation between macOS host, per-project Debian 13 Linux sandbox VM, and public internet">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="vmBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0A1B19"/>
+      <stop offset="100%" stop-color="#091518"/>
+    </linearGradient>
+    <linearGradient id="hostBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#111A2E"/>
+      <stop offset="100%" stop-color="#0D1526"/>
+    </linearGradient>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#F59E0B"/>
+    </marker>
+    <marker id="arrowSky" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="arrowIndigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#818CF8"/>
+    </marker>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <!-- Outer Canvas -->
+  <rect x="0.5" y="0.5" width="919" height="577" rx="16" fill="url(#bgGrad)" stroke="#1E293B" stroke-width="1"/>
+
+  <!-- Header -->
+  <text x="26" y="34" class="sans" font-size="16" font-weight="700" fill="#F8FAFC">sbox Architecture</text>
+  <text x="176" y="34" class="sans" font-size="12" fill="#94A3B8">Isolated per-project Apple Silicon Linux VMs with zero host credentials</text>
+
+  <!-- Legend Pills -->
+  <g transform="translate(598, 18)">
+    <rect x="0" y="0" width="84" height="22" rx="11" fill="#0F2922" stroke="#10B981" stroke-width="1" stroke-opacity="0.6"/>
+    <circle cx="13" cy="11" r="3.5" fill="#34D399"/>
+    <text x="23" y="15" class="sans" font-size="10.5" font-weight="600" fill="#A7F3D0">Allowed</text>
+
+    <rect x="92" y="0" width="112" height="22" rx="11" fill="#271D0B" stroke="#F59E0B" stroke-width="1" stroke-opacity="0.6"/>
+    <circle cx="105" cy="11" r="3.5" fill="#FBBF24"/>
+    <text x="115" y="15" class="sans" font-size="10.5" font-weight="600" fill="#FDE68A">Scoped / Opt-in</text>
+
+    <rect x="212" y="0" width="86" height="22" rx="11" fill="#2A1215" stroke="#EF4444" stroke-width="1" stroke-opacity="0.7"/>
+    <path d="M 222 8 L 228 14 M 228 8 L 222 14" stroke="#F87171" stroke-width="1.8" stroke-linecap="round"/>
+    <text x="235" y="15" class="sans" font-size="10.5" font-weight="600" fill="#FECACA">Blocked</text>
+  </g>
+
+  <!-- COLUMN 1: YOUR MAC (HOST) -->
+  <rect x="24" y="54" width="320" height="398" rx="12" fill="url(#hostBg)" stroke="#334155" stroke-width="1.25"/>
+  <text x="38" y="75" class="sans" font-size="11" font-weight="700" letter-spacing="0.08em" fill="#93C5FD">YOUR MAC · HOST</text>
+  <text x="330" y="75" text-anchor="end" class="mono" font-size="10" fill="#64748B">macOS arm64</text>
+
+  <!-- Card 1A: Mac IDE & Terminal -->
+  <rect x="38" y="88" width="292" height="104" rx="9" fill="#162238" stroke="#38BDF8" stroke-width="1.2" stroke-opacity="0.55"/>
+  <g transform="translate(50, 102)" stroke="#38BDF8" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="2" y="2" width="14" height="10" rx="1.5"/>
+    <path d="M 0 14 L 18 14"/>
+  </g>
+  <text x="76" y="114" class="sans" font-size="13" font-weight="700" fill="#F1F5F9">Mac IDE &amp; Terminal</text>
+  <text x="50" y="135" class="sans" font-size="11.5" fill="#CBD5E1">Keep your editor, git UI, and browser on macOS</text>
+  <g transform="translate(50, 150)">
+    <rect x="0" y="0" width="70" height="24" rx="5" fill="#0F172A" stroke="#334155"/>
+    <text x="35" y="15.5" text-anchor="middle" class="mono" font-size="10.5" fill="#7DD3FC">sbox CLI</text>
+    <rect x="78" y="0" width="102" height="24" rx="5" fill="#0F172A" stroke="#334155"/>
+    <text x="129" y="15.5" text-anchor="middle" class="mono" font-size="10.5" fill="#7DD3FC">Shell Gateway</text>
+    <rect x="188" y="0" width="80" height="24" rx="5" fill="#0F172A" stroke="#334155"/>
+    <text x="228" y="15.5" text-anchor="middle" class="mono" font-size="10.5" fill="#7DD3FC">Mac Editor</text>
+  </g>
+
+  <!-- Card 1B: Dual Sealed Bases -->
+  <rect x="38" y="206" width="292" height="110" rx="9" fill="#1A1C36" stroke="#818CF8" stroke-width="1.2" stroke-opacity="0.55"/>
+  <g transform="translate(50, 220)" stroke="#818CF8" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <polygon points="9,1 17,5 9,9 1,5"/>
+    <polyline points="1,9 9,13 17,9"/>
+    <polyline points="1,13 9,17 17,13"/>
+  </g>
+  <text x="76" y="232" class="sans" font-size="13" font-weight="700" fill="#F1F5F9">Dual Sealed Bases</text>
+  <text x="316" y="232" text-anchor="end" class="sans" font-size="10.5" fill="#A5B4FC">built once (~3m)</text>
+  <rect x="50" y="244" width="268" height="26" rx="5" fill="#0F1226" stroke="#312E81"/>
+  <text x="60" y="261" class="mono" font-size="10.5" font-weight="600" fill="#C7D2FE">sbox-base</text>
+  <text x="308" y="261" text-anchor="end" class="sans" font-size="10.5" fill="#94A3B8">isolated OAuth · vm-dev</text>
+  <rect x="50" y="276" width="268" height="26" rx="5" fill="#0F1226" stroke="#312E81"/>
+  <text x="60" y="293" class="mono" font-size="10.5" font-weight="600" fill="#C7D2FE">sbox-base-clean</text>
+  <text x="308" y="293" text-anchor="end" class="sans" font-size="10.5" fill="#94A3B8">0 creds · --strict mode</text>
+
+  <!-- Card 1C: Protected Host Surface -->
+  <rect x="38" y="330" width="292" height="108" rx="9" fill="#231218" stroke="#EF4444" stroke-width="1.25" stroke-opacity="0.7"/>
+  <g transform="translate(50, 343)" stroke="#F87171" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="3" y="8" width="12" height="9" rx="2"/>
+    <path d="M 6 8 V 5 A 3 3 0 0 1 12 5 V 8"/>
+  </g>
+  <text x="76" y="356" class="sans" font-size="13" font-weight="700" fill="#FECACA">Protected Host Surface</text>
+  <g transform="translate(50, 368)">
+    <rect x="0" y="0" width="76" height="24" rx="5" fill="#3B151B" stroke="#7F1D1D"/>
+    <text x="38" y="15.5" text-anchor="middle" class="mono" font-size="10.5" fill="#FCA5A5">~/.ssh</text>
+    <rect x="84" y="0" width="84" height="24" rx="5" fill="#3B151B" stroke="#7F1D1D"/>
+    <text x="126" y="15.5" text-anchor="middle" class="mono" font-size="10.5" fill="#FCA5A5">~/.aws</text>
+    <rect x="176" y="0" width="92" height="24" rx="5" fill="#3B151B" stroke="#7F1D1D"/>
+    <text x="222" y="15.5" text-anchor="middle" class="sans" font-size="10.5" font-weight="600" fill="#FCA5A5">Keychain</text>
+
+    <rect x="0" y="31" width="76" height="24" rx="5" fill="#3B151B" stroke="#7F1D1D"/>
+    <text x="38" y="46.5" text-anchor="middle" class="mono" font-size="10.5" fill="#FCA5A5">~ (Home)</text>
+    <rect x="84" y="31" width="84" height="24" rx="5" fill="#3B151B" stroke="#7F1D1D"/>
+    <text x="126" y="46.5" text-anchor="middle" class="mono" font-size="10.5" fill="#FCA5A5">localhost</text>
+    <rect x="176" y="31" width="92" height="24" rx="5" fill="#3B151B" stroke="#7F1D1D"/>
+    <text x="222" y="46.5" text-anchor="middle" class="sans" font-size="10.5" font-weight="600" fill="#FCA5A5">LAN / VPN</text>
+  </g>
+
+  <!-- COLUMN 2: PER-PROJECT LINUX SANDBOX -->
+  <rect x="496" y="54" width="400" height="398" rx="12" fill="url(#vmBg)" stroke="#10B981" stroke-width="1.35" stroke-dasharray="6 3"/>
+  <text x="510" y="75" class="sans" font-size="11" font-weight="700" letter-spacing="0.08em" fill="#34D399">PER-PROJECT LINUX SANDBOX</text>
+  <text x="882" y="75" text-anchor="end" class="mono" font-size="10" fill="#6EE7B7">Apple VZ · Debian 13</text>
+
+  <!-- Card 2A: Single Project Workspace -->
+  <rect x="510" y="88" width="372" height="104" rx="9" fill="#1C1912" stroke="#F59E0B" stroke-width="1.2" stroke-opacity="0.6"/>
+  <g transform="translate(522, 101)" stroke="#FBBF24" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 1 4 A 1.5 1.5 0 0 1 2.5 2.5 H 7 L 9 5 H 15.5 A 1.5 1.5 0 0 1 17 6.5 V 13.5 A 1.5 1.5 0 0 1 15.5 15 H 2.5 A 1.5 1.5 0 0 1 1 13.5 Z"/>
+  </g>
+  <text x="548" y="114" class="sans" font-size="13" font-weight="700" fill="#FEF3C7">Single Project Workspace</text>
+  <text x="870" y="114" text-anchor="end" class="mono" font-size="10.5" fill="#FCD34D">virtiofs (only mount)</text>
+  <rect x="522" y="128" width="168" height="50" rx="6" fill="#12100B" stroke="#78350F"/>
+  <text x="532" y="146" class="mono" font-size="11" font-weight="700" fill="#FBBF24">vm-dev</text>
+  <text x="532" y="165" class="sans" font-size="10.5" fill="#D6D3D1">Live read-write sync</text>
+
+  <rect x="702" y="128" width="168" height="50" rx="6" fill="#12100B" stroke="#78350F"/>
+  <text x="712" y="146" class="mono" font-size="11" font-weight="700" fill="#FBBF24">--strict</text>
+  <text x="712" y="165" class="mono" font-size="10" fill="#D6D3D1">RO → /workspace-rw</text>
+
+  <!-- Internal vertical connector 2A and 2B (bidirectional) -->
+  <line x1="696" y1="195" x2="696" y2="203" stroke="#34D399" stroke-width="1.5"/>
+  <polygon points="692.5,196.5 699.5,196.5 696,192.5" fill="#34D399"/>
+  <polygon points="692.5,201.5 699.5,201.5 696,205.5" fill="#34D399"/>
+
+  <!-- Card 2B: Agents & Full Dev Stack -->
+  <rect x="510" y="206" width="372" height="110" rx="9" fill="#0B221D" stroke="#34D399" stroke-width="1.25" stroke-opacity="0.65"/>
+  <g transform="translate(522, 220)" stroke="#34D399" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="1" y="2" width="16" height="13" rx="2"/>
+    <polyline points="5,6 8,9 5,12"/>
+    <line x1="10" y1="12" x2="13" y2="12"/>
+  </g>
+  <text x="548" y="232" class="sans" font-size="13" font-weight="700" fill="#ECFDF5">Autonomous Agents &amp; Dev Stack</text>
+  <g transform="translate(522, 245)">
+    <rect x="0" y="0" width="110" height="26" rx="5" fill="#064E3B" stroke="#10B981"/>
+    <text x="55" y="16.5" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#ECFDF5">claude</text>
+    <rect x="119" y="0" width="110" height="26" rx="5" fill="#064E3B" stroke="#10B981"/>
+    <text x="174" y="16.5" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#ECFDF5">agy</text>
+    <rect x="238" y="0" width="110" height="26" rx="5" fill="#064E3B" stroke="#10B981"/>
+    <text x="293" y="16.5" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#ECFDF5">codex</text>
+  </g>
+  <g transform="translate(522, 280)">
+    <rect x="0" y="0" width="102" height="24" rx="5" fill="#091916" stroke="#1E4E43"/>
+    <text x="51" y="15.5" text-anchor="middle" class="sans" font-size="10.5" fill="#A7F3D0">Private Docker</text>
+    <rect x="110" y="0" width="54" height="24" rx="5" fill="#091916" stroke="#1E4E43"/>
+    <text x="137" y="15.5" text-anchor="middle" class="mono" font-size="10.5" fill="#A7F3D0">mise</text>
+    <rect x="172" y="0" width="84" height="24" rx="5" fill="#091916" stroke="#1E4E43"/>
+    <text x="214" y="15.5" text-anchor="middle" class="sans" font-size="10.5" fill="#A7F3D0">Playwright</text>
+    <rect x="264" y="0" width="84" height="24" rx="5" fill="#091916" stroke="#1E4E43"/>
+    <text x="306" y="15.5" text-anchor="middle" class="sans" font-size="10.5" fill="#A7F3D0">Rosetta 2*</text>
+  </g>
+
+  <!-- Internal vertical connector 2B to 2C -->
+  <line x1="696" y1="317" x2="696" y2="329" stroke="#34D399" stroke-width="1.5"/>
+  <polygon points="692,325 700,325 696,330" fill="#34D399"/>
+
+  <!-- Card 2C: Isolation & Network Guard -->
+  <rect x="510" y="330" width="372" height="108" rx="9" fill="#131C2B" stroke="#64748B" stroke-width="1.25"/>
+  <g transform="translate(522, 343)" stroke="#94A3B8" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 9 1 L 16 4 V 9.5 C 16 13.5 13 16.5 9 18 C 5 16.5 2 13.5 2 9.5 V 4 Z"/>
+    <polyline points="6,9.5 8.5,12 12.5,7"/>
+  </g>
+  <text x="548" y="356" class="sans" font-size="13" font-weight="700" fill="#F1F5F9">Isolation &amp; Network Guard</text>
+
+  <rect x="522" y="366" width="90" height="18" rx="4" fill="#162A42" stroke="#1E4A73" stroke-width="0.8"/>
+  <text x="567" y="378.5" text-anchor="middle" class="mono" font-size="9.5" font-weight="600" fill="#7DD3FC">Host-enforced</text>
+  <text x="622" y="378.5" class="mono" font-size="10.5" fill="#CBD5E1">no ~ mount · hostLoopback: false</text>
+
+  <rect x="522" y="389" width="90" height="18" rx="4" fill="#162A42" stroke="#1E4A73" stroke-width="0.8"/>
+  <text x="567" y="401.5" text-anchor="middle" class="mono" font-size="9.5" font-weight="600" fill="#7DD3FC">Host-enforced</text>
+  <text x="622" y="401.5" class="mono" font-size="10.5" fill="#CBD5E1">auto port-forwarding disabled</text>
+
+  <rect x="522" y="412" width="90" height="18" rx="4" fill="#1E293B" stroke="#475569" stroke-width="0.8"/>
+  <text x="567" y="424.5" text-anchor="middle" class="mono" font-size="9.5" font-weight="600" fill="#CBD5E1">Guest defense</text>
+  <text x="622" y="424.5" class="mono" font-size="10.5" fill="#CBD5E1">nftables blocks LAN &amp; metadata</text>
+
+  <!-- CENTER CONNECTORS (x = 330 to 510) -->
+
+  <!-- Connector 1: Dev and Workspace (Live RW / .patch) -->
+  <line x1="336" y1="126" x2="504" y2="126" stroke="#F59E0B" stroke-width="2" marker-start="url(#arrowAmber)" marker-end="url(#arrowAmber)"/>
+  <rect x="358" y="102" width="124" height="19" rx="4" fill="#0F172A"/>
+  <text x="420" y="115" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#FCD34D">Live RW / .patch</text>
+
+  <!-- Connector 2: Dev to Stack (Opt-in sbox forward) -->
+  <path d="M 331 168 H 420 V 236 H 504" fill="none" stroke="#38BDF8" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arrowSky)"/>
+  <rect x="358" y="185" width="124" height="32" rx="5" fill="#0F172A" stroke="#1E3A5F" stroke-width="1"/>
+  <text x="420" y="199" text-anchor="middle" class="mono" font-size="10" font-weight="600" fill="#7DD3FC">sbox forward</text>
+  <text x="420" y="211.5" text-anchor="middle" class="sans" font-size="9.5" fill="#94A3B8">opt-in 127.0.0.1</text>
+
+  <!-- Connector 3: Bases to Stack (APFS CoW clone + auth sync) -->
+  <line x1="331" y1="280" x2="504" y2="280" stroke="#818CF8" stroke-width="2" marker-end="url(#arrowIndigo)"/>
+  <rect x="352" y="253" width="136" height="22" rx="4" fill="#0F172A"/>
+  <text x="420" y="268" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#C7D2FE">APFS CoW (~5–10s)</text>
+  <text x="420" y="295" text-anchor="middle" class="sans" font-size="10" fill="#A5B4FC">+ live login auth sync</text>
+
+  <!-- Connector 4: Guard blocked from Protected Host -->
+  <line x1="331" y1="384" x2="509" y2="384" stroke="#EF4444" stroke-width="2" stroke-dasharray="5 4"/>
+  <circle cx="420" cy="384" r="12" fill="#450A0A" stroke="#EF4444" stroke-width="1.8"/>
+  <path d="M 415.5 379.5 L 424.5 388.5 M 424.5 379.5 L 415.5 388.5" stroke="#FCA5A5" stroke-width="2" stroke-linecap="round"/>
+  <text x="420" y="364" text-anchor="middle" class="sans" font-size="10.5" font-weight="700" letter-spacing="0.06em" fill="#F87171">BLOCKED</text>
+  <text x="420" y="411" text-anchor="middle" class="sans" font-size="10" fill="#FCA5A5">Never mounted · No LAN</text>
+
+  <!-- BOTTOM ROW (y = 486 to 554) -->
+
+  <!-- Bottom Left: Modes Quick Legend -->
+  <rect x="24" y="486" width="320" height="68" rx="10" fill="#111827" stroke="#334155" stroke-width="1"/>
+  <text x="38" y="508" class="mono" font-size="11" font-weight="700" fill="#FBBF24">vm-dev</text>
+  <text x="98" y="508" class="sans" font-size="11" fill="#CBD5E1">Trusted repos · live edits · isolated OAuth</text>
+  <line x1="38" y1="520" x2="330" y2="520" stroke="#1E293B" stroke-width="1"/>
+  <text x="38" y="540" class="mono" font-size="11" font-weight="700" fill="#34D399">--strict</text>
+  <text x="98" y="540" class="sans" font-size="11" fill="#CBD5E1">Untrusted repos · 0 creds · screened .patch</text>
+
+  <!-- Connector 5: Guard to Public Internet -->
+  <line x1="696" y1="438" x2="696" y2="480" stroke="#38BDF8" stroke-width="2" marker-end="url(#arrowSky)"/>
+  <text x="710" y="473" class="sans" font-size="10.5" font-weight="600" fill="#7DD3FC">Outbound HTTPS allowed</text>
+
+  <!-- Bottom Right: Public Internet -->
+  <rect x="496" y="486" width="400" height="68" rx="10" fill="#0C2233" stroke="#38BDF8" stroke-width="1.25" stroke-opacity="0.7"/>
+  <g transform="translate(514, 510)" stroke="#38BDF8" stroke-width="1.5" fill="none">
+    <circle cx="10" cy="10" r="8.5"/>
+    <ellipse cx="10" cy="10" rx="3.8" ry="8.5"/>
+    <line x1="1.8" y1="10" x2="18.2" y2="10"/>
+  </g>
+  <text x="544" y="515" class="sans" font-size="13" font-weight="700" fill="#E0F2FE">Public Internet</text>
+  <text x="880" y="515" text-anchor="end" class="sans" font-size="10.5" fill="#7DD3FC">No brittle domain allowlists</text>
+  <text x="544" y="537" class="mono" font-size="10.5" fill="#BAE6FD">npm · PyPI · crates.io · Docker Hub · Agent APIs</text>
+
+  <!-- Footnote -->
+  <text x="896" y="569" text-anchor="end" class="sans" font-size="9.5" fill="#64748B">*Rosetta 2 (linux/amd64) enabled automatically when installed on host Mac</text>
+</svg>

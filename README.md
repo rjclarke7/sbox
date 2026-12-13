@@ -32,52 +32,7 @@ Running autonomous coding agents directly on your Mac means choosing between **e
 
 ### 🏗️ How It Works
 
-```mermaid
-flowchart TB
-  subgraph Host["🍎 Your Mac — Workflow & Sealed Bases"]
-    Dev["💻 Mac IDE & Terminal — sbox CLI · Shell Gateway"]
-    Bases["📦 Dual Sealed Bases — sbox-base (OAuth) · sbox-base-clean (0 creds)"]
-  end
-
-  subgraph VM["🐧 Per-Project Linux Sandbox — Apple VZ · Debian 13"]
-    Mount["📁 Single Workspace (virtiofs) — vm-dev: live RW · --strict: RO copy"]
-    Stack["🤖 Agents & Dev Stack — claude · agy · codex · Docker · mise · Playwright"]
-    Guard["🛡️ Isolation Guard — no ~ mount · hostLoopback: false · nftables"]
-  end
-
-  Internet(["🌐 Public Internet — npm · PyPI · Docker Hub · APIs"])
-  Secrets["🔒 Protected Mac Surface — ~/.ssh · ~/.aws · Keychain · ~ · localhost & LAN"]
-
-  Dev <-->|"Live RW or --strict .patch"| Mount
-  Dev -.->|"Opt-in: sbox forward"| Stack
-  Bases -->|"APFS CoW clone (~5–10s) · auth sync"| Stack
-  Mount <--> Stack
-  Stack --> Guard
-  Guard -->|"Allowed: Outbound HTTPS"| Internet
-  Guard x--x|"Blocked & never mounted"| Secrets
-
-  classDef host fill:#1e3a5f,stroke:#60a5fa,stroke-width:2px,color:#eff6ff
-  classDef base fill:#312e81,stroke:#818cf8,stroke-width:2px,color:#eef2ff
-  classDef mount fill:#78350f,stroke:#fbbf24,stroke-width:2px,color:#fffbeb
-  classDef vm fill:#064e3b,stroke:#34d399,stroke-width:2px,color:#ecfdf5
-  classDef guard fill:#1f2937,stroke:#9ca3af,stroke-width:2px,color:#f9fafb
-  classDef web fill:#0c4a6e,stroke:#38bdf8,stroke-width:2px,color:#f0f9ff
-  classDef secret fill:#7f1d1d,stroke:#ef4444,stroke-width:2px,color:#fef2f2
-
-  class Dev host
-  class Bases base
-  class Mount mount
-  class Stack vm
-  class Guard guard
-  class Internet web
-  class Secrets secret
-
-  style Host fill:none,stroke:#64748b,stroke-width:1.5px,stroke-dasharray:4 4
-  style VM fill:none,stroke:#10b981,stroke-width:1.5px,stroke-dasharray:4 4
-
-  linkStyle 5 stroke:#38bdf8,stroke-width:2px
-  linkStyle 6 stroke:#ef4444,stroke-width:2px,stroke-dasharray:5 5
-```
+![sbox architecture diagram](docs/architecture.svg)
 
 ---
 
