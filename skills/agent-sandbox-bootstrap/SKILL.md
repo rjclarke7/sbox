@@ -54,7 +54,7 @@ Skip any question the user already answered. Keep questions outcome-focused:
    - *(If opted into automatic terminal prompts)* Enables the padlock sandbox menu whenever you run your chosen agent(s) in a project folder (in sensitive paths like `~` or `/`, it asks before ever running on your Mac).
    - Builds your reusable base sandboxes hands-free (~2–4 minutes, one-time): a clean zero-credential base for `--strict` mode, and a working base for everyday `vm-dev` projects so future projects launch in ~5–10 seconds.
    - Inside the VM, each agent’s own inner permission prompts are turned off by default so agents can work freely without double-sandboxing friction (the Lima VM itself is the security boundary).
-   - Afterward, you’ll run **`sbox login`** once in your terminal to sign in and click through each agent’s first-run setup wizard once inside the base sandbox—so new `vm-dev` projects skip both login and setup wizards (`--strict` mode clones from the separate clean base and stays zero-credential by construction).
+   - Afterward, you’ll run **`sbox login`** once in your terminal to sign each agent in inside the base sandbox—so new `vm-dev` projects skip login (first-run onboarding prompts may still appear on first use; `sbox update` keeps existing sign-ins) (`--strict` mode clones from the separate clean base and stays zero-credential by construction).
    - Reversible anytime with **`sbox uninstall`** (prompts before removing tracked sandbox VMs, exported patches, CLI, and terminal prompts; leaves your installed skill and Lima’s image cache untouched).
 
 2. **After confirmation, run both steps directly from the skill (requesting host/network elevation as needed):**
@@ -66,14 +66,14 @@ Skip any question the user already answered. Keep questions outcome-focused:
 
 3. **Prompt the user for their one-time terminal sign-in & wrap up with a short cheat sheet:**
    - If `--no-shell-hook` was chosen and `~/.local/bin` is not on the user's `$PATH`, note that they can either add `export PATH="$HOME/.local/bin:$PATH"` to their shell profile or invoke `~/.local/bin/sbox` directly (so dotfiles stay untouched and a future Homebrew install won't collide).
-   - Tell the user to open a new terminal tab and run **`sbox login`** (or `~/.local/bin/sbox login` if not on `$PATH`) once: it launches each chosen agent inside `sbox-base` (temporarily opening localhost OAuth callback ports during login only) so they can sign in and finish its first-run setup wizard, then exit (`Ctrl-D` or `/exit`) to lock ports and re-seal `sbox-base`.
+   - Tell the user to open a new terminal tab and run **`sbox login`** (or `~/.local/bin/sbox login` if not on `$PATH`) once: it launches each chosen agent inside `sbox-base` (temporarily opening localhost OAuth callback ports during login only) using each agent's own sign-in command (`claude auth login`, `codex login`, `agy login --no-browser`), which exits when sign-in completes; ports are then locked and `sbox-base` re-sealed.
    - **Everyday commands:**
      - `claude` / `agy` / `codex` *(if terminal prompt enabled)* or `sbox claude` — Open inside the current project’s isolated sandbox (~5–10s first time, ~1s warm)
      - `sbox --strict [claude]` — Read-only host mount + zero-credential clean base (for untrusted repos)
      - `sbox forward 3000` — Preview a local dev server from the sandbox on your Mac browser (`Ctrl-C` to close)
      - `sbox --strict export-patch [--out <dir>]` — Export validated per-repo `.patch` files (commits, working-tree edits, and untracked files) into an output directory
      - `sbox list` / `sbox stop` / `sbox destroy` / `sbox forget` / `sbox --version`
-     - `sbox login` — Re-run base sandbox sign-in & first-run setup anytime
+     - `sbox login` — Re-run base sandbox sign-in anytime
      - `sbox uninstall` — Clean removal of tracked sandbox VMs, CLI, and terminal prompts (leaves this skill intact)
 
 ---
