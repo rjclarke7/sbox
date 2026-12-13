@@ -1,5 +1,7 @@
 <div align="center">
 
+> ⚠️ **Warning: this is basic and was thrown together quickly.** It is not audited, not production-hardened, and may break, change, or lose data without notice. Use it for experiments, and review the code before trusting it with anything that matters.
+
 # 🔒 `sbox`: Isolated Sandboxes for Coding Agents
 
 **Let autonomous coding agents run unencumbered, while keeping your Mac locked down.**
