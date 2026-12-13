@@ -21,8 +21,8 @@ Decoupled 3-layer evaluation harness for `skills/agent-sandbox-bootstrap/`.
 ./evals/run-evals.sh --layer 1 --strict
 
 # Layer 2 (scaffolded: --layer 2 exits 2 until live runner orchestration is implemented)
-./evals/run-evals.sh --layer 2 --dry-run
-./evals/run-evals.sh --layer 2 --self-test
+python3 ./evals/layer2-agentic/grade.py --self-test
+python3 ./evals/layer2-agentic/grade.py --repo-root . --out /tmp/l2-dryrun.json --dry-run
 ```
 
 ## Feedback-Loop Tuning Rules

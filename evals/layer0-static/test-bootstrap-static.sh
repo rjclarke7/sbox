@@ -152,6 +152,12 @@ for pattern in \
   '\blibsecret-1-0\b' \
   'Before=docker\.service' \
   'agent-sandbox-nft-apply\.sh' \
+  'oifname "lo" return' \
+  'oifname "docker0" return' \
+  'jump egress_guard' \
+  '"defaultMode": "auto"' \
+  'approvals_reviewer = "auto_review"' \
+  '"toolPermission": "always-proceed"' \
   '224\.0\.0\.0/4' \
   'ff00::/8' \
   '::ffff:0:0/96'; do
@@ -622,11 +628,18 @@ diff --git a/Makefile b/Makefile
 @@ -1 +1,2 @@
  all:
 +	echo hi
+diff --git a/.agents/skills/demo/SKILL.md b/.agents/skills/demo/SKILL.md
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/.agents/skills/demo/SKILL.md
+@@ -0,0 +1 @@
++# Demo
 EOF
 WARN_ERR="$TMP_ROOT/warn-err.log"
 if "$SBOX" validate-patch "$WARN_PATCH" >/dev/null 2>"$WARN_ERR" && \
-   grep -Fq "CLAUDE.md" "$WARN_ERR" && grep -Fq "Makefile" "$WARN_ERR"; then
-  pass "M2: validate-patch warns and lists host-steering files (CLAUDE.md, Makefile)"
+   grep -Fq "CLAUDE.md" "$WARN_ERR" && grep -Fq "Makefile" "$WARN_ERR" && grep -Fq ".agents/skills/demo/SKILL.md" "$WARN_ERR"; then
+  pass "M2: validate-patch warns and lists host-steering files (CLAUDE.md, Makefile, .agents/)"
 else
   fail "M2: validate-patch failed warn-and-list check"
 fi

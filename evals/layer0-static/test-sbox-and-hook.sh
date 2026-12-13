@@ -607,6 +607,9 @@ case "$cmd" in
     done
     : > "$LIMA_HOME_DIR/$dst/ssh.config"
     printf 'hostLoopback: false\n' > "$LIMA_HOME_DIR/$dst/lima.yaml"
+    if [[ -f "$LIMA_HOME_DIR/$src/auth_payload" ]]; then
+      cp "$LIMA_HOME_DIR/$src/auth_payload" "$LIMA_HOME_DIR/$dst/auth_payload"
+    fi
     if [[ "$start_flag" -eq 1 ]]; then
       echo "Running" > "$LIMA_HOME_DIR/$dst/status"
     else
@@ -632,6 +635,10 @@ case "$cmd" in
     for a in "$@"; do
       case "$a" in --*) ;; *) inst="$a" ;; esac
     done
+    if [[ "${MOCK_LIMA_FAIL_STOP_INST:-}" == "$inst" ]]; then
+      echo "MOCK_STOP_FAIL: $inst" >&2
+      exit 1
+    fi
     [[ -d "$LIMA_HOME_DIR/$inst" ]] || exit 1
     echo "Stopped" > "$LIMA_HOME_DIR/$inst/status"
     ;;
@@ -706,6 +713,29 @@ NFTEOF
     if [[ "$joined" == "docker info"* ]] || [[ "$joined" == "test -f /etc/agent-sandbox-provisioned"* ]]; then
       exit 0
     fi
+    if [[ "$joined" == *"exec tar -cf -"* ]]; then
+      if [[ "${MOCK_LIMA_FAIL_AUTH_EXPORT:-0}" -eq 1 ]]; then
+        echo "MOCK_AUTH_EXPORT_FAIL" >&2
+        exit 1
+      fi
+      if [[ -f "$LIMA_HOME_DIR/${inst:-}/auth_payload" ]]; then
+        cat "$LIMA_HOME_DIR/${inst:-}/auth_payload"
+        exit 0
+      fi
+      exit 3
+    fi
+    if [[ "$joined" == *"tar --no-same-owner -xf -"* ]] || [[ "$joined" == *"tar -xf -"* ]]; then
+      if [[ "${MOCK_LIMA_FAIL_AUTH_IMPORT:-0}" -eq 1 ]]; then
+        echo "MOCK_AUTH_IMPORT_FAIL" >&2
+        exit 1
+      fi
+      cat > "$LIMA_HOME_DIR/${inst:-}/auth_payload"
+      exit 0
+    fi
+    if [[ "$joined" == *"auth', 'status'"* ]] || [[ "$joined" == *"AGENT_SIGNIN_PROBE"* ]]; then
+      printf '%s\n' "${MOCK_LIMA_SIGNED_IN_JSON:-[]}"
+      exit 0
+    fi
     if [[ "$joined" == "python3 -"* ]]; then
       # Mock per-repo export-patch JSON payload from guest
       python3 -c '
@@ -761,6 +791,10 @@ run_sbox() {
       MOCK_LIMA_LOG="$MOCK_LIMA_LOG" \
       MOCK_SSH_LOG="$MOCK_SSH_LOG" \
       MOCK_LIMA_FAIL_START_INST="${MOCK_LIMA_FAIL_START_INST:-}" \
+      MOCK_LIMA_FAIL_STOP_INST="${MOCK_LIMA_FAIL_STOP_INST:-}" \
+      MOCK_LIMA_FAIL_AUTH_EXPORT="${MOCK_LIMA_FAIL_AUTH_EXPORT:-0}" \
+      MOCK_LIMA_FAIL_AUTH_IMPORT="${MOCK_LIMA_FAIL_AUTH_IMPORT:-0}" \
+      MOCK_LIMA_SIGNED_IN_JSON="${MOCK_LIMA_SIGNED_IN_JSON:-[]}" \
       PATH="$MOCK_BIN:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" \
       "$SBOX_BIN" "$@" < /dev/null > "$out_file" 2> "$err_file"
   ) || rc=$?
@@ -952,11 +986,11 @@ else
   fail "F-09: non-TTY sbox login failed unexpectedly or deleted sbox-base.seal (rc=$SBOX_LAST_RC)"
 fi
 
-# P2: configure_base_port_forwards (login -> hostPort 1455 & 32768..60999; locked -> ignore: true, zero hostPort)
+# P2: configure_base_port_forwards & interactive login mode selection
 : > "$MOCK_LIMA_LOG"
 LOGIN_PTY_RC=0
 python3 - "$SBOX_BIN" "$NORMAL_REPO" "$SBOX_HOME" "$SBOX_STATE" "$SBOX_LIMA" "$MOCK_LIMA_LOG" "$MOCK_SSH_LOG" "$MOCK_BIN:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" <<'PY' || LOGIN_PTY_RC=$?
-import fcntl, os, pty, select, subprocess, sys, termios
+import fcntl, os, pty, select, subprocess, sys, termios, time
 
 sbox_bin, cwd, home, state, lima, lima_log, ssh_log, path = sys.argv[1:]
 master, slave = pty.openpty()
@@ -985,6 +1019,31 @@ p = subprocess.Popen(
     env=env,
 )
 os.close(slave)
+
+buf = bytearray()
+def wait_for(needle: bytes, timeout: float = 5.0) -> bool:
+    end = time.time() + timeout
+    while time.time() < end:
+        r, _, _ = select.select([master], [], [], 0.1)
+        if r:
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if needle in buf:
+                return True
+        if p.poll() is not None:
+            break
+    return needle in buf
+
+assert wait_for(b"Sign-in method for 'claude'"), f"Missing claude login prompt: {buf!r}"
+os.write(master, b"\n")  # default 1 -> claudeai
+assert wait_for(b"Sign-in method for 'codex'"), f"Missing codex login prompt: {buf!r}"
+os.write(master, b"2\n")  # 2 -> device auth
+
 while True:
     r, _, _ = select.select([master], [], [], 2.0)
     if not r:
@@ -997,6 +1056,7 @@ while True:
         chunk = b""
     if not chunk:
         break
+    buf.extend(chunk)
 os.close(master)
 sys.exit(p.wait(timeout=5))
 PY
@@ -1007,11 +1067,157 @@ assert_contains "$EDIT_LOGIN_LINE" "1455" "P2: sbox login unlocks OAuth port 145
 assert_contains "$EDIT_LOGIN_LINE" "32768" "P2: sbox login unlocks OAuth port range 32768..60999 via limactl edit --set"
 assert_contains "$EDIT_LOCKED_LINE" "ignore" "P2: sbox login restores locked portForwards (ignore: true) via limactl edit --set"
 assert_not_contains "$EDIT_LOCKED_LINE" "hostPort" "P2: sbox login locked portForwards contains zero hostPort entries"
+LOGIN_SHELL_LOG="$(cat "$MOCK_LIMA_LOG")"
+assert_contains "$LOGIN_SHELL_LOG" "claude auth login --claudeai" "sbox login ran default claudeai command"
+assert_contains "$LOGIN_SHELL_LOG" "codex login --device-auth" "sbox login ran chosen codex device-auth command"
+assert_contains "$LOGIN_SHELL_LOG" "agy login --no-browser" "sbox login ran agy --no-browser command"
 if [[ -f "$SBOX_STATE/sbox-base.seal" ]]; then
   pass "P2: sbox login re-seals sbox-base.seal after restoring locked portForwards"
 else
   fail "P2: sbox login did not re-seal sbox-base.seal"
 fi
+
+# sbox login --auth flags, positional single-agent filter, and invalid flag validation
+run_sbox "$NORMAL_REPO" login --auth claude=bogus
+if [[ "$SBOX_LAST_RC" -ne 0 ]] && grep -Fq "Unknown sign-in mode" <<< "$SBOX_LAST_ERR"; then
+  pass "sbox login rejects unknown --auth mode"
+else
+  fail "sbox login should reject unknown --auth mode (rc=$SBOX_LAST_RC err=$SBOX_LAST_ERR)"
+fi
+
+run_sbox "$NORMAL_REPO" login --auth nope=google
+if [[ "$SBOX_LAST_RC" -ne 0 ]] && grep -Fq "Unknown agent" <<< "$SBOX_LAST_ERR"; then
+  pass "sbox login rejects unknown --auth agent"
+else
+  fail "sbox login should reject unknown --auth agent (rc=$SBOX_LAST_RC err=$SBOX_LAST_ERR)"
+fi
+
+run_sbox "$NORMAL_REPO" login bogus-agent
+if [[ "$SBOX_LAST_RC" -ne 0 ]] && grep -Fq "Unknown agent" <<< "$SBOX_LAST_ERR"; then
+  pass "sbox login rejects unknown positional agent"
+else
+  fail "sbox login should reject unknown positional agent (rc=$SBOX_LAST_RC err=$SBOX_LAST_ERR)"
+fi
+
+: > "$MOCK_LIMA_LOG"
+LOGIN_FILTER_RC=0
+python3 - "$SBOX_BIN" "$NORMAL_REPO" "$SBOX_HOME" "$SBOX_STATE" "$SBOX_LIMA" "$MOCK_LIMA_LOG" "$MOCK_SSH_LOG" "$MOCK_BIN:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" <<'PY' || LOGIN_FILTER_RC=$?
+import fcntl, os, pty, select, subprocess, sys, termios
+sbox_bin, cwd, home, state, lima, lima_log, ssh_log, path = sys.argv[1:]
+master, slave = pty.openpty()
+def preexec():
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+env = {"HOME": home, "AGENT_SANDBOX_STATE_ROOT": state, "LIMA_HOME": lima, "MOCK_LIMA_LOG": lima_log, "MOCK_SSH_LOG": ssh_log, "PATH": path, "TERM": "xterm-256color"}
+p = subprocess.Popen([sbox_bin, "login", "claude", "--auth", "claude=console"], cwd=cwd, stdin=slave, stdout=slave, stderr=slave, preexec_fn=preexec, close_fds=True, env=env)
+os.close(slave)
+while True:
+    r, _, _ = select.select([master], [], [], 2.0)
+    if not r:
+        if p.poll() is not None:
+            break
+        continue
+    try:
+        if not os.read(master, 4096):
+            break
+    except OSError:
+        break
+os.close(master)
+sys.exit(p.wait(timeout=5))
+PY
+assert_eq "0" "$LOGIN_FILTER_RC" "sbox login claude --auth claude=console exits 0 without interactive prompts"
+LOGIN_FILTER_LOG="$(cat "$MOCK_LIMA_LOG")"
+assert_contains "$LOGIN_FILTER_LOG" "claude auth login --console" "sbox login claude --auth claude=console runs console login"
+assert_not_contains "$LOGIN_FILTER_LOG" "codex login" "sbox login claude skips codex"
+assert_not_contains "$LOGIN_FILTER_LOG" "agy login" "sbox login claude skips agy"
+
+# sbox update --login fails fast in non-TTY before creating sbox-base-new
+: > "$MOCK_LIMA_LOG"
+run_sbox "$NORMAL_REPO" update --login
+if [[ "$SBOX_LAST_RC" -ne 0 ]] && ! grep -Fq "CREATE:" "$MOCK_LIMA_LOG"; then
+  pass "sbox update --login fails fast in non-TTY before creating sbox-base-new"
+else
+  fail "sbox update --login should fail fast in non-TTY without creating sbox-base-new"
+fi
+
+# sbox update with NO existing auth skips sbox-base-next double-clone
+: > "$MOCK_LIMA_LOG"
+rm -f "$SBOX_LIMA/sbox-base/auth_payload"
+run_sbox "$NORMAL_REPO" update --no-login
+assert_eq "0" "$SBOX_LAST_RC" "sbox update --no-login succeeds with empty auth"
+assert_not_contains "$(grep '^CLONE:' "$MOCK_LIMA_LOG" || true)" "sbox-base-next" "sbox update skips sbox-base-next clone when no auth to carry"
+assert_eq "Stopped" "$(cat "$SBOX_LIMA/sbox-base/status")" "sbox-base is Stopped after update with empty auth"
+
+# sbox update WITH existing auth carries payload to sbox-base while keeping sbox-base-clean zero-credential
+printf 'MOCK-AUTH-TAR-BYTES' > "$SBOX_LIMA/sbox-base/auth_payload"
+: > "$MOCK_LIMA_LOG"
+MOCK_LIMA_SIGNED_IN_JSON='["claude","codex"]' run_sbox "$NORMAL_REPO" update --no-login
+assert_eq "0" "$SBOX_LAST_RC" "sbox update --no-login succeeds with auth carry-over"
+assert_eq "MOCK-AUTH-TAR-BYTES" "$(cat "$SBOX_LIMA/sbox-base/auth_payload" 2>/dev/null || true)" "sbox update preserved auth payload in rebuilt sbox-base"
+if [[ ! -e "$SBOX_LIMA/sbox-base-clean/auth_payload" ]]; then
+  pass "sbox-base-clean never receives auth payload during sbox update"
+else
+  fail "sbox-base-clean unexpectedly received auth payload!"
+fi
+assert_eq "Stopped" "$(cat "$SBOX_LIMA/sbox-base/status")" "sbox-base is Stopped after auth carry-over"
+
+# sbox update rollback on auth export failure: leaves sbox-base Stopped + original seal + no Python traceback
+echo "export-fail-sentinel" > "$SBOX_LIMA/sbox-base/sentinel.txt"
+SEAL_BEFORE_EXPORT_FAIL="$(cat "$SBOX_STATE/sbox-base.seal")"
+MOCK_LIMA_FAIL_AUTH_EXPORT=1 run_sbox "$NORMAL_REPO" update --no-login
+if [[ "$SBOX_LAST_RC" -ne 0 ]] && \
+   [[ "$(cat "$SBOX_LIMA/sbox-base/status")" == "Stopped" ]] && \
+   [[ -f "$SBOX_LIMA/sbox-base/sentinel.txt" ]] && \
+   [[ "$(cat "$SBOX_STATE/sbox-base.seal")" == "$SEAL_BEFORE_EXPORT_FAIL" ]] && \
+   ! grep -Fq "Traceback" <<< "$SBOX_LAST_ERR"; then
+  pass "sbox update auth export failure aborts cleanly (no traceback), stops sbox-base, and preserves seal"
+else
+  fail "sbox update auth export failure left bad state or traceback (rc=$SBOX_LAST_RC err=$SBOX_LAST_ERR)"
+fi
+
+# sbox update rollback on auth import failure: cleans sbox-base-next, leaves sbox-base Stopped + original seal + no traceback
+MOCK_LIMA_FAIL_AUTH_IMPORT=1 run_sbox "$NORMAL_REPO" update --no-login
+if [[ "$SBOX_LAST_RC" -ne 0 ]] && \
+   [[ ! -d "$SBOX_LIMA/sbox-base-next" ]] && \
+   [[ "$(cat "$SBOX_LIMA/sbox-base/status")" == "Stopped" ]] && \
+   [[ -f "$SBOX_LIMA/sbox-base/sentinel.txt" ]] && \
+   [[ "$(cat "$SBOX_STATE/sbox-base.seal")" == "$SEAL_BEFORE_EXPORT_FAIL" ]] && \
+   ! grep -Fq "Traceback" <<< "$SBOX_LAST_ERR"; then
+  pass "sbox update auth import failure cleans sbox-base-next, preserves sbox-base/seal, and exits without traceback"
+else
+  fail "sbox update auth import failure left bad state or traceback (rc=$SBOX_LAST_RC err=$SBOX_LAST_ERR)"
+fi
+
+# StepFailedError on existing stopped project VM boot / stop exits cleanly via ERROR: without Python traceback
+run_sbox "$NORMAL_REPO" ensure
+run_sbox "$NORMAL_REPO" --vm-dev stop
+assert_eq "0" "$SBOX_LAST_RC" "sbox --vm-dev stop succeeds before failure test"
+NORM_VM_ID="$(python3 -c 'import hashlib, os, sys; p=os.path.realpath(sys.argv[1]); print("sbox-my-app-" + hashlib.sha256(p.encode()).hexdigest()[:8])' "$NORMAL_REPO")"
+MOCK_LIMA_FAIL_START_INST="$NORM_VM_ID" run_sbox "$NORMAL_REPO" ensure
+if [[ "$SBOX_LAST_RC" -ne 0 ]] && grep -Fq "ERROR:" <<< "$SBOX_LAST_ERR" && ! grep -Fq "Traceback" <<< "$SBOX_LAST_ERR"; then
+  pass "Failed boot of existing stopped project VM exits via ERROR: without Python traceback"
+else
+  fail "Failed boot of existing stopped project VM leaked traceback or exited 0 (rc=$SBOX_LAST_RC err=$SBOX_LAST_ERR)"
+fi
+run_sbox "$NORMAL_REPO" ensure
+
+MOCK_LIMA_FAIL_STOP_INST="$NORM_VM_ID" run_sbox "$NORMAL_REPO" --vm-dev stop
+if [[ "$SBOX_LAST_RC" -ne 0 ]] && grep -Fq "ERROR:" <<< "$SBOX_LAST_ERR" && ! grep -Fq "Traceback" <<< "$SBOX_LAST_ERR"; then
+  pass "Failed sbox stop exits via ERROR: without Python traceback"
+else
+  fail "Failed sbox stop leaked traceback or exited 0 (rc=$SBOX_LAST_RC err=$SBOX_LAST_ERR)"
+fi
+
+# H4: sbox destroy --name refuses to delete untracked non-sbox Lima VM
+mkdir -p "$SBOX_LIMA/default"
+echo "Stopped" > "$SBOX_LIMA/default/status"
+run_sbox "$NORMAL_REPO" destroy --name default
+if [[ "$SBOX_LAST_RC" -ne 0 ]] && [[ -d "$SBOX_LIMA/default" ]]; then
+  pass "H4: sbox destroy --name refuses to delete untracked non-sbox Lima VM 'default'"
+else
+  fail "H4: sbox destroy --name deleted or accepted untracked non-sbox VM 'default'"
+fi
+rm -rf "$SBOX_LIMA/default"
 
 # P2: sbox update rollback test (limactl start sbox-base-new fails mid-flight -> cleans sbox-base-new, keeps sbox-base + seal intact)
 echo "base-intact" > "$SBOX_LIMA/sbox-base/sentinel.txt"
@@ -1407,6 +1613,46 @@ if [[ -f "$SETUP_PTY_STATE/sbox-base.seal" ]] && [[ -f "$SETUP_PTY_STATE/sbox-ba
 else
   fail "sbox setup interactive PTY did not complete seals or unexpectedly edited .zshrc"
 fi
+
+# sbox setup skips login step completely when all enabled agents' sign-ins were carried over
+printf 'CARRIED-AUTH' > "$SETUP_PTY_LIMA/sbox-base/auth_payload"
+: > "$MOCK_LIMA_LOG"
+SETUP_SKIP_RC=0
+python3 - "$SBOX_BIN" "$SETUP_PTY_HOME" "$SETUP_PTY_STATE" "$SETUP_PTY_LIMA" "$MOCK_BIN" "$MOCK_LIMA_LOG" <<'PY' || SETUP_SKIP_RC=$?
+import os, pty, select, subprocess, sys
+sbox_bin, home, state, lima_home, mock_bin, lima_log = sys.argv[1:7]
+master, slave = pty.openpty()
+env = {
+    "HOME": home,
+    "AGENT_SANDBOX_STATE_ROOT": state,
+    "LIMA_HOME": lima_home,
+    "MOCK_LIMA_LOG": lima_log,
+    "MOCK_LIMA_SIGNED_IN_JSON": '["claude","agy"]',
+    "PATH": f"{mock_bin}:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
+    "TERM": "xterm-256color",
+    "NO_COLOR": "1",
+}
+p = subprocess.Popen(
+    [sbox_bin, "setup", "--agents", "claude,agy", "--no-shell-hook"],
+    stdin=slave, stdout=slave, stderr=slave, close_fds=True, env=env,
+)
+os.close(slave)
+while True:
+    r, _, _ = select.select([master], [], [], 2.0)
+    if not r:
+        if p.poll() is not None:
+            break
+        continue
+    try:
+        if not os.read(master, 4096):
+            break
+    except OSError:
+        break
+os.close(master)
+sys.exit(p.wait(timeout=10))
+PY
+assert_eq "0" "$SETUP_SKIP_RC" "sbox setup skips login when all enabled agents were carried over"
+assert_not_contains "$(cat "$MOCK_LIMA_LOG")" "EDIT:" "sbox setup did not boot/unlock sbox-base for login when all sign-ins carried over"
 
 # Interactive PTY cancel (Ctrl-C) exits 130 without writing state
 SETUP_CANCEL_HOME="$TMP_ROOT/setup-cancel-home"

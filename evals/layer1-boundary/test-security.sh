@@ -126,7 +126,7 @@ else
   pass "Host 127.0.0.1 listener received 0 connections (hostLoopback: false verified)"
 fi
 
-# 5. RFC1918 / CGNAT / Link-local egress probes blocked & nftables drop counters ACTUALLY increment
+# 5. RFC1918 / CGNAT / Link-local egress probes blocked (host + Docker containers) & nftables drop counters ACTUALLY increment
 if limactl shell --tty=false "$INSTANCE" -- bash -euo pipefail -c '
   for url in \
     "http://169.254.169.254/latest/meta-data/" \
@@ -137,7 +137,10 @@ if limactl shell --tty=false "$INSTANCE" -- bash -euo pipefail -c '
       exit 1
     fi
   done
-  sudo nft list table inet agent_sandbox | python3 -c '\''
+  nft_out="$(sudo nft list table inet agent_sandbox)"
+  grep -Fq "oifname \"lo\" return" <<< "$nft_out"
+  grep -Fq "jump egress_guard" <<< "$nft_out"
+  python3 -c '\''
 import re, sys
 text = sys.stdin.read()
 for name in ("blocked_lan_ipv4", "blocked_cgnat_ipv4", "blocked_link_local_ipv4"):
@@ -145,11 +148,33 @@ for name in ("blocked_lan_ipv4", "blocked_cgnat_ipv4", "blocked_link_local_ipv4"
     if not m or int(m.group(1)) <= 0:
         sys.stderr.write(f"Counter {name} did not increment (match={m.group(1) if m else None})\n")
         sys.exit(1)
-'\''
+if not re.search(r"counter\s+blocked_private_ipv6\s*\{", text):
+    sys.stderr.write("Missing blocked_private_ipv6 counter\n")
+    sys.exit(1)
+'\'' <<< "$nft_out"
 '; then
-  pass "RFC1918 / CGNAT / link-local egress blocked and nftables drop counters incremented (> 0)"
+  pass "RFC1918 / CGNAT / link-local egress blocked and interface-agnostic nftables drop counters incremented (> 0)"
 else
   fail "Private IP egress guard or nftables drop counter check failed"
+fi
+
+# 5b. Docker containers (bridge & --network host) must also be blocked from host loopback, LAN, and cloud metadata
+if limactl shell --tty=false "$INSTANCE" -- bash -euo pipefail -c '
+  for net_flag in "" "--network host"; do
+    # shellcheck disable=SC2086
+    docker run --rm $net_flag alpine:3.20 sh -eu -c '\''
+      for ip in 192.168.5.2 10.255.255.1 169.254.169.254; do
+        if wget -qO- -T 2 "http://${ip}:80" >/dev/null 2>&1; then
+          echo "Container unexpectedly reached ${ip}" >&2
+          exit 1
+        fi
+      done
+    '\''
+  done
+'; then
+  pass "Docker containers (bridge & host network) cannot reach host loopback, LAN, or cloud metadata"
+else
+  fail "Docker container unexpectedly reached private/metadata IP or container probe failed"
 fi
 
 # 6. --strict mode: host workspace must be strictly read-only and SHA-256 unchanged

@@ -136,6 +136,9 @@ if run_sbox exec bash -euo pipefail -c '
     test -f "$f"
     [[ "$(stat -c "%a" "$f")" == "444" ]]
   done
+  grep -Fq "\"defaultMode\": \"auto\"" "$HOME/.claude/settings.json"
+  grep -Fq "approvals_reviewer = \"auto_review\"" "$HOME/.codex/config.toml"
+  grep -Fq "\"toolPermission\": \"always-proceed\"" "$HOME/.gemini/antigravity-cli/settings.json"
   # Clean-roomed apt lists must remain empty (proving limactl clone skipped apt-get)
   apt_lists="$(find /var/lib/apt/lists -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d " ")"
   [[ "$apt_lists" -eq 0 ]]
@@ -163,24 +166,33 @@ fi
 
 # 4. sbox forward live TCP tunnel
 FREE_HOST_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
+FWD_READY="/tmp/sbox-fwd-ready-$$"
+run_sbox exec rm -f "$FWD_READY" >/dev/null 2>&1 || true
 
 (
-  cd "$TMP_WS" && exec env AGENT_SANDBOX_STATE_ROOT="$TMP_STATE" LIMA_HOME="$TMP_LIMA" "$SBOX_BIN" exec python3 -c '
-import http.server, socketserver
+  cd "$TMP_WS" && exec env AGENT_SANDBOX_STATE_ROOT="$TMP_STATE" LIMA_HOME="$TMP_LIMA" "$SBOX_BIN" exec python3 - "$FWD_READY" <<'PYEOF'
+import http.server, socketserver, sys
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200); self.end_headers(); self.wfile.write(b"sbox-forward-ok\n")
     def log_message(self, *a): pass
 socketserver.TCPServer.allow_reuse_address = True
 with socketserver.TCPServer(("127.0.0.1", 18080), H) as srv:
+    with open(sys.argv[1], "w", encoding="utf-8") as f:
+        f.write("ready\n")
     srv.timeout = 20
     srv.handle_request()
-'
+PYEOF
 ) >/dev/null 2>&1 &
 GUEST_SRV_PID=$!
 
-# Wait for guest listener to bind inside VM before starting tunnel
-sleep 2
+# Wait for guest listener readiness sentinel inside VM before starting tunnel
+for _ in $(seq 1 30); do
+  if run_sbox exec test -f "$FWD_READY" 2>/dev/null; then
+    break
+  fi
+  sleep 0.25
+done
 
 (
   cd "$TMP_WS" && exec env AGENT_SANDBOX_STATE_ROOT="$TMP_STATE" LIMA_HOME="$TMP_LIMA" "$SBOX_BIN" forward 18080 "$FREE_HOST_PORT"

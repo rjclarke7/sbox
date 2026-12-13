@@ -53,7 +53,7 @@ Skip any question the user already answered. Keep questions outcome-focused:
    - Installs the `sbox` command configured for your chosen agent(s) (leaves your installed skills untouched).
    - *(If opted into automatic terminal prompts)* Enables the padlock sandbox menu whenever you run your chosen agent(s) in a project folder (in sensitive paths like `~` or `/`, it asks before ever running on your Mac).
    - Builds your reusable base sandboxes hands-free (~2–4 minutes, one-time): a clean zero-credential base for `--strict` mode, and a working base for everyday `vm-dev` projects so future projects launch in ~5–10 seconds.
-   - Inside the VM, each agent’s own inner permission prompts are turned off by default so agents can work freely without double-sandboxing friction (the Lima VM itself is the security boundary).
+   - Inside the VM, each agent’s inner sandbox is relaxed to streamlined defaults (Claude `auto`, Codex `auto_review`, Antigravity `always-proceed`) so agents can work freely without double-sandboxing friction (the Lima VM itself is the primary isolation boundary).
    - Afterward, you’ll run **`sbox login`** once in your terminal to sign each agent in inside the base sandbox—so new `vm-dev` projects skip login (first-run onboarding prompts may still appear on first use; `sbox update` keeps existing sign-ins) (`--strict` mode clones from the separate clean base and stays zero-credential by construction).
    - Reversible anytime with **`sbox uninstall`** (prompts before removing tracked sandbox VMs, exported patches, CLI, and terminal prompts; leaves your installed skill and Lima’s image cache untouched).
 
@@ -73,7 +73,7 @@ Skip any question the user already answered. Keep questions outcome-focused:
      - `sbox forward 3000` — Preview a local dev server from the sandbox on your Mac browser (`Ctrl-C` to close)
      - `sbox --strict export-patch [--out <dir>]` — Export validated per-repo `.patch` files (commits, working-tree edits, and untracked files) into an output directory
      - `sbox list` / `sbox stop` / `sbox destroy` / `sbox forget` / `sbox --version`
-     - `sbox login [--auth <agent>=<mode>]` — Re-run base sandbox sign-in anytime (e.g. switch an agent between subscription and API billing)
+     - `sbox login [agent...] [--auth <agent>=<mode>]` — Re-run base sandbox sign-in anytime for all or specific agents (e.g. switch an agent between subscription and API billing)
      - `sbox uninstall` — Clean removal of tracked sandbox VMs, CLI, and terminal prompts (leaves this skill intact)
 
 ---

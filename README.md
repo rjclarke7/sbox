@@ -1,6 +1,7 @@
-<div align="center">
+> [!WARNING]
+> **This is basic and was thrown together quickly.** It is not audited, not production-hardened, and may break, change, or lose data without notice. Use it for experiments, and review the code before trusting it with anything that matters.
 
-> ⚠️ **Warning: this is basic and was thrown together quickly.** It is not audited, not production-hardened, and may break, change, or lose data without notice. Use it for experiments, and review the code before trusting it with anything that matters.
+<div align="center">
 
 # 🔒 `sbox`: Isolated Sandboxes for Coding Agents
 
@@ -22,7 +23,7 @@
 
 Running autonomous coding agents directly on your Mac means choosing between **endless permission prompts** or **exposing your home folder, SSH keys, cloud credentials, and local network**. `sbox` removes that trade-off:
 
-- ⚡ **Unencumbered speed, real isolation:** Agents get a full Linux sandbox with private Docker, language runtimes, headless browser dependencies, and build tools. Inner permission prompts are disabled because the VM itself is the security boundary.
+- ⚡ **Unencumbered speed, real isolation:** Agents get a full Linux sandbox with private Docker, language runtimes, headless browser dependencies, and build tools. Inner agent sandboxes are relaxed to streamlined defaults (Claude `auto`, Codex `auto_review`, Antigravity `always-proceed`) because the VM itself is the primary isolation boundary.
 - 🚀 **5–10 second project startup:** Build your reusable base sandbox once (~2–4 min). Every new project then spins up its own clean sandbox in seconds and resumes in ~1s when warm.
 - 💻 **Keep your Mac IDE workflow:** In standard mode, edits sync live with your project folder so you can review diffs, browse files, and use your favorite editor on macOS as usual.
 - 🛡️ **Zero-trust `--strict` mode for untrusted repos:** Clones from a separate zero-credential base with a **read-only** host mount, then exports screened per-repo `.patch` files for you to review before applying.
@@ -170,7 +171,7 @@ Enable the shell hook during install and just keep typing `claude`, `agy`, or `c
 | `sbox stop` / `sbox destroy` | Stop or permanently delete this project's sandbox |
 | `sbox forget` | Clear saved terminal prompt preferences for the current folder/project |
 | `sbox setup` | All-in-one interactive setup (multiselect agents, optional shell prompt, build base VMs, and sign in) |
-| `sbox update` / `sbox login` | Rebuild base sandboxes or refresh your saved agent logins individually |
+| `sbox update` / `sbox login [agent]` | Rebuild base sandboxes (preserving existing logins) or refresh saved agent logins individually |
 | `sbox uninstall` | Cleanly remove tracked sandboxes, CLI, local state, and shell prompt snippets |
 
 <details>
@@ -192,15 +193,17 @@ Instead of fragile outbound domain allowlists that constantly break `npm`, `pip`
 | Security Boundary | Standard Mode (`vm-dev`) | Strict Mode (`--strict`) |
 | :--- | :---: | :---: |
 | **Host `~`, Keychain, `~/.ssh`, `~/.aws`, other projects** | 🚫 Completely absent | 🚫 Completely absent |
-| **Host localhost & local network (LAN / VPN / cloud metadata)** | 🚫 Blocked | 🚫 Blocked |
+| **Host localhost (`127.0.0.1` / `host.lima.internal`)** | 🚫 Blocked *(host-enforced via `hostLoopback: false`)* | 🚫 Blocked *(host-enforced via `hostLoopback: false`)* |
+| **Local network (LAN / VPN / cloud metadata)** | 🛡️ Blocked by guest `nftables` *(soft guard; removable by guest root)* | 🛡️ Blocked by guest `nftables` *(soft guard; removable by guest root)* |
 | **Automatic port forwarding to your Mac** | 🚫 Blocked *(opt-in `sbox forward`)* | 🚫 Blocked *(requires `--allow-strict`)* |
 | **Agent login tokens inside sandbox** | 🔑 Isolated OAuth session *(from `sbox login`)* | 🚫 **Zero credentials** *(separate clean base)* |
-| **Project workspace access** | ✏️ Read-write *(live in Mac IDE)* | 🔒 **Read-only** *(edits stay in isolated copy)* |
+| **Project workspace access** | ✏️ Read-write *(live in Mac IDE; agent can modify host-side git hooks/config)* | 🔒 **Read-only** *(edits stay in isolated copy)* |
 | **Bringing changes back to Mac** | 🔄 Live in workspace | 📋 Screened per-repo `.patch` export |
 
 > [!NOTE]
 > **Honest Limitations:**
-> - **Standard mode (`vm-dev`)** is built for trusted everyday projects: your agent's revocable OAuth session lives inside the VM and workspace edits sync directly to your Mac. Review diffs before running host tools, and use **`--strict`** for untrusted repositories.
+> - **Guest root & soft `nftables`:** Inside the VM, the guest user has passwordless `sudo` and rootful Docker for unencumbered dev. Host loopback (`hostLoopback: false`), missing host secrets, and `--strict` read-only mounts are enforced on the macOS host; LAN/RFC1918/metadata filtering is guest-side `nftables` defense-in-depth and can be flushed by guest root.
+> - **Standard mode (`vm-dev`)** is built for trusted everyday projects: your agent's revocable OAuth session lives inside the VM and workspace edits sync directly to your Mac. Review diffs before running host tools (e.g. `git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c diff.external= status`), and use **`--strict`** for untrusted repositories.
 > - **Escalation Contract:** Every sandbox instructs agents to stop and ask you for high-level host actions (like `git push` or cloning a private repo) instead of attempting workarounds.
 > - For the complete threat model (including IDE Remote-SSH caveats, host DNS behavior, and patch screening details), read [threat-model.md](skills/agent-sandbox-bootstrap/references/threat-model.md) and [escalation-contract.md](skills/agent-sandbox-bootstrap/references/escalation-contract.md).
 
