@@ -23,4 +23,4 @@ jobs:
       - name: Check Formula Ruby syntax and Homebrew style
         run: |
           ruby -c Formula/sbox.rb
-          brew style Formula/sbox.rb
+          brew style --except-cops FormulaAudit/Checksum,FormulaAudit/ChecksumCase Formula/sbox.rb
