@@ -298,14 +298,15 @@ provision:
         cat <<'EOF' > "$HOME/.claude/settings.json"
       {
         "permissions": {
-          "defaultMode": "bypassPermissions"
+          "defaultMode": "auto"
         }
       }
       EOF
       fi
       if [[ ! -f "$HOME/.codex/config.toml" ]]; then
         cat <<'EOF' > "$HOME/.codex/config.toml"
-      approval_policy = "never"
+      approval_policy = "on-request"
+      approvals_reviewer = "auto_review"
       sandbox_mode = "danger-full-access"
       EOF
       fi
