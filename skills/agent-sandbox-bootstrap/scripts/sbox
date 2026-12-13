@@ -6,6 +6,7 @@ import base64
 import datetime
 import glob
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -3054,7 +3055,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Dict, List, Optional, Sequence
+from typing import List, Optional, Sequence, Set
 
 DEFAULT_STRICT = __DEFAULT_STRICT__
 DEFAULT_CPUS = __DEFAULT_CPUS__
@@ -3067,138 +3068,22 @@ MIN_LIMA_VERSION = __MIN_LIMA_REPR__
 LIMA_YAML_CONTENT = __LIMA_YAML_REPR__
 CONTRACT_MD_CONTENT = __CONTRACT_MD_REPR__
 
-NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}\\Z")
-BASE_NAMES = ("sbox-base", "sbox-base-clean", "sbox-base-new", "sbox-base-next")
-SENSITIVE_EXACT_PATHS = frozenset({
-    "/", "/volumes", "/opt", "/private", "/var", "/private/var", "/tmp", "/private/tmp",
-})
-SENSITIVE_PREFIX_PATHS = (
-    "/system", "/library", "/applications", "/usr", "/bin", "/sbin", "/etc",
-    "/private/etc", "/var/db", "/private/var/db", "/var/root", "/private/var/root",
-)
-SENSITIVE_HOME_DOTDIRS = (
-    ".ssh", ".aws", ".gnupg", ".config", ".lima", ".local", ".claude", ".codex",
-    ".gemini", ".kube", ".docker", ".gcloud", ".azure", ".terraform.d",
-    ".password-store", ".1password", ".orbstack", ".colima",
-)
+NAME_RE = re.compile(__NAME_RE_PATTERN_REPR__)
+BASE_NAMES = __BASE_NAMES_REPR__
+SENSITIVE_EXACT_PATHS = frozenset(__SENSITIVE_EXACT_PATHS_REPR__)
+SENSITIVE_PREFIX_PATHS = __SENSITIVE_PREFIX_PATHS_REPR__
+SENSITIVE_HOME_DOTDIRS = __SENSITIVE_HOME_DOTDIRS_REPR__
 
 STRICT_STAGE_GUEST_SH = __STRICT_STAGE_SH_REPR__
 CONTRACT_INJECT_SH = __CONTRACT_INJECT_SH_REPR__
 
 
-def die(msg: str) -> None:
+def die(msg: str, code: int = 1) -> None:
     sys.stderr.write(f"ERROR: {msg}\\n")
-    sys.exit(1)
+    sys.exit(code)
 
 
-def canonicalize_dir(target: str) -> str:
-    if "\\n" in target or "\\r" in target or "\\x00" in target:
-        die("Workspace path must not contain newlines")
-    if not os.path.exists(target):
-        die(f"Directory does not exist: {target}")
-    if not os.path.isdir(target):
-        die(f"Path is not a directory: {target}")
-    p = os.path.realpath(target)
-    if sys.platform == "darwin":
-        try:
-            import fcntl
-
-            fd = os.open(p, os.O_RDONLY)
-            try:
-                buf = fcntl.fcntl(fd, 50, b"\\x00" * 4096)
-                resolved = buf.split(b"\\x00", 1)[0].decode("utf-8", "surrogateescape")
-                if resolved:
-                    p = resolved
-            finally:
-                os.close(fd)
-        except Exception:
-            pass
-    return p
-
-
-def _matches_prefix(low_path: str, prefix: str) -> bool:
-    return low_path == prefix or low_path.startswith(prefix + "/")
-
-
-def validate_workspace(ws_real: str) -> None:
-    if ":" in ws_real or "," in ws_real:
-        die(f"Workspace path must not contain ':' or ',': {ws_real}")
-    home_real = canonicalize_dir(os.path.expanduser("~"))
-    ws_low = ws_real.lower()
-    home_low = home_real.lower()
-    if ws_low in SENSITIVE_EXACT_PATHS or any(_matches_prefix(ws_low, p) for p in SENSITIVE_PREFIX_PATHS):
-        die(f"Refusing to mount sensitive system path: {ws_real}")
-    if ws_low == home_low:
-        die(f"Refusing to mount HOME directory directly: {ws_real}")
-    if home_low.startswith(ws_low + "/"):
-        die(f"Refusing to mount ancestor of HOME directory: {ws_real}")
-    if _matches_prefix(ws_low, f"{home_low}/library"):
-        die(f"Refusing to mount sensitive user Library directory: {ws_real}")
-    for sens in SENSITIVE_HOME_DOTDIRS:
-        if _matches_prefix(ws_low, f"{home_low}/{sens}"):
-            die(f"Refusing to mount sensitive credential/config directory: {ws_real}")
-
-
-def validate_name(name: str) -> None:
-    if not NAME_RE.fullmatch(name):
-        die(f"Invalid instance name '{name}' (must match ^[a-z0-9][a-z0-9-]{{0,31}}$)")
-
-
-def guard_not_base(inst: str) -> None:
-    if not inst or inst in BASE_NAMES:
-        die(f"Internal guard: refusing operation on '{inst}'")
-
-
-def validate_unique_basenames(workspaces: Sequence[str]) -> None:
-    seen = set()
-    for ws in workspaces:
-        base = os.path.basename(ws)
-        if base in seen:
-            die(f"Duplicate workspace basename '{base}' in --strict mode")
-        seen.add(base)
-
-
-def compute_instance_name(primary: str, strict: bool) -> str:
-    base = os.path.basename(primary)
-    slug = re.sub(r"[^a-z0-9]+", "-", base.lower()).strip("-")[:14].rstrip("-") or "proj"
-    hash8 = hashlib.sha256(primary.encode("utf-8")).hexdigest()[:8]
-    name = f"sbox-{slug}-{hash8}-s" if strict else f"sbox-{slug}-{hash8}"
-    guard_not_base(name)
-    return name
-
-
-def check_lima_version() -> None:
-    if not shutil.which("limactl"):
-        die(f"limactl not found. Install Lima >= {MIN_LIMA_VERSION} via: brew install lima")
-    r = subprocess.run(["limactl", "--version"], capture_output=True, text=True)
-    raw = (r.stdout or r.stderr or "").strip()
-    m = re.search(r"([0-9]+\\.[0-9]+\\.[0-9]+)", raw)
-    if not m:
-        die(f"Unable to parse limactl version from: {raw}")
-    ver = m.group(1)
-    if tuple(int(x) for x in ver.split(".")) < tuple(int(x) for x in MIN_LIMA_VERSION.split(".")):
-        die(f"Lima >= {MIN_LIMA_VERSION} required (found {ver}). Run: brew upgrade lima")
-
-
-def write_atomic(path: str, content: str, mode: int) -> None:
-    parent = os.path.dirname(path) or "."
-    os.makedirs(parent, exist_ok=True)
-    old_umask = os.umask(0o077)
-    try:
-        fd, tmp_path = tempfile.mkstemp(prefix=f".{os.path.basename(path)}.", dir=parent)
-    finally:
-        os.umask(old_umask)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as f:
-            f.write(content)
-        os.chmod(tmp_path, mode)
-        os.replace(tmp_path, path)
-    except Exception:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
+__SHARED_HELPERS__
 
 
 def usage() -> None:
@@ -3279,7 +3164,7 @@ def main() -> None:
         validate_unique_basenames(resolved_workspaces)
 
     if not instance_name:
-        instance_name = compute_instance_name(resolved_workspaces[0], strict)
+        instance_name = compute_instance_name(resolved_workspaces[0], "strict" if strict else "vm-dev")
     validate_name(instance_name)
     guard_not_base(instance_name)
 
@@ -3293,27 +3178,13 @@ def main() -> None:
     os.chmod(state_dir, 0o700)
 
     lima_config = os.path.join(state_dir, "lima.yaml")
-    write_atomic(lima_config, LIMA_YAML_CONTENT, 0o600)
+    write_atomic(lima_config, LIMA_YAML_CONTENT, mode=0o600, dir_mode=0o700)
 
     mount_args: List[str] = []
     for ws in resolved_workspaces:
         mount_args.extend(["--mount-only", ws if strict else f"{ws}:w"])
 
-    r_list = subprocess.run(["limactl", "list", "--json"], capture_output=True, text=True)
-    exists = False
-    for line in r_list.stdout.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            obj = json.loads(line)
-            if isinstance(obj, dict) and (obj.get("name") or obj.get("Name")) == instance_name:
-                exists = True
-                break
-        except Exception:
-            pass
-
-    if exists:
+    if lima_instance_status(instance_name) is not None:
         sys.stdout.write(f"Lima instance '{instance_name}' already exists; ensuring it is started...\\n")
         subprocess.run(["limactl", "start", "--tty=false", instance_name], check=True)
     else:
@@ -3328,10 +3199,7 @@ def main() -> None:
         )
         subprocess.run(["limactl", "start", "--tty=false", instance_name], check=True)
 
-    lima_home = os.environ.get("LIMA_HOME") or os.path.expanduser("~/.lima")
-    ssh_cfg = os.path.join(lima_home, instance_name, "ssh.config")
-    if os.path.isfile(ssh_cfg):
-        subprocess.run(["ssh", "-F", ssh_cfg, "-O", "exit", f"lima-{instance_name}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    refresh_control_master(instance_name)
 
     subprocess.run(
         ["limactl", "shell", "--tty=false", instance_name, "--", "bash", "-euo", "pipefail", "-c", CONTRACT_INJECT_SH, "_", CONTRACT_MD_CONTENT],
@@ -3358,15 +3226,39 @@ def main() -> None:
         },
         indent=2,
     ) + "\\n"
-    write_atomic(os.path.join(inst_meta_dir, f"{instance_name}.meta"), meta_payload, 0o600)
+    write_atomic(os.path.join(inst_meta_dir, f"{instance_name}.meta"), meta_payload, mode=0o600, dir_mode=0o700)
 
     sys.stdout.write(f"Sandbox '{instance_name}' is ready.\\n")
     sys.stdout.write(f"Enter with: limactl shell {instance_name}\\n")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except subprocess.CalledProcessError as exc:
+        cmd = " ".join(str(x) for x in exc.cmd) if isinstance(exc.cmd, (list, tuple)) else str(exc.cmd)
+        die(f"Command failed ({exc.returncode}): {cmd}", code=exc.returncode or 1)
+    except KeyboardInterrupt:
+        sys.stderr.write("\\nAborted.\\n")
+        sys.exit(130)
 '''
+
+_BOOTSTRAP_SHARED_FUNCS = (
+    canonicalize_dir,
+    validate_name,
+    guard_not_base,
+    _matches_prefix,
+    _sensitive_reason,
+    validate_workspace,
+    validate_unique_basenames,
+    compute_instance_name,
+    version_ge,
+    check_lima_version,
+    get_lima_home,
+    lima_instance_status,
+    refresh_control_master,
+    write_atomic,
+)
 
 
 def render_bootstrap_script(
@@ -3382,6 +3274,7 @@ def render_bootstrap_script(
 ) -> str:
     lima_yaml_content = lima_yaml.read_text(encoding="utf-8")
     contract_md_content = contract_md.read_text(encoding="utf-8")
+    shared_helpers = "\n\n".join(inspect.getsource(fn).rstrip() for fn in _BOOTSTRAP_SHARED_FUNCS)
     out = BOOTSTRAP_TEMPLATE
     replacements = {
         "__MIN_LIMA__": MIN_LIMA_VERSION,
@@ -3394,8 +3287,14 @@ def render_bootstrap_script(
         "__DEFAULT_WORKSPACES__": repr(list(workspaces)),
         "__LIMA_YAML_REPR__": repr(lima_yaml_content),
         "__CONTRACT_MD_REPR__": repr(contract_md_content),
+        "__NAME_RE_PATTERN_REPR__": repr(NAME_RE.pattern),
+        "__BASE_NAMES_REPR__": repr(BASE_NAMES),
+        "__SENSITIVE_EXACT_PATHS_REPR__": repr(sorted(SENSITIVE_EXACT_PATHS)),
+        "__SENSITIVE_PREFIX_PATHS_REPR__": repr(SENSITIVE_PREFIX_PATHS),
+        "__SENSITIVE_HOME_DOTDIRS_REPR__": repr(SENSITIVE_HOME_DOTDIRS),
         "__STRICT_STAGE_SH_REPR__": repr(STRICT_STAGE_GUEST_SH),
         "__CONTRACT_INJECT_SH_REPR__": repr(CONTRACT_INJECT_SH),
+        "__SHARED_HELPERS__": shared_helpers,
     }
     for k, v in replacements.items():
         out = out.replace(k, v)

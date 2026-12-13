@@ -1422,6 +1422,43 @@ else
   fail "Exported portable script failed runtime denylist check"
 fi
 
+# Verify determinism across PYTHONHASHSEED values and full runtime execution with mocked limactl
+PORTABLE_SEED1="$TMP_ROOT/portable-seed1.py"
+PORTABLE_SEED2="$TMP_ROOT/portable-seed2.py"
+env HOME="$INST_HOME" AGENT_SANDBOX_STATE_ROOT="$INST_STATE" PYTHONHASHSEED=1 \
+  "$SBOX_BIN" export-script --out "$PORTABLE_SEED1" >/dev/null
+env HOME="$INST_HOME" AGENT_SANDBOX_STATE_ROOT="$INST_STATE" PYTHONHASHSEED=42 \
+  "$SBOX_BIN" export-script --out "$PORTABLE_SEED2" >/dev/null
+if cmp -s "$PORTABLE_SEED1" "$PORTABLE_SEED2"; then
+  pass "Exported portable script is byte-identical across PYTHONHASHSEED values"
+else
+  fail "Exported portable script varied across PYTHONHASHSEED values"
+fi
+
+PORTABLE_LIMA="$TMP_ROOT/portable-lima"
+PORTABLE_STATE="$TMP_ROOT/portable-state"
+PORTABLE_WS="$TMP_ROOT/portable-ws"
+mkdir -p "$PORTABLE_LIMA" "$PORTABLE_WS"
+if env -i HOME="$INST_HOME" AGENT_SANDBOX_STATE_ROOT="$PORTABLE_STATE" LIMA_HOME="$PORTABLE_LIMA" \
+     MOCK_LIMA_LOG="$MOCK_LIMA_LOG" PATH="$MOCK_BIN:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" \
+     "$PORTABLE_OUT" --workspace "$PORTABLE_WS" --strict >/dev/null 2>&1 && \
+   [[ -n "$(find "$PORTABLE_STATE/instances" -name 'sbox-portable-ws-*-s.meta' 2>/dev/null)" ]]; then
+  pass "Exported portable script executes full --strict lifecycle with injected shared helpers"
+else
+  fail "Exported portable script failed runtime execution with mocked limactl"
+fi
+
+PORTABLE_FAIL_ERR="$TMP_ROOT/portable-fail.err"
+if ! env -i HOME="$INST_HOME" AGENT_SANDBOX_STATE_ROOT="$PORTABLE_STATE" LIMA_HOME="$PORTABLE_LIMA" \
+       MOCK_LIMA_LOG="$MOCK_LIMA_LOG" MOCK_LIMA_FAIL_START_INST="portable-fail-vm" \
+       PATH="$MOCK_BIN:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" \
+       "$PORTABLE_OUT" --workspace "$PORTABLE_WS" --name portable-fail-vm >/dev/null 2>"$PORTABLE_FAIL_ERR" && \
+   grep -Fq "ERROR:" "$PORTABLE_FAIL_ERR" && ! grep -Fq "Traceback" "$PORTABLE_FAIL_ERR"; then
+  pass "Exported portable script exits cleanly via ERROR: without traceback on limactl failure"
+else
+  fail "Exported portable script leaked traceback or exited 0 on limactl failure"
+fi
+
 # 5. Scoped enabled-agents & P2 RC-block live loading test (without manually sourcing shell-hook.sh)
 SCOPED_HOME="$TMP_ROOT/scoped-home"
 SCOPED_STATE="$TMP_ROOT/scoped-state"
