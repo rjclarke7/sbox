@@ -553,28 +553,59 @@ def is_ui_tty() -> bool:
 
 
 def run_step(label: str, fn: Callable[[], None]) -> None:
+    """Run one quiet step. On a TTY it shows a single line that ticks elapsed seconds and then
+    ends with done/FAILED. Captured output is shown only if the step fails."""
     tty = is_ui_tty()
+    t0 = time.monotonic()
+    stop = threading.Event()
+    ticker: Optional[threading.Thread] = None
+
+    def _line(status: str) -> None:
+        sys.stderr.write(f"\r\033[K  → {label}... {status}\n")
+        sys.stderr.flush()
+
     if tty:
         sys.stderr.write(f"  → {label}... ")
         sys.stderr.flush()
-    t0 = time.monotonic()
+
+        def _tick() -> None:
+            while not stop.wait(1.0):
+                sys.stderr.write(f"\r\033[K  → {label}... {int(time.monotonic() - t0)}s")
+                sys.stderr.flush()
+
+        ticker = threading.Thread(target=_tick, daemon=True)
+        ticker.start()
+
+    def _stop_ticker() -> None:
+        stop.set()
+        if ticker is not None:
+            ticker.join()
+
     try:
         fn()
     except StepFailedError as exc:
-        elapsed = time.monotonic() - t0
+        _stop_ticker()
         if tty:
-            sys.stderr.write(f"FAILED ({elapsed:.1f}s)\n")
+            _line(f"FAILED ({time.monotonic() - t0:.1f}s)")
         if exc.output:
             sys.stderr.write(exc.output.rstrip("\n") + "\n")
         raise
-    except Exception:
-        elapsed = time.monotonic() - t0
+    except BaseException:
+        _stop_ticker()
         if tty:
-            sys.stderr.write(f"FAILED ({elapsed:.1f}s)\n")
+            _line(f"FAILED ({time.monotonic() - t0:.1f}s)")
         raise
-    elapsed = time.monotonic() - t0
+    _stop_ticker()
     if tty:
-        sys.stderr.write(f"done ({elapsed:.1f}s)\n")
+        _line(f"done ({time.monotonic() - t0:.1f}s)")
+
+
+def run_step_or_die(label: str, fn: Callable[[], None]) -> None:
+    """run_step, but a failed step exits through die() ("ERROR: ..." and a non-zero code) instead of a traceback."""
+    try:
+        run_step(label, fn)
+    except StepFailedError as exc:
+        die(exc.message)
 
 
 def rollback_clone(inst: str) -> None:
@@ -1218,7 +1249,10 @@ def cmd_forward(args: List[str], mode_flag: str, allow_strict: bool) -> None:
         die(f"Refusing to forward ports from --strict sandbox '{inst}' without --allow-strict")
 
     if status != "Running":
-        _run_checked(["limactl", "start", "--tty=false", inst])
+        run_step_or_die(
+            f"Starting sandbox '{inst}'",
+            lambda: _run_checked(["limactl", "start", "--tty=false", inst], capture=True),
+        )
         refresh_control_master(inst)
 
     ssh_cfg = os.path.join(get_lima_home(), inst, "ssh.config")
@@ -1272,7 +1306,7 @@ AGENT_AUTH_IMPORT_SH = 'tar -xf - -C "$HOME"\n'
 
 def _ensure_vm_running(inst: str) -> None:
     if lima_instance_status(inst) != "Running":
-        _run_checked(["limactl", "start", "--tty=false", inst])
+        _run_checked(["limactl", "start", "--tty=false", inst], capture=True)
 
 
 # Guest-side sign-in probe, run in the same VM session as the import so no extra boot is needed.
@@ -1412,9 +1446,17 @@ def cmd_update(args: List[str]) -> Set[str]:
         shutil.copyfile(str(lima_yaml), lima_config)
         os.chmod(lima_config, 0o600)
 
-        sys.stderr.write("Creating and provisioning temporary base VM 'sbox-base-new' (--mount-none)...\n")
-        _run_checked(["limactl", "create", "--tty=false", "--name", "sbox-base-new", "--mount-none", lima_config])
-        _run_checked(["limactl", "start", "--tty=false", "sbox-base-new"])
+        run_step_or_die(
+            "Creating temporary base VM",
+            lambda: _run_checked(
+                ["limactl", "create", "--tty=false", "--name", "sbox-base-new", "--mount-none", lima_config],
+                capture=True,
+            ),
+        )
+        run_step_or_die(
+            "Provisioning base VM",
+            lambda: _run_checked(["limactl", "start", "--tty=false", "sbox-base-new"], capture=True),
+        )
         refresh_control_master("sbox-base-new")
 
         install_cmds = {
@@ -1443,16 +1485,23 @@ def cmd_update(args: List[str]) -> Set[str]:
             cmd_str = install_cmds.get(agent)
             if not cmd_str:
                 die(f"Unsupported agent: {agent}")
-            sys.stderr.write(f"Installing agent '{agent}' in sbox-base-new...\n")
-            r = subprocess.run(
-                [
-                    "limactl", "shell", "--tty=false", "sbox-base-new", "--",
-                    "bash", "-euo", "pipefail", "-c", install_script, "_", agent, cmd_str,
-                ],
-                stdin=subprocess.DEVNULL,
-            )
-            if r.returncode != 0:
-                die(f"Failed to install agent '{agent}' in sbox-base-new")
+            def _install(agent: str = agent, cmd_str: str = cmd_str) -> None:
+                r = subprocess.run(
+                    [
+                        "limactl", "shell", "--tty=false", "sbox-base-new", "--",
+                        "bash", "-euo", "pipefail", "-c", install_script, "_", agent, cmd_str,
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                )
+                if r.returncode != 0:
+                    raise StepFailedError(
+                        f"Failed to install agent '{agent}' in sbox-base-new",
+                        ((r.stdout or "") + (r.stderr or "")).strip(),
+                    )
+
+            run_step_or_die(f"Installing {agent}", _install)
 
         ver_py = (
             "import json, subprocess, sys\n"
@@ -1481,30 +1530,38 @@ def cmd_update(args: List[str]) -> Set[str]:
                 agent_versions = {}
 
         contract_content = contract_md.read_text(encoding="utf-8")
-        _run_checked(
-            ["limactl", "shell", "--tty=false", "sbox-base-new", "--", "bash", "-euo", "pipefail", "-c", CONTRACT_INJECT_SH, "_", contract_content]
-        )
 
-        prep_script = (
-            '[[ -f /etc/agent-sandbox-provisioned ]] || { echo "ERROR: Missing /etc/agent-sandbox-provisioned sentinel in sbox-base-new" >&2; exit 1; }\n'
-            'sudo apt-get clean\n'
-            'sudo rm -rf /var/lib/apt/lists/*\n'
-            'sudo systemctl stop docker || true\n'
-            'sudo rm -f /var/lib/docker/engine-id /etc/docker/key.json\n'
-        )
-        _run_checked(["limactl", "shell", "--tty=false", "sbox-base-new", "--", "bash", "-euo", "pipefail", "-c", prep_script])
-        _run_checked(["limactl", "stop", "sbox-base-new"])
+        def _prep_image() -> None:
+            _run_checked(
+                ["limactl", "shell", "--tty=false", "sbox-base-new", "--", "bash", "-euo", "pipefail", "-c", CONTRACT_INJECT_SH, "_", contract_content],
+                capture=True,
+            )
+            prep_script = (
+                '[[ -f /etc/agent-sandbox-provisioned ]] || { echo "ERROR: Missing /etc/agent-sandbox-provisioned sentinel in sbox-base-new" >&2; exit 1; }\n'
+                'sudo apt-get clean\n'
+                'sudo rm -rf /var/lib/apt/lists/*\n'
+                'sudo systemctl stop docker || true\n'
+                'sudo rm -f /var/lib/docker/engine-id /etc/docker/key.json\n'
+            )
+            _run_checked(["limactl", "shell", "--tty=false", "sbox-base-new", "--", "bash", "-euo", "pipefail", "-c", prep_script], capture=True)
+            _run_checked(["limactl", "stop", "sbox-base-new"], capture=True)
+
+        run_step_or_die("Preparing base image", _prep_image)
 
         # Swap into zero-credential 'sbox-base-clean' and APFS CoW 'sbox-base' before deleting 'sbox-base-new'
         clean_seal = os.path.join(state_root, "sbox-base-clean.seal")
-        try:
-            os.unlink(clean_seal)
-        except OSError:
-            pass
-        subprocess.run(["limactl", "stop", "sbox-base-clean"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        subprocess.run(["limactl", "delete", "--force", "sbox-base-clean"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        _run_checked(["limactl", "clone", "--tty=false", "sbox-base-new", "sbox-base-clean"])
-        write_seal(clean_seal, "sbox-base-clean", agents_clean, agent_versions, lima_yaml, contract_md, lima_version)
+
+        def _seal_clean() -> None:
+            try:
+                os.unlink(clean_seal)
+            except OSError:
+                pass
+            subprocess.run(["limactl", "stop", "sbox-base-clean"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["limactl", "delete", "--force", "sbox-base-clean"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            _run_checked(["limactl", "clone", "--tty=false", "sbox-base-new", "sbox-base-clean"], capture=True)
+            write_seal(clean_seal, "sbox-base-clean", agents_clean, agent_versions, lima_yaml, contract_md, lima_version)
+
+        run_step_or_die("Sealing clean base", _seal_clean)
 
         # Carry the existing sbox-base's agent sign-ins into the rebuilt base, then replace sbox-base.
         # Boots: the old base is booted once to read its sign-ins, and the new base is booted once
@@ -1516,10 +1573,15 @@ def cmd_update(args: List[str]) -> Set[str]:
         had_base = lima_instance_status("sbox-base") is not None
         auth_payload: bytes = b""
         if had_base:
-            sys.stderr.write("Reading existing agent sign-ins from 'sbox-base'...\n")
-            _ensure_vm_running("sbox-base")
-            exported = _export_agent_auth("sbox-base", agents_clean)
-            subprocess.run(["limactl", "stop", "sbox-base"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            read_result: List[Optional[bytes]] = []
+
+            def _read_signins() -> None:
+                _ensure_vm_running("sbox-base")
+                read_result.append(_export_agent_auth("sbox-base", agents_clean))
+                subprocess.run(["limactl", "stop", "sbox-base"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            run_step_or_die("Reading agent sign-ins from sbox-base", _read_signins)
+            exported = read_result[0] if read_result else None
             if exported is None:
                 die(
                     "Could not read agent sign-ins from 'sbox-base'; left 'sbox-base' and its seal untouched. "
@@ -1527,31 +1589,43 @@ def cmd_update(args: List[str]) -> Set[str]:
                 )
             auth_payload = exported
 
-        subprocess.run(["limactl", "stop", "sbox-base-next"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        subprocess.run(["limactl", "delete", "--force", "sbox-base-next"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        _run_checked(["limactl", "clone", "--tty=false", "sbox-base-clean", "sbox-base-next"])
+        def _clone_next() -> None:
+            subprocess.run(["limactl", "stop", "sbox-base-next"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["limactl", "delete", "--force", "sbox-base-next"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            _run_checked(["limactl", "clone", "--tty=false", "sbox-base-clean", "sbox-base-next"], capture=True)
+
+        run_step_or_die("Preparing next base", _clone_next)
         signed_in: Set[str] = set()
         if auth_payload:
-            sys.stderr.write("Restoring agent sign-ins into the rebuilt base...\n")
-            _ensure_vm_running("sbox-base-next")
-            restored = _import_agent_auth_and_probe("sbox-base-next", auth_payload, agents_clean)
+            restore_result: List[Optional[Set[str]]] = []
+
+            def _restore_signins() -> None:
+                _ensure_vm_running("sbox-base-next")
+                restore_result.append(_import_agent_auth_and_probe("sbox-base-next", auth_payload, agents_clean))
+                subprocess.run(["limactl", "stop", "sbox-base-next"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            run_step_or_die("Restoring agent sign-ins", _restore_signins)
+            restored = restore_result[0] if restore_result else None
             if restored is None:
                 die(
                     "Could not restore agent sign-ins into the rebuilt base; left 'sbox-base' and its seal untouched. "
                     "Re-run 'sbox update' to retry."
                 )
             signed_in = restored
+
+        def _seal_base() -> None:
+            try:
+                os.unlink(base_seal)
+            except OSError:
+                pass
+            subprocess.run(["limactl", "stop", "sbox-base"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["limactl", "delete", "--force", "sbox-base"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            _run_checked(["limactl", "clone", "--tty=false", "sbox-base-next", "sbox-base"], capture=True)
             subprocess.run(["limactl", "stop", "sbox-base-next"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        try:
-            os.unlink(base_seal)
-        except OSError:
-            pass
-        subprocess.run(["limactl", "stop", "sbox-base"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        subprocess.run(["limactl", "delete", "--force", "sbox-base"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        _run_checked(["limactl", "clone", "--tty=false", "sbox-base-next", "sbox-base"])
-        subprocess.run(["limactl", "stop", "sbox-base-next"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        subprocess.run(["limactl", "delete", "--force", "sbox-base-next"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        write_seal(base_seal, "sbox-base", agents_clean, agent_versions, lima_yaml, contract_md, lima_version)
+            subprocess.run(["limactl", "delete", "--force", "sbox-base-next"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            write_seal(base_seal, "sbox-base", agents_clean, agent_versions, lima_yaml, contract_md, lima_version)
+
+        run_step_or_die("Sealing sbox-base", _seal_base)
     finally:
         signal.signal(signal.SIGINT, old_int)
         signal.signal(signal.SIGTERM, old_term)
@@ -1708,7 +1782,10 @@ def cmd_login(args: List[str], only_agents: Optional[Sequence[str]] = None) -> N
         if base_status == "Running":
             subprocess.run(["limactl", "stop", "sbox-base"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         configure_base_port_forwards("sbox-base", "login")
-        _run_checked(["limactl", "start", "--tty=false", "sbox-base"])
+        run_step_or_die(
+            "Starting sbox-base",
+            lambda: _run_checked(["limactl", "start", "--tty=false", "sbox-base"], capture=True),
+        )
         refresh_control_master("sbox-base")
 
         for agent in login_agents:
