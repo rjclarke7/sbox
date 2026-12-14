@@ -320,12 +320,36 @@ final class BrokerSupervisor {
 
 @MainActor
 final class SboxAppDelegate: NSObject, NSApplicationDelegate {
+    private var sigtermSource: DispatchSourceSignal?
+    private var sigintSource: DispatchSourceSignal?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        installSignalHandlers()
         BrokerSupervisor.shared.startIfNeeded()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         BrokerSupervisor.shared.stopAndWait(timeout: 2.0)
+    }
+
+    private func installSignalHandlers() {
+        signal(SIGTERM, SIG_IGN)
+        let termSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        termSrc.setEventHandler {
+            BrokerSupervisor.shared.stopAndWait(timeout: 2.0)
+            NSApp.terminate(nil)
+        }
+        termSrc.resume()
+        sigtermSource = termSrc
+
+        signal(SIGINT, SIG_IGN)
+        let intSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+        intSrc.setEventHandler {
+            BrokerSupervisor.shared.stopAndWait(timeout: 2.0)
+            NSApp.terminate(nil)
+        }
+        intSrc.resume()
+        sigintSource = intSrc
     }
 }
 

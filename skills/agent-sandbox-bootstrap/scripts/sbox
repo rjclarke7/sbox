@@ -4347,6 +4347,10 @@ class _SboxBroker:
             await self._terminate_proc(proc)
             return {"ok": True, "host_port": host_port}
 
+        if method == "shutdown":
+            self.stop_event.set()
+            return {"ok": True}
+
         return {"ok": False, "error": f"Unknown method: {method}"}
 
     async def _handle_unix_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -6313,6 +6317,7 @@ def cmd_uninstall(args: List[str]) -> None:
     # Unload LaunchAgents first so broker cannot resurrect VMs or state mid-uninstall.
     _unload_launchd_service("dev.sbox.menubar", get_menubar_plist_path())
     _unload_launchd_service("dev.sbox.broker", get_broker_plist_path())
+    broker_rpc("shutdown", timeout=1.0)
     deadline = time.monotonic() + 3.0
     while time.monotonic() < deadline and broker_rpc("status", timeout=0.3) is not None:
         time.sleep(0.1)
