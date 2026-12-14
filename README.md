@@ -144,11 +144,12 @@ skills/agent-sandbox-bootstrap/scripts/sbox export-script --out /tmp/sbox-bootst
 | `sbox forward <port\|host:guest>...` | Temporarily forward guest ports to `127.0.0.1` (`Ctrl-C` to close); or `sbox forward add\|remove\|list` via broker |
 | `sbox --strict export-patch [--out <dir>]` | Export validated per-repo `.patch` files (commits, edits, and new files) from a `--strict` sandbox |
 | `sbox list` | Show `sbox-dev`, base VMs, any `--strict` or legacy VMs, status, disk usage, and workspace/mount summary |
-| `sbox refresh [-y] [--clean-auth]` | Rebuild `sbox-dev` (or `--strict` VM) from the latest sealed base (preserves desktop OAuth tokens unless `--clean-auth`) |
-| `sbox stop` / `sbox destroy` | Stop `sbox-dev` (or `--strict` VM); delete a `--strict` VM (or `sbox-dev` with `--name sbox-dev`) |
+| `sbox refresh [-y] [--clean-auth]` | Rebuild `sbox-dev` (or `--strict` VM) from the latest sealed base (preserves `sbox-dev` conversation history, VM settings, and desktop OAuth tokens unless `--clean-auth`) |
+| `sbox sync` | Sync non-conflicting host skills/rules/commands into `sbox-dev` and verify anti-double-sandbox VM settings |
+| `sbox stop` / `sbox destroy` | Stop `sbox-dev` (or `--strict` VM); delete a `--strict` VM (or `sbox-dev` with `--name sbox-dev`, preserving `sbox-dev` conversation history until `sbox uninstall`) |
 | `sbox setup` | All-in-one interactive setup (agents, default workspace, shell hook, base VMs, login, `sbox-dev`, single Menu Bar + SSH broker service; `--no-menubar` for headless broker) |
 | `sbox update` / `sbox login [agent]` | Rebuild base VMs (keeping logins) or refresh agent logins (auto-opens OAuth URLs in macOS browser; `agy` seeds both CLI & Antigravity GUI) |
-| `sbox uninstall [-y]` | Cleanly remove tracked VMs, LaunchAgents, SSH `Host sbox` block, CLI, local state, and shell RC blocks |
+| `sbox uninstall [-y]` | Cleanly remove tracked VMs (permanently deleting VM conversation history and state), LaunchAgents, SSH `Host sbox` block, CLI, local state, and shell RC blocks |
 
 <details>
 <summary><b>💡 Working with Host-Mirrored Workspace Mounts (<code>sbox-dev</code>)</b> (click to expand)</summary>

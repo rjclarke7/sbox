@@ -38,7 +38,8 @@ _sbox() {
     'install:Install CLI, runtime assets, config.json, and optional shell hook'
     'uninstall:Remove tracked sbox VMs, LaunchAgents, SSH block, CLI, state, and RC blocks'
     'list:List all sbox VMs, modes, status, disk, and workspace'
-    'refresh:Rebuild sandbox VM from latest sealed base'
+    'refresh:Rebuild sandbox VM from latest sealed base (preserves conversation history and VM settings)'
+    'sync:Sync non-conflicting host skills/rules and verify VM agent settings'
     'stop:Stop sbox-dev or CWD --strict VM'
     'destroy:Delete --strict VM or named VM'
     'export-patch:Export validated per-repo patches from --strict VM'
@@ -226,6 +227,11 @@ _sbox() {
       _arguments \
         '(-y --yes)'{-y,--yes}'[Skip confirmation prompt]' \
         '--clean-auth[Discard saved desktop OAuth tokens during sbox-dev refresh]' \
+        '(-h --help)'{-h,--help}'[Show help]'
+      ;;
+    sync)
+      _arguments \
+        '--json[Emit JSON output]' \
         '(-h --help)'{-h,--help}'[Show help]'
       ;;
     export-patch)

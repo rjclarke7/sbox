@@ -77,7 +77,7 @@ Skip any question the user already answered. Keep questions outcome-focused:
      - `sbox --host <claude|agy|codex>` — One-shot unsandboxed host run without turning off global sandboxing
      - `sbox --strict [claude]` & `sbox --strict export-patch [--out <dir>]` — Per-repo read-only, zero-credential sandbox for untrusted repos
      - `sbox forward 3000 [8080:8000 ...]` *(or `sbox forward add|remove|list`)* — Forward local dev servers to `127.0.0.1`
-     - `sbox status` / `sbox config` / `sbox ui` / `sbox list` / `sbox refresh` / `sbox stop` / `sbox destroy` / `sbox login` / `sbox uninstall`
+     - `sbox status` / `sbox config` / `sbox ui` / `sbox list` / `sbox refresh` / `sbox sync` / `sbox stop` / `sbox destroy` / `sbox login` / `sbox uninstall`
 
 ---
 

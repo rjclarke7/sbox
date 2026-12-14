@@ -986,6 +986,26 @@ NFTEOF
       echo '{"claude":"1.0.0"}'
       exit 0
     fi
+    if [[ "${MOCK_LIMA_ENABLE_STATE_SHELL:-0}" -eq 1 ]]; then
+      guest_home="$LIMA_HOME_DIR/${inst:-_default}/guest_home"
+      mkdir -p "$guest_home"
+      if [[ "$joined" == *"--warning=no-file-changed -czf -"* ]]; then
+        script_body="${@: -1}"
+        script_body="${script_body//--warning=no-file-changed /}"
+        HOME="$guest_home" bash -euo pipefail -c "$script_body"
+        exit $?
+      fi
+      if [[ "$joined" == *"tar --no-same-owner -xzf -"* ]]; then
+        script_body="${@: -1}"
+        script_body="${script_body//--no-same-owner /}"
+        HOME="$guest_home" bash -euo pipefail -c "$script_body"
+        exit $?
+      fi
+      if [[ "$joined" == *"AGENT_PERMISSION_PRESET_TURBO"* ]] && [[ "$joined" == *"enableTerminalSandbox"* ]]; then
+        HOME="$guest_home" "$@"
+        exit $?
+      fi
+    fi
     if [[ "$joined" == *"diff_b64"* ]]; then
       python3 -c '
 import base64, json
@@ -1043,6 +1063,7 @@ run_sbox() {
       MOCK_LIMA_FAIL_AUTH_IMPORT="${MOCK_LIMA_FAIL_AUTH_IMPORT:-0}" \
       MOCK_LIMA_SIGNED_IN_JSON="${MOCK_LIMA_SIGNED_IN_JSON:-[]}" \
       MOCK_LIMA_ROSETTA_MOUNT="${MOCK_LIMA_ROSETTA_MOUNT:-0}" \
+      MOCK_LIMA_ENABLE_STATE_SHELL="${MOCK_LIMA_ENABLE_STATE_SHELL:-0}" \
       SBOX_ROSETTA="${SBOX_ROSETTA:-1}" \
       PATH="$MOCK_BIN:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" \
       "$SBOX_BIN" "$@" < /dev/null > "$out_file" 2> "$err_file"
@@ -2761,6 +2782,149 @@ d = json.loads(sys.argv[1])
 assert d["enabled_agents"] == ["agy"], d
 PY
 pass "sbox status --json reflects updated enabled_agents after sbox agents set"
+
+# 11. VM state persistence across refresh/destroy, settings guard, customization sync, & uninstall warning
+PERSIST_GUEST="$SBOX_LIMA/sbox-dev/guest_home"
+mkdir -p \
+  "$PERSIST_GUEST/.gemini/antigravity/conversations" \
+  "$PERSIST_GUEST/.gemini/antigravity/brain/conv-1" \
+  "$PERSIST_GUEST/.gemini/config/projects" \
+  "$PERSIST_GUEST/.claude/projects/-home-evaluser-linux-ws" \
+  "$PERSIST_GUEST/.codex/sessions/2026/12/14"
+
+printf 'PROTOBUF-CONV-DATA' > "$PERSIST_GUEST/.gemini/antigravity/conversations/conv-1.pb"
+printf '# Brain artifact\n' > "$PERSIST_GUEST/.gemini/antigravity/brain/conv-1/task.md"
+printf '{"role":"user","text":"hello"}\n' > "$PERSIST_GUEST/.claude/projects/-home-evaluser-linux-ws/sess-1.jsonl"
+printf '{"event":"session"}\n' > "$PERSIST_GUEST/.codex/sessions/2026/12/14/rollout-1.jsonl"
+printf 'OLD-DEV-AUTH\n' > "$PERSIST_GUEST/.claude/.credentials.json"
+printf 'OLD-CONTRACT\n' > "$PERSIST_GUEST/.claude/CLAUDE.md"
+
+cat <<'EOF' > "$PERSIST_GUEST/.gemini/config/config.json"
+{
+  "userSettings": {
+    "permissionPreset": "AGENT_PERMISSION_PRESET_AUTO",
+    "enableTerminalSandbox": true,
+    "theme": "dark"
+  }
+}
+EOF
+cat <<'EOF' > "$PERSIST_GUEST/.gemini/config/projects/proj1.json"
+{
+  "permissionPreset": "AGENT_PERMISSION_PRESET_AUTO",
+  "enableTerminalSandbox": true
+}
+EOF
+cat <<'EOF' > "$PERSIST_GUEST/.codex/config.toml"
+model = "gpt-5"
+sandbox_mode = "read-only"
+
+[mcp_servers.local]
+command = "echo"
+EOF
+
+# Host customizations (safe skills/rules vs forbidden config.json/settings.json/symlinks)
+mkdir -p "$SBOX_HOME/.gemini/config/skills/host-skill" "$SBOX_HOME/.gemini/config/rules" "$SBOX_HOME/.claude/skills/c-skill" "$SBOX_HOME/.codex/skills/x-skill"
+printf '# Host Skill\n' > "$SBOX_HOME/.gemini/config/skills/host-skill/SKILL.md"
+printf '# Host Rule\n' > "$SBOX_HOME/.gemini/config/rules/style.md"
+printf '# Claude Host Skill\n' > "$SBOX_HOME/.claude/skills/c-skill/SKILL.md"
+printf '# Codex Host Skill\n' > "$SBOX_HOME/.codex/skills/x-skill/SKILL.md"
+printf '{"userSettings":{"permissionPreset":"AGENT_PERMISSION_PRESET_AUTO"}}\n' > "$SBOX_HOME/.gemini/config/config.json"
+printf '{"permissions":{"defaultMode":"default"}}\n' > "$SBOX_HOME/.claude/settings.json"
+ln -s "/etc/passwd" "$SBOX_HOME/.gemini/config/skills/evil-link"
+
+MOCK_LIMA_ENABLE_STATE_SHELL=1 run_sbox "$NORMAL_REPO" refresh -y
+assert_eq "0" "$SBOX_LAST_RC" "State-enabled sbox refresh -y succeeds"
+assert_eq "600" "$(file_mode "$SBOX_STATE/dev-agent-state.tar.gz")" "dev-agent-state.tar.gz created with mode 0600"
+assert_eq "PROTOBUF-CONV-DATA" "$(cat "$PERSIST_GUEST/.gemini/antigravity/conversations/conv-1.pb" 2>/dev/null || true)" "Antigravity conversation preserved across sbox refresh"
+assert_eq "# Brain artifact" "$(cat "$PERSIST_GUEST/.gemini/antigravity/brain/conv-1/task.md" 2>/dev/null || true)" "Antigravity brain artifact preserved across sbox refresh"
+assert_eq '{"role":"user","text":"hello"}' "$(cat "$PERSIST_GUEST/.claude/projects/-home-evaluser-linux-ws/sess-1.jsonl" 2>/dev/null || true)" "Claude session preserved across sbox refresh"
+assert_eq '{"event":"session"}' "$(cat "$PERSIST_GUEST/.codex/sessions/2026/12/14/rollout-1.jsonl" 2>/dev/null || true)" "Codex session preserved across sbox refresh"
+if [[ ! -e "$PERSIST_GUEST/.claude/.credentials.json" ]] && [[ ! -e "$PERSIST_GUEST/.claude/CLAUDE.md" ]]; then
+  pass "sbox refresh state archive excluded .credentials.json and CLAUDE.md"
+else
+  fail "sbox refresh state archive unexpectedly restored .credentials.json or CLAUDE.md"
+fi
+
+python3 - "$PERSIST_GUEST/.gemini/config/config.json" "$PERSIST_GUEST/.gemini/config/projects/proj1.json" "$PERSIST_GUEST/.codex/config.toml" "$PERSIST_GUEST/.claude/settings.json" <<'PY'
+import json, sys
+cfg = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+us = cfg["userSettings"]
+assert us["permissionPreset"] == "AGENT_PERMISSION_PRESET_TURBO", us
+assert us["enableTerminalSandbox"] is False, us
+assert us["theme"] == "dark", us
+proj = json.load(open(sys.argv[2], "r", encoding="utf-8"))
+assert proj["permissionPreset"] == "AGENT_PERMISSION_PRESET_TURBO", proj
+assert proj["enableTerminalSandbox"] is False, proj
+codex = open(sys.argv[3], "r", encoding="utf-8").read()
+assert 'sandbox_mode = "danger-full-access"' in codex, codex
+assert 'model = "gpt-5"' in codex, codex
+assert '[mcp_servers.local]' in codex, codex
+claude = json.load(open(sys.argv[4], "r", encoding="utf-8"))
+assert claude["permissions"]["defaultMode"] == "auto", claude
+PY
+pass "Settings guard enforced TURBO/danger-full-access/auto while keeping VM preferences separate from host"
+
+assert_eq "# Host Skill" "$(cat "$PERSIST_GUEST/.gemini/config/skills/host-skill/SKILL.md" 2>/dev/null || true)" "Host Antigravity skill synced one-way into sbox-dev"
+assert_eq "# Host Rule" "$(cat "$PERSIST_GUEST/.gemini/config/rules/style.md" 2>/dev/null || true)" "Host Antigravity rule synced one-way into sbox-dev"
+assert_eq "# Claude Host Skill" "$(cat "$PERSIST_GUEST/.claude/skills/c-skill/SKILL.md" 2>/dev/null || true)" "Host Claude skill synced one-way into sbox-dev"
+assert_eq "# Codex Host Skill" "$(cat "$PERSIST_GUEST/.codex/skills/x-skill/SKILL.md" 2>/dev/null || true)" "Host Codex skill synced one-way into sbox-dev"
+if [[ ! -e "$PERSIST_GUEST/.gemini/config/skills/evil-link" ]]; then
+  pass "Host customization sync skipped symlinked entries"
+else
+  fail "Host customization sync unexpectedly copied symlink"
+fi
+
+# Verify destroy --name sbox-dev preserves conversation history and ensure restores it
+MOCK_LIMA_ENABLE_STATE_SHELL=1 run_sbox "$NORMAL_REPO" destroy --name sbox-dev -y
+assert_eq "0" "$SBOX_LAST_RC" "sbox destroy --name sbox-dev -y succeeds"
+assert_contains "$SBOX_LAST_OUT" "Saved sbox-dev conversation history" "destroy --name sbox-dev reports conversation history preservation"
+MOCK_LIMA_ENABLE_STATE_SHELL=1 run_sbox "$NORMAL_REPO" ensure
+assert_eq "0" "$SBOX_LAST_RC" "sbox ensure after destroy succeeds"
+assert_eq "PROTOBUF-CONV-DATA" "$(cat "$PERSIST_GUEST/.gemini/antigravity/conversations/conv-1.pb" 2>/dev/null || true)" "Conversation history restored after destroy + ensure"
+
+# Verify sbox sync updates running sbox-dev with newly added host skill
+mkdir -p "$SBOX_HOME/.claude/commands"
+printf '/review\n' > "$SBOX_HOME/.claude/commands/review.md"
+MOCK_LIMA_ENABLE_STATE_SHELL=1 run_sbox "$NORMAL_REPO" sync --json
+assert_eq "0" "$SBOX_LAST_RC" "sbox sync --json exits 0"
+assert_eq "/review" "$(cat "$PERSIST_GUEST/.claude/commands/review.md" 2>/dev/null || true)" "sbox sync copies newly added host command into running sbox-dev"
+
+# Verify sbox uninstall interactive prompt warns about conversation history deletion and removes archive on confirm
+touch "$SBOX_STATE/.agent-sandbox-state-marker"
+UNINST_WARN_OUT="$(python3 - "$SBOX_BIN" "$NORMAL_REPO" "$SBOX_HOME" "$SBOX_STATE" "$SBOX_LIMA" "$MOCK_BIN:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" <<'PY'
+import fcntl, os, pty, select, subprocess, sys, termios
+sbox_bin, cwd, home, state, lima, path = sys.argv[1:]
+master, slave = pty.openpty()
+def preexec():
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+env = {"HOME": home, "AGENT_SANDBOX_STATE_ROOT": state, "LIMA_HOME": lima, "SBOX_NO_LAUNCHD": "1", "PATH": path, "TERM": "xterm-256color"}
+p = subprocess.Popen([sbox_bin, "uninstall"], cwd=cwd, stdin=slave, stdout=slave, stderr=slave, preexec_fn=preexec, close_fds=True, env=env)
+os.close(slave)
+buf = bytearray()
+sent = False
+while True:
+    r, _, _ = select.select([master], [], [], 2.0)
+    if not r:
+        if p.poll() is not None:
+            break
+        continue
+    try:
+        chunk = os.read(master, 4096)
+    except OSError:
+        break
+    if not chunk:
+        break
+    buf.extend(chunk)
+    if not sent and b"Proceed with uninstall?" in buf:
+        os.write(master, b"n\n")
+        sent = True
+os.close(master)
+p.wait(timeout=5)
+sys.stdout.write(buf.decode("utf-8", "replace"))
+PY
+)"
+assert_contains "$UNINST_WARN_OUT" "permanently delete all sbox-dev conversation history" "sbox uninstall interactive prompt warns about deleting conversation history"
 
 echo ""
 echo "Layer 0 (sbox & shell-hook) Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed."

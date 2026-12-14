@@ -1132,7 +1132,7 @@ final class SboxViewModel: ObservableObject {
     func uninstallSboxFlow() async {
         let confirmed = await confirmFloatingAlert(
             title: "Uninstall sbox?",
-            message: "This stops and deletes sbox VMs, removes the SSH broker and shell hooks, and uninstalls sbox. Your host workspace folders are not touched.",
+            message: "This stops and deletes sbox VMs (permanently deleting all sbox-dev conversation history, agent sessions, brains, and VM-local settings), removes the SSH broker and shell hooks, and uninstalls sbox. Your host workspace folders are not touched.",
             confirmTitle: "Uninstall"
         )
         guard confirmed else { return }
@@ -1216,8 +1216,12 @@ final class SboxViewModel: ObservableObject {
             errorMessage = "Antigravity.app not found in /Applications."
             return
         }
+        // Note: Antigravity 2.0 enforces app.requestSingleInstanceLock() and opens/focuses a
+        // local Hub window as parent before openSshHostFromArgs(--ssh-host=sbox) connects,
+        // with no CLI flag to suppress the local window or pass a remote workspace path.
+        // Accepted as upstream behavior (reusing existing instance cleanly without hacky
+        // Accessibility window closing); revisit if Antigravity adds a direct remote launch flag.
         let config = NSWorkspace.OpenConfiguration()
-        config.createsNewApplicationInstance = true
         config.arguments = ["--ssh-host=sbox"]
         showToast("Opening Antigravity (SSH: sbox)…")
         NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: appPath), configuration: config) { [weak self] _, error in

@@ -11,6 +11,7 @@ import fcntl
 import glob
 import hashlib
 import inspect
+import io
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -40,6 +42,20 @@ DESKTOP_AUTH_PATHS = (
     ".gemini/jetski-standalone-oauth-token-unified",
     ".gemini/jetski-standalone-oauth-token-unified-session",
 )
+DEV_STATE_ARCHIVE_NAME = "dev-agent-state.tar.gz"
+SETTINGS_GUARD_VERSION = 1
+HOST_CUSTOMIZATION_SUBDIRS: Tuple[str, ...] = (
+    ".gemini/config/skills",
+    ".gemini/config/rules",
+    ".gemini/antigravity/skills",
+    ".claude/skills",
+    ".claude/commands",
+    ".claude/agents",
+    ".codex/skills",
+)
+MAX_CUSTOMIZATION_FILE_BYTES = 2 * 1024 * 1024
+MAX_CUSTOMIZATION_TOTAL_BYTES = 25 * 1024 * 1024
+SKIP_CUSTOMIZATION_NAMES = frozenset({".git", "node_modules", "__pycache__", ".venv", ".DS_Store"})
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}\Z")
 GUEST_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}\Z")
@@ -181,7 +197,9 @@ Port Forwarding & Lifecycle:
   sbox uninstall [-y|--yes]               Remove tracked sbox VMs, LaunchAgents, SSH block, CLI, state, and RC blocks
   sbox list                               List all sbox-* VMs, modes, status, disk, and workspace
   sbox [--strict|--vm-dev] refresh [-y|--yes] [--clean-auth]
-                                          Rebuild sandbox VM from the latest sealed base (resets VM-local caches)
+                                          Rebuild sandbox VM from the latest sealed base (preserves conversation
+                                          history and VM agent settings; resets Docker/mise caches)
+  sbox sync                               Sync non-conflicting host skills/rules and verify VM agent settings
   sbox [--strict|--vm-dev] stop           Stop sbox-dev (or CWD's --strict VM)
   sbox [--strict|--vm-dev] destroy [--name <inst>] [-y|--yes]
                                           Delete a --strict VM or named VM (sbox-dev requires --name sbox-dev)
@@ -1612,6 +1630,9 @@ def write_instance_meta(inst: str, workspace: str, mode: str, base_seal_file: st
         "mode": mode,
         "created_at": created_at,
     }
+    if mode == "vm-dev":
+        meta["sbox_version"] = SBOX_VERSION
+        meta["settings_guard_version"] = SETTINGS_GUARD_VERSION
     if base_seal_file and os.path.isfile(base_seal_file) and not os.path.islink(base_seal_file):
         meta["base_seal_sha256"] = sha256_file(Path(base_seal_file))
         sdata = read_seal_data(base_seal_file)
@@ -1626,7 +1647,7 @@ def write_instance_meta(inst: str, workspace: str, mode: str, base_seal_file: st
     write_json_0600(meta_path, meta)
 
 
-def update_instance_meta_auth_id(meta_path: str, auth_id: str) -> None:
+def update_instance_meta_fields(meta_path: str, updates: Dict[str, object]) -> None:
     if not os.path.isfile(meta_path) or os.path.islink(meta_path):
         return
     try:
@@ -1636,8 +1657,12 @@ def update_instance_meta_auth_id(meta_path: str, auth_id: str) -> None:
             return
     except Exception:
         return
-    meta["base_auth_id"] = auth_id
+    meta.update(updates)
     write_json_0600(meta_path, meta)
+
+
+def update_instance_meta_auth_id(meta_path: str, auth_id: str) -> None:
+    update_instance_meta_fields(meta_path, {"base_auth_id": auth_id})
 
 
 def sha256_file(path: Path) -> str:
@@ -2545,6 +2570,23 @@ def ensure_dev_vm(cfg: Optional[Dict[str, object]] = None) -> str:
             if not is_owned_regular_file(kh_path):
                 refresh_dev_known_hosts()
 
+            was_stopped = status != "Running"
+            needs_guard = (
+                was_stopped
+                or meta_data.get("sbox_version") != SBOX_VERSION
+                or meta_data.get("settings_guard_version") != SETTINGS_GUARD_VERSION
+            )
+            if needs_guard:
+                _enforce_dev_agent_settings(DEV_INSTANCE)
+                _sync_host_customizations_to_dev(DEV_INSTANCE, home_real)
+                update_instance_meta_fields(
+                    meta_path,
+                    {
+                        "sbox_version": SBOX_VERSION,
+                        "settings_guard_version": SETTINGS_GUARD_VERSION,
+                    },
+                )
+
             if stale_auth:
                 sdata = read_seal_data(seal_file) or {}
                 want_auth_id = str(sdata.get("auth_id") or "")
@@ -2656,6 +2698,9 @@ def ensure_dev_vm(cfg: Optional[Dict[str, object]] = None) -> str:
                         quiet=True,
                     ),
                 )
+                _restore_dev_agent_state(DEV_INSTANCE)
+                _enforce_dev_agent_settings(DEV_INSTANCE)
+                _sync_host_customizations_to_dev(DEV_INSTANCE, home_real)
                 refresh_dev_known_hosts()
                 sync_ssh_config("install", cfg)
                 write_instance_meta(DEV_INSTANCE, dw, "vm-dev", seal_file)
@@ -6302,6 +6347,11 @@ def cmd_uninstall(args: List[str]) -> None:
             sys.stderr.write("  WARNING: Exported patches inside STATE_ROOT will also be deleted:\n")
             for p_item in exported_patches:
                 sys.stderr.write(f"    - {p_item}\n")
+        if DEV_INSTANCE in managed_vms or os.path.isfile(os.path.join(state_root, DEV_STATE_ARCHIVE_NAME)):
+            sys.stderr.write(
+                "  WARNING: Uninstalling will permanently delete all sbox-dev conversation history,\n"
+                "           agent sessions, brains, and VM-local settings.\n"
+            )
         sys.stderr.write(f"  - LaunchAgents, SSH Host sbox block, CLI, RC hook blocks, and {state_root}\n")
         sys.stderr.write("Proceed with uninstall? [y/N]: ")
         sys.stderr.flush()
@@ -6552,6 +6602,403 @@ def _import_dev_desktop_auth(inst: str, saved: Dict[str, bytes]) -> None:
             sys.stderr.write(f"WARNING: Failed restoring desktop auth '{rel_path}' into '{inst}'.\n")
 
 
+DEV_STATE_EXPORT_SH = (
+    'cd "$HOME" || exit 1\n'
+    'candidates=(\n'
+    '  ".gemini/antigravity"\n'
+    '  ".gemini/antigravity-cli"\n'
+    '  ".gemini/config"\n'
+    '  ".claude"\n'
+    '  ".codex"\n'
+    '  ".antigravity-server/data/User"\n'
+    '  ".antigravity-server/extensions"\n'
+    '  ".vscode-server/data/User"\n'
+    '  ".vscode-server/extensions"\n'
+    '  ".cursor-server/data/User"\n'
+    '  ".cursor-server/extensions"\n'
+    ')\n'
+    'present=()\n'
+    'for p in "${candidates[@]}"; do\n'
+    '  if [[ -e "$p" && ! -L "$p" ]]; then\n'
+    '    present+=("$p")\n'
+    '  fi\n'
+    'done\n'
+    'if [[ ${#present[@]} -eq 0 ]]; then\n'
+    '  exit 3\n'
+    'fi\n'
+    'tar --warning=no-file-changed -czf - \\\n'
+    '  --exclude=".gemini/antigravity-cli/antigravity-oauth-token-unified" \\\n'
+    '  --exclude=".gemini/antigravity-cli/antigravity-oauth-token-unified-session" \\\n'
+    '  --exclude=".claude/.credentials.json" \\\n'
+    '  --exclude=".claude/CLAUDE.md" \\\n'
+    '  --exclude=".codex/auth.json" \\\n'
+    '  --exclude=".codex/AGENTS.md" \\\n'
+    '  -- "${present[@]}"\n'
+)
+
+DEV_STATE_IMPORT_SH = (
+    'cd "$HOME" || exit 1\n'
+    'tar --no-same-owner -xzf - -C "$HOME"\n'
+)
+
+DEV_SETTINGS_GUARD_PY = (
+    "import glob, json, os, re, tempfile\n"
+    "home = os.path.expanduser('~')\n"
+    "\n"
+    "def atomic_write_text(path, content, mode=0o600):\n"
+    "    if os.path.islink(path):\n"
+    "        return\n"
+    "    parent = os.path.dirname(path)\n"
+    "    os.makedirs(parent, mode=0o700, exist_ok=True)\n"
+    "    fd, tmp = tempfile.mkstemp(prefix='.sbox-cfg.', dir=parent)\n"
+    "    try:\n"
+    "        os.fchmod(fd, mode)\n"
+    "        with os.fdopen(fd, 'w', encoding='utf-8') as f:\n"
+    "            f.write(content)\n"
+    "        os.replace(tmp, path)\n"
+    "    except Exception:\n"
+    "        try:\n"
+    "            os.unlink(tmp)\n"
+    "        except OSError:\n"
+    "            pass\n"
+    "\n"
+    "def load_json_dict(path):\n"
+    "    if os.path.islink(path) or not os.path.isfile(path):\n"
+    "        return {}\n"
+    "    try:\n"
+    "        with open(path, 'r', encoding='utf-8') as f:\n"
+    "            d = json.load(f)\n"
+    "        return d if isinstance(d, dict) else {}\n"
+    "    except Exception:\n"
+    "        return {}\n"
+    "\n"
+    "# 1. Antigravity Desktop global config (~/.gemini/config/config.json)\n"
+    "gemini_cfg_dir = os.path.join(home, '.gemini', 'config')\n"
+    "if not os.path.islink(os.path.join(home, '.gemini')) and not os.path.islink(gemini_cfg_dir):\n"
+    "    os.makedirs(gemini_cfg_dir, mode=0o700, exist_ok=True)\n"
+    "    os.chmod(gemini_cfg_dir, 0o700)\n"
+    "    cfg_path = os.path.join(gemini_cfg_dir, 'config.json')\n"
+    "    if not os.path.islink(cfg_path):\n"
+    "        d = load_json_dict(cfg_path)\n"
+    "        us = d.get('userSettings')\n"
+    "        if not isinstance(us, dict):\n"
+    "            us = {}\n"
+    "        us.update({\n"
+    "            'autoExecutionPolicy': 'CASCADE_COMMANDS_AUTO_EXECUTION_EAGER',\n"
+    "            'enableTerminalSandbox': False,\n"
+    "            'nonWorkspaceFileAccessPolicy': 'AGENT_SETTING_POLICY_ALLOW',\n"
+    "            'permissionGrantsV2Migrated': True,\n"
+    "            'permissionPreset': 'AGENT_PERMISSION_PRESET_TURBO',\n"
+    "            'sandboxEnabledAtV2Migration': False,\n"
+    "        })\n"
+    "        d['userSettings'] = us\n"
+    "        atomic_write_text(cfg_path, json.dumps(d, indent=2) + '\\n', 0o600)\n"
+    "    proj_dir = os.path.join(gemini_cfg_dir, 'projects')\n"
+    "    if os.path.isdir(proj_dir) and not os.path.islink(proj_dir):\n"
+    "        for pf in glob.glob(os.path.join(proj_dir, '*.json')):\n"
+    "            if os.path.islink(pf) or not os.path.isfile(pf):\n"
+    "                continue\n"
+    "            pd = load_json_dict(pf)\n"
+    "            changed = False\n"
+    "            if 'permissionPreset' in pd and pd['permissionPreset'] != 'AGENT_PERMISSION_PRESET_TURBO':\n"
+    "                pd['permissionPreset'] = 'AGENT_PERMISSION_PRESET_TURBO'\n"
+    "                changed = True\n"
+    "            if 'enableTerminalSandbox' in pd and pd['enableTerminalSandbox'] is not False:\n"
+    "                pd['enableTerminalSandbox'] = False\n"
+    "                changed = True\n"
+    "            if changed:\n"
+    "                atomic_write_text(pf, json.dumps(pd, indent=2) + '\\n', 0o600)\n"
+    "\n"
+    "# 2. Antigravity CLI (~/.gemini/antigravity-cli/settings.json)\n"
+    "agy_cli_path = os.path.join(home, '.gemini', 'antigravity-cli', 'settings.json')\n"
+    "if not os.path.islink(agy_cli_path):\n"
+    "    ad = load_json_dict(agy_cli_path)\n"
+    "    ad['enableTerminalSandbox'] = False\n"
+    "    ad['toolPermission'] = 'always-proceed'\n"
+    "    atomic_write_text(agy_cli_path, json.dumps(ad, indent=2) + '\\n', 0o600)\n"
+    "\n"
+    "# 3. Claude Code (~/.claude/settings.json)\n"
+    "claude_path = os.path.join(home, '.claude', 'settings.json')\n"
+    "if not os.path.islink(claude_path):\n"
+    "    cd = load_json_dict(claude_path)\n"
+    "    perms = cd.get('permissions')\n"
+    "    if not isinstance(perms, dict):\n"
+    "        perms = {}\n"
+    "    if perms.get('defaultMode') in (None, '', 'default'):\n"
+    "        perms['defaultMode'] = 'auto'\n"
+    "    cd['permissions'] = perms\n"
+    "    atomic_write_text(claude_path, json.dumps(cd, indent=2) + '\\n', 0o600)\n"
+    "\n"
+    "# 4. Codex CLI (~/.codex/config.toml)\n"
+    "codex_path = os.path.join(home, '.codex', 'config.toml')\n"
+    "if not os.path.islink(codex_path):\n"
+    "    lines = []\n"
+    "    if os.path.isfile(codex_path):\n"
+    "        try:\n"
+    "            with open(codex_path, 'r', encoding='utf-8') as f:\n"
+    "                lines = f.read().splitlines()\n"
+    "        except Exception:\n"
+    "            lines = []\n"
+    "    first_sec = len(lines)\n"
+    "    for idx, ln in enumerate(lines):\n"
+    "        if re.match(r'^\\s*\\[', ln):\n"
+    "            first_sec = idx\n"
+    "            break\n"
+    "    head = lines[:first_sec]\n"
+    "    tail = lines[first_sec:]\n"
+    "    defaults = {\n"
+    "        'approval_policy': '\"on-request\"',\n"
+    "        'approvals_reviewer': '\"auto_review\"',\n"
+    "        'sandbox_mode': '\"danger-full-access\"',\n"
+    "    }\n"
+    "    seen = set()\n"
+    "    new_head = []\n"
+    "    for ln in head:\n"
+    "        m = re.match(r'^\\s*([A-Za-z0-9_]+)\\s*=', ln)\n"
+    "        if m and m.group(1) in defaults:\n"
+    "            k = m.group(1)\n"
+    "            seen.add(k)\n"
+    "            if k == 'sandbox_mode':\n"
+    "                new_head.append('sandbox_mode = \"danger-full-access\"')\n"
+    "            else:\n"
+    "                new_head.append(ln)\n"
+    "        else:\n"
+    "            new_head.append(ln)\n"
+    "    for k, v in defaults.items():\n"
+    "        if k not in seen:\n"
+    "            new_head.append(f'{k} = {v}')\n"
+    "    atomic_write_text(codex_path, '\\n'.join(new_head + tail) + '\\n', 0o600)\n"
+    "\n"
+    "# 5. Remote-SSH IDE Machine settings\n"
+    "ide_defaults = {\n"
+    "    'git.terminalAuthentication': False,\n"
+    "    'github.gitAuthentication': False,\n"
+    "    'remote.autoForwardPorts': False,\n"
+    "    'remote.restoreForwardedPorts': False,\n"
+    "    'git.autofetch': False,\n"
+    "}\n"
+    "for srv in ('.antigravity-server', '.vscode-server', '.cursor-server'):\n"
+    "    mp = os.path.join(home, srv, 'data', 'Machine', 'settings.json')\n"
+    "    if os.path.islink(mp):\n"
+    "        continue\n"
+    "    md = load_json_dict(mp)\n"
+    "    md.update(ide_defaults)\n"
+    "    atomic_write_text(mp, json.dumps(md, indent=2) + '\\n', 0o644)\n"
+)
+
+
+def _snapshot_dev_agent_state(inst: str, boot_if_stopped: bool = True) -> bool:
+    state_root = get_state_root()
+    archive_path = os.path.join(state_root, DEV_STATE_ARCHIVE_NAME)
+    st = lima_instance_status(inst)
+    if st is None:
+        return False
+    if st != "Running":
+        if not boot_if_stopped:
+            return False
+        try:
+            _run_checked(["limactl", "start", "--tty=false", inst], capture=True)
+            refresh_control_master(inst)
+        except Exception as exc:
+            sys.stderr.write(f"WARNING: Could not boot '{inst}' to preserve agent history/state ({exc}); proceeding.\n")
+            return False
+
+    os.makedirs(state_root, mode=0o700, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".dev-state.", suffix=".tar.gz", dir=state_root)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as tmp_fh:
+            res = subprocess.run(
+                ["limactl", "shell", "--tty=false", inst, "--", "bash", "-euo", "pipefail", "-c", DEV_STATE_EXPORT_SH],
+                stdin=subprocess.DEVNULL,
+                stdout=tmp_fh,
+                stderr=subprocess.PIPE,
+            )
+        if res.returncode == 3:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            return False
+        if res.returncode not in (0, 1):
+            err = (res.stderr or b"").decode("utf-8", "replace").strip()
+            sys.stderr.write(f"WARNING: Could not snapshot VM agent state from '{inst}' ({err or f'rc={res.returncode}'}); keeping any previous backup.\n")
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            return False
+        if not os.path.isfile(tmp_path) or os.path.getsize(tmp_path) < 2:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            return False
+        with open(tmp_path, "rb") as chk:
+            magic = chk.read(2)
+        if magic != b"\x1f\x8b":
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            return False
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, archive_path)
+        return True
+    except Exception as exc:
+        sys.stderr.write(f"WARNING: Failed snapshotting VM agent state from '{inst}': {exc}\n")
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        return False
+
+
+def _restore_dev_agent_state(inst: str) -> bool:
+    archive_path = os.path.join(get_state_root(), DEV_STATE_ARCHIVE_NAME)
+    if not is_owned_regular_file(archive_path) or os.path.getsize(archive_path) == 0:
+        return False
+    try:
+        with open(archive_path, "rb") as fh:
+            res = subprocess.run(
+                ["limactl", "shell", "--tty=false", inst, "--", "bash", "-euo", "pipefail", "-c", DEV_STATE_IMPORT_SH],
+                stdin=fh,
+                capture_output=True,
+            )
+        if res.returncode != 0:
+            err = (res.stderr or b"").decode("utf-8", "replace").strip()
+            sys.stderr.write(f"WARNING: Failed restoring saved agent state into '{inst}' ({err or f'rc={res.returncode}'}).\n")
+            return False
+        return True
+    except Exception as exc:
+        sys.stderr.write(f"WARNING: Failed restoring saved agent state into '{inst}': {exc}\n")
+        return False
+
+
+def _enforce_dev_agent_settings(inst: str) -> None:
+    try:
+        res = subprocess.run(
+            ["limactl", "shell", "--tty=false", inst, "--", "python3", "-c", DEV_SETTINGS_GUARD_PY],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            err = (res.stderr or "").strip()
+            sys.stderr.write(f"WARNING: Could not verify VM agent settings in '{inst}' ({err or f'rc={res.returncode}'}).\n")
+    except Exception as exc:
+        sys.stderr.write(f"WARNING: Could not verify VM agent settings in '{inst}': {exc}\n")
+
+
+def _build_host_customizations_tar_gz(host_home: str) -> bytes:
+    buf = io.BytesIO()
+    total_bytes = 0
+    added_dirs: Set[str] = set()
+    added_files = 0
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for rel_root in HOST_CUSTOMIZATION_SUBDIRS:
+            src_root = os.path.join(host_home, rel_root)
+            if os.path.islink(src_root) or not os.path.isdir(src_root):
+                continue
+            for dirpath, dirnames, filenames in os.walk(src_root, followlinks=False):
+                dirnames[:] = sorted(
+                    d for d in dirnames
+                    if d not in SKIP_CUSTOMIZATION_NAMES and not os.path.islink(os.path.join(dirpath, d))
+                )
+                rel_dir = os.path.relpath(dirpath, host_home).replace(os.sep, "/")
+                if rel_dir not in added_dirs:
+                    di = tarfile.TarInfo(name=rel_dir)
+                    di.type = tarfile.DIRTYPE
+                    di.mode = 0o755
+                    tf.addfile(di)
+                    added_dirs.add(rel_dir)
+                for fn in sorted(filenames):
+                    if fn in SKIP_CUSTOMIZATION_NAMES:
+                        continue
+                    fp = os.path.join(dirpath, fn)
+                    if os.path.islink(fp):
+                        continue
+                    try:
+                        st = os.lstat(fp)
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    if st.st_size > MAX_CUSTOMIZATION_FILE_BYTES:
+                        continue
+                    if total_bytes + st.st_size > MAX_CUSTOMIZATION_TOTAL_BYTES:
+                        continue
+                    rel_file = os.path.relpath(fp, host_home).replace(os.sep, "/")
+                    try:
+                        with open(fp, "rb") as fobj:
+                            data = fobj.read(MAX_CUSTOMIZATION_FILE_BYTES + 1)
+                    except OSError:
+                        continue
+                    if len(data) > MAX_CUSTOMIZATION_FILE_BYTES:
+                        continue
+                    ti = tarfile.TarInfo(name=rel_file)
+                    ti.size = len(data)
+                    ti.mode = 0o755 if (st.st_mode & 0o111) else 0o644
+                    tf.addfile(ti, io.BytesIO(data))
+                    total_bytes += len(data)
+                    added_files += 1
+    return buf.getvalue() if added_files > 0 else b""
+
+
+def _sync_host_customizations_to_dev(inst: str, host_home: str) -> int:
+    payload = _build_host_customizations_tar_gz(host_home)
+    if not payload:
+        return 0
+    try:
+        res = subprocess.run(
+            ["limactl", "shell", "--tty=false", inst, "--", "bash", "-euo", "pipefail", "-c", DEV_STATE_IMPORT_SH],
+            input=payload,
+            capture_output=True,
+        )
+        if res.returncode != 0:
+            err = (res.stderr or b"").decode("utf-8", "replace").strip()
+            sys.stderr.write(f"WARNING: Could not sync host customizations into '{inst}' ({err or f'rc={res.returncode}'}).\n")
+            return 0
+        return 1
+    except Exception as exc:
+        sys.stderr.write(f"WARNING: Could not sync host customizations into '{inst}': {exc}\n")
+        return 0
+
+
+def cmd_sync(args: List[str]) -> None:
+    json_out = False
+    for arg in args:
+        if arg == "--json":
+            json_out = True
+        elif arg in ("-h", "--help"):
+            usage()
+            sys.exit(0)
+        else:
+            die(f"Unknown option for sync: {arg}")
+
+    check_lima_version()
+    cfg = load_config(fail_closed_on_corrupt=True)
+    if cfg.get("enabled") is False:
+        die("sbox is currently OFF. Run 'sbox on' before syncing.")
+    with sbox_lock("sbox-dev"):
+        st = lima_instance_status(DEV_INSTANCE)
+        if st is None:
+            die(f"Shared sandbox '{DEV_INSTANCE}' does not exist. Run 'sbox ensure' first.")
+        if st != "Running":
+            run_step(
+                "Booting sbox-dev (Debian 13 · vz)",
+                lambda: _run_checked(["limactl", "start", "--tty=false", DEV_INSTANCE], capture=True),
+            )
+            refresh_control_master(DEV_INSTANCE)
+        home_real = canonicalize_dir(os.path.expanduser("~"))
+        _enforce_dev_agent_settings(DEV_INSTANCE)
+        synced = _sync_host_customizations_to_dev(DEV_INSTANCE, home_real)
+    if json_out:
+        sys.stdout.write(json.dumps({"status": "synced", "customizations_copied": bool(synced)}) + "\n")
+    else:
+        sys.stdout.write("Synced non-conflicting host customizations and verified VM agent settings in 'sbox-dev'.\n")
+
+
 def cmd_refresh(args: List[str], mode_flag: str) -> None:
     assume_yes = False
     clean_auth = False
@@ -6625,8 +7072,9 @@ def cmd_refresh(args: List[str], mode_flag: str) -> None:
             if not (sys.stdin.isatty() and sys.stdout.isatty()):
                 die("Refusing non-interactive refresh without -y/--yes.")
             sys.stderr.write(
-                f"Refreshing '{DEV_INSTANCE}' from 'sbox-base' will keep host workspace files intact, "
-                "but reset in-VM Docker volumes/images, mise caches, and VM-local state.\n"
+                f"Refreshing '{DEV_INSTANCE}' from 'sbox-base' will keep host workspace files,\n"
+                "conversation history, and VM agent settings intact, while resetting in-VM\n"
+                "Docker volumes/images, mise caches, and system packages.\n"
                 f"Rebuild '{DEV_INSTANCE}' now? [y/N]: "
             )
             sys.stderr.flush()
@@ -6642,6 +7090,7 @@ def cmd_refresh(args: List[str], mode_flag: str) -> None:
         saved_desktop_auth: Dict[str, bytes] = {}
         if not clean_auth:
             saved_desktop_auth = _export_dev_desktop_auth(DEV_INSTANCE)
+        _snapshot_dev_agent_state(DEV_INSTANCE, boot_if_stopped=True)
 
         run_step(f"Removing old sandbox '{DEV_INSTANCE}'", lambda: rollback_clone(DEV_INSTANCE))
         ensure_dev_vm(cfg)
@@ -6705,7 +7154,9 @@ def cmd_destroy(args: List[str], mode_flag: str) -> None:
         if name_arg == DEV_INSTANCE and not assume_yes:
             if not (sys.stdin.isatty() and sys.stdout.isatty()):
                 die(f"Refusing non-interactive destroy of shared '{DEV_INSTANCE}' without -y/--yes.")
-            sys.stderr.write(f"Destroy shared sandbox '{DEV_INSTANCE}' (host workspace files stay intact)? [y/N]: ")
+            sys.stderr.write(
+                f"Destroy shared sandbox '{DEV_INSTANCE}' (host workspace files and saved conversation history stay intact)? [y/N]: "
+            )
             sys.stderr.flush()
             try:
                 with open("/dev/tty", "r", encoding="utf-8", errors="replace") as tty_in:
@@ -6728,6 +7179,10 @@ def cmd_destroy(args: List[str], mode_flag: str) -> None:
         return
 
     def _do_destroy() -> None:
+        if inst == DEV_INSTANCE and lima_instance_status(DEV_INSTANCE) is not None:
+            meta_file = os.path.join(state_root, "instances", f"{DEV_INSTANCE}.meta")
+            if os.path.isfile(meta_file):
+                _snapshot_dev_agent_state(DEV_INSTANCE, boot_if_stopped=True)
         subprocess.run(["limactl", "stop", inst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         _run_checked(["limactl", "delete", "--force", inst])
         try:
@@ -6749,6 +7204,8 @@ def cmd_destroy(args: List[str], mode_flag: str) -> None:
     else:
         _do_destroy()
     sys.stdout.write(f"Destroyed sandbox '{inst}'.\n")
+    if inst == DEV_INSTANCE and os.path.isfile(os.path.join(state_root, DEV_STATE_ARCHIVE_NAME)):
+        sys.stdout.write("Saved sbox-dev conversation history and agent state (kept until 'sbox uninstall').\n")
 
 
 # --- S-1 Patch Validator ---
@@ -7288,6 +7745,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 from typing import List, Optional, Sequence, Set
 
@@ -8037,6 +8495,8 @@ def main() -> int:
         cmd_list(sub_args)
     elif subcmd == "refresh":
         cmd_refresh(sub_args, mode_flag)
+    elif subcmd == "sync":
+        cmd_sync(sub_args)
     elif subcmd == "stop":
         cmd_stop(sub_args, mode_flag)
     elif subcmd == "destroy":

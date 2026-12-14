@@ -732,6 +732,21 @@ else
   fail "M2: validate-patch failed warn-and-list check"
 fi
 
+# SboxMenu.swift invariants for Antigravity launch and uninstall warning
+MENUBAR_SWIFT="$REPO_ROOT/skills/agent-sandbox-bootstrap/menubar/SboxMenu.swift"
+if grep -Fq 'config.arguments = ["--ssh-host=sbox"]' "$MENUBAR_SWIFT" && \
+   ! grep -Fq 'createsNewApplicationInstance' "$MENUBAR_SWIFT"; then
+  pass "SboxMenu.swift openAntigravity launches with --ssh-host=sbox without createsNewApplicationInstance"
+else
+  fail "SboxMenu.swift openAntigravity invariant check failed"
+fi
+
+if grep -Fq "conversation history" "$MENUBAR_SWIFT"; then
+  pass "SboxMenu.swift uninstall confirmation warns about conversation history deletion"
+else
+  fail "SboxMenu.swift uninstall confirmation missing conversation history warning"
+fi
+
 echo ""
 echo "Layer 0 Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed."
 [[ "$FAIL_COUNT" -eq 0 ]]
