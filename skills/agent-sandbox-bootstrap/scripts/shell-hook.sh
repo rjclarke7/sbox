@@ -25,6 +25,20 @@ unset _asb_agents_file _asb_uid _asb_line
 
 _asb_run_tool() {
   _asb_tool="$1"; shift
+  _asb_state_root="${AGENT_SANDBOX_STATE_ROOT:-$HOME/.local/state/agent-sandbox}"
+  _asb_disabled="$_asb_state_root/disabled"
+  if [ -f "$_asb_disabled" ] && [ ! -L "$_asb_disabled" ]; then
+    _asb_duid="$(stat -f '%u' "$_asb_disabled" 2>/dev/null || stat -c '%u' "$_asb_disabled" 2>/dev/null || true)"
+    if [ -n "$_asb_duid" ] && [ "$_asb_duid" = "$(id -u)" ]; then
+      unset _asb_state_root _asb_disabled _asb_duid
+      _asb_rc=0
+      command "$_asb_tool" ${1+"$@"} || _asb_rc=$?
+      set -- "$_asb_rc"
+      unset _asb_tool _asb_rc
+      return "$1"
+    fi
+  fi
+  unset _asb_state_root _asb_disabled _asb_duid
   _asb_hb_sbox="${HOMEBREW_PREFIX:-/opt/homebrew}/bin/sbox"
   if [ -x "$HOME/.local/bin/sbox" ]; then _asb_sbox="$HOME/.local/bin/sbox"
   elif [ -x "$_asb_hb_sbox" ]; then _asb_sbox="$_asb_hb_sbox"
@@ -32,8 +46,13 @@ _asb_run_tool() {
   elif [ -x "/usr/local/bin/sbox" ]; then _asb_sbox="/usr/local/bin/sbox"
   else _asb_sbox="$HOME/.local/bin/sbox"; fi
   unset _asb_hb_sbox
+  if [ ! -x "$_asb_sbox" ]; then
+    printf '%s\n' "agent-sandbox: 'sbox' binary not found at '$_asb_sbox'. Reinstall sbox, remove the hook from your shell rc file, or run 'command $_asb_tool'." >&2
+    unset _asb_tool _asb_sbox
+    return 127
+  fi
   _asb_rc=0
-  SBOX_CALLER="$_asb_sbox" "$_asb_sbox" _gate "$_asb_tool" || _asb_rc=$?
+  "$_asb_sbox" _gate "$_asb_tool" || _asb_rc=$?
   if [ "$_asb_rc" -eq 24 ]; then
     _asb_choice=""
     if ! IFS= read -r _asb_choice </dev/tty; then
@@ -41,7 +60,7 @@ _asb_run_tool() {
       _asb_rc=130
     else
       _asb_rc=0
-      SBOX_CALLER="$_asb_sbox" "$_asb_sbox" _gate "$_asb_tool" --choice "$_asb_choice" || _asb_rc=$?
+      "$_asb_sbox" _gate "$_asb_tool" --choice "$_asb_choice" || _asb_rc=$?
     fi
     unset _asb_choice
   fi

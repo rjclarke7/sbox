@@ -1,43 +1,53 @@
 #compdef sbox
 
 _sbox() {
-  local -a preflags subcommands agents auth_modes
+  local -a preflags subcommands agents auth_modes ui_actions forward_actions agents_actions
 
   preflags=(
     '--strict[Target --strict mode (RO host mount, zero-credential base)]'
-    '--vm-dev[Target vm-dev mode (RW host mount)]'
+    '--vm-dev[Target shared sbox-dev mode (RW host mount; default)]'
+    '--host[Run agent directly on host without sandboxing (forbids --strict)]'
     '--allow-strict[Allow forward against a --strict VM]'
     '--version[Print sbox version and exit]'
     {-h,--help}'[Show help message]'
   )
 
   agents=(
-    'claude:Launch Claude Code inside project sandbox'
-    'codex:Launch Codex CLI inside project sandbox'
-    'agy:Launch Antigravity CLI inside project sandbox'
+    'claude:Launch Claude Code inside sandbox'
+    'codex:Launch Codex CLI inside sandbox'
+    'agy:Launch Antigravity CLI inside sandbox'
   )
 
   subcommands=(
-    'shell:Open interactive shell inside project sandbox'
-    'ensure:Ensure base is sealed and project VM is ready'
-    'exec:Run command inside project sandbox'
-    'forward:Forward one or more guest ports to host 127.0.0.1'
-    'setup:Interactive one-shot setup (install + update + login)'
+    'shell:Open interactive shell inside sandbox'
+    'ensure:Ensure base is sealed and sandbox VM is ready'
+    'exec:Run command inside sandbox'
+    'on:Enable global sandboxing and SSH broker'
+    'off:Disable global sandboxing and stop sbox-dev'
+    'status:Show global state, enabled agents, sbox-dev status, sessions, mounts, and forwards'
+    'agents:View or update enabled coding agents (claude, codex, agy)'
+    'mount:Mount a host directory into sbox-dev'
+    'unmount:Unmount a host directory from sbox-dev'
+    'mounts:List default workspace and mounted directories'
+    'config:View or update sbox configuration'
+    'ui:Manage the macOS Menu Bar app (SboxMenu.app)'
+    'forward:Forward guest ports to host 127.0.0.1 or manage broker forwards'
+    'setup:Interactive one-shot setup (install + update + login + sbox-dev)'
     'update:Build/rebuild and seal base sandboxes'
-    'login:Sign enabled agents into sbox-base and sync to vm-dev VMs'
-    'install:Install CLI, runtime assets, and optional shell hook'
-    'uninstall:Remove tracked sbox VMs, CLI, state, and RC blocks'
+    'login:Sign enabled agents into sbox-base and sync to sbox-dev'
+    'install:Install CLI, runtime assets, config.json, and optional shell hook'
+    'uninstall:Remove tracked sbox VMs, LaunchAgents, SSH block, CLI, state, and RC blocks'
     'list:List all sbox VMs, modes, status, disk, and workspace'
-    'refresh:Rebuild project sandbox VM from latest sealed base'
-    'stop:Stop project sandbox VM'
-    'destroy:Delete project sandbox VM and metadata'
+    'refresh:Rebuild sandbox VM from latest sealed base'
+    'stop:Stop sbox-dev or CWD --strict VM'
+    'destroy:Delete --strict VM or named VM'
     'export-patch:Export validated per-repo patches from --strict VM'
     'validate-patch:Validate a patch file against security rules'
     'verify:Verify isolation and security invariants of a running VM'
     'stage-strict:Stage workspace(s) into /workspace-rw'
     'create:Create and verify a standalone sandbox VM'
     'export-script:Emit a self-contained Python bootstrap script'
-    'forget:Clear saved dir-prefs entry for CWD / project root'
+    'forget:Deprecated (prints migration notice for sbox on/off and unmount)'
   )
 
   auth_modes=(
@@ -50,10 +60,32 @@ _sbox() {
     'agy=google:Google account (authorization code)'
   )
 
-  local i=2 cmd=""
+  ui_actions=(
+    'start:Build if needed and start SboxMenu.app'
+    'stop:Stop SboxMenu.app'
+    'rebuild:Recompile and restart SboxMenu.app'
+    'status:Show SboxMenu.app status'
+  )
+
+  forward_actions=(
+    'add:Add a background broker port forward (host_port guest_port)'
+    'remove:Remove a background broker port forward (host_port)'
+    'list:List active background broker port forwards'
+  )
+
+  agents_actions=(
+    'list:List enabled and available coding agents'
+    'set:Set enabled coding agents (comma-separated)'
+  )
+
+  local i=2 cmd="" cmd_idx=0 has_host=0
   while (( i < CURRENT )); do
     case "${words[i]}" in
       --strict|--vm-dev|--allow-strict)
+        (( i++ ))
+        ;;
+      --host)
+        has_host=1
         (( i++ ))
         ;;
       -*)
@@ -61,6 +93,7 @@ _sbox() {
         ;;
       *)
         cmd="${words[i]}"
+        cmd_idx=$i
         break
         ;;
     esac
@@ -69,6 +102,8 @@ _sbox() {
   if [[ -z "$cmd" ]]; then
     if [[ "${words[CURRENT]}" == -* ]]; then
       _describe -t flags 'sbox flags' preflags
+    elif (( has_host )); then
+      _describe -t agents 'coding agents' agents
     else
       _describe -t agents 'coding agents' agents
       _describe -t commands 'subcommands' subcommands
@@ -77,12 +112,86 @@ _sbox() {
   fi
 
   case "$cmd" in
+    on|off|list)
+      _arguments '(-h --help)'{-h,--help}'[Show help]'
+      ;;
+    status|mounts)
+      _arguments \
+        '--json[Output JSON]' \
+        '(-h --help)'{-h,--help}'[Show help]'
+      ;;
+    agents)
+      if (( CURRENT == cmd_idx + 1 )); then
+        if [[ "${words[CURRENT]}" == -* ]]; then
+          _arguments \
+            '--json[Output JSON]' \
+            '(-h --help)'{-h,--help}'[Show help]'
+        else
+          _describe -t agents-actions 'agents subcommand' agents_actions
+        fi
+      elif [[ "${words[cmd_idx+1]}" == "set" ]]; then
+        _arguments \
+          '--no-login[Skip interactive sign-in for newly added agents]' \
+          '(-y --yes)'{-y,--yes}'[Skip confirmation prompt when rebuilding sbox-dev]' \
+          '(-h --help)'{-h,--help}'[Show help]' \
+          ':agents:(claude codex agy claude,codex claude,agy codex,agy claude,codex,agy)'
+      else
+        _arguments \
+          '--json[Output JSON]' \
+          '(-h --help)'{-h,--help}'[Show help]'
+      fi
+      ;;
+    mount|unmount)
+      _arguments \
+        '--restart[Restart sbox-dev to apply changes]' \
+        '--no-restart[Do not restart sbox-dev]' \
+        '--json[Output JSON]' \
+        '(-h --help)'{-h,--help}'[Show help]' \
+        '*:directory:_files -/'
+      ;;
+    config)
+      _arguments \
+        '--default-workspace[Set default workspace directory]:directory:_files -/' \
+        '--idle-timeout[Idle auto-sleep timeout in minutes (0..1440)]:minutes:(0 15 30 45 60 120)' \
+        '--cpus[vCPUs for sbox-dev]:cpus:(2 4 6 8)' \
+        '--memory[Memory in GiB for sbox-dev]:memory:(4 6 8 12 16)' \
+        '--disk[Disk size in GiB for sbox-dev]:disk:(60 80 100 120)' \
+        '--broker-port[SSH broker TCP port on 127.0.0.1]:port:' \
+        '--restart[Restart sbox-dev if needed]' \
+        '--no-restart[Do not restart sbox-dev]' \
+        '--json[Output JSON]' \
+        '(-h --help)'{-h,--help}'[Show help]'
+      ;;
+    ui)
+      if (( CURRENT == cmd_idx + 1 )); then
+        if [[ "${words[CURRENT]}" == -* ]]; then
+          _arguments '(-h --help)'{-h,--help}'[Show help]'
+        else
+          _describe -t ui-actions 'ui action' ui_actions
+        fi
+      fi
+      ;;
+    forward)
+      if (( CURRENT == cmd_idx + 1 )); then
+        if [[ "${words[CURRENT]}" == -* ]]; then
+          _arguments '(-h --help)'{-h,--help}'[Show help]'
+        else
+          _describe -t forward-actions 'forward subcommand' forward_actions
+        fi
+      else
+        _arguments \
+          '--json[Output JSON]' \
+          '(-h --help)'{-h,--help}'[Show help]'
+      fi
+      ;;
     setup)
       _arguments \
         '--agents[Comma-separated enabled agents]:agents:(claude codex agy claude,codex claude,agy codex,agy claude,codex,agy)' \
+        '--default-workspace[Default sandbox workspace directory]:directory:_files -/' \
         '--shell-hook[Enable interactive terminal prompt]' \
         '--no-shell-hook[Skip interactive terminal prompt]' \
         '--no-login[Skip sign-in step]' \
+        '--no-menubar[Skip SboxMenu.app setup]' \
         '(-h --help)'{-h,--help}'[Show help]'
       ;;
     update)
@@ -108,9 +217,15 @@ _sbox() {
         '--no-shell-hook[Skip terminal prompt setup]' \
         '(-h --help)'{-h,--help}'[Show help]'
       ;;
-    uninstall|refresh)
+    uninstall)
       _arguments \
         '(-y --yes)'{-y,--yes}'[Skip confirmation prompt]' \
+        '(-h --help)'{-h,--help}'[Show help]'
+      ;;
+    refresh)
+      _arguments \
+        '(-y --yes)'{-y,--yes}'[Skip confirmation prompt]' \
+        '--clean-auth[Discard saved desktop OAuth tokens during sbox-dev refresh]' \
         '(-h --help)'{-h,--help}'[Show help]'
       ;;
     export-patch)
@@ -138,6 +253,7 @@ _sbox() {
     destroy)
       _arguments \
         '--name[Instance name]:instance:' \
+        '(-y --yes)'{-y,--yes}'[Skip confirmation prompt]' \
         '(-h --help)'{-h,--help}'[Show help]'
       ;;
     verify)

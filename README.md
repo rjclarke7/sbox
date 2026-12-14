@@ -14,7 +14,7 @@
 [![Agents: Claude · AGY · Codex](https://img.shields.io/badge/Agents-Claude%20%C2%B7%20AGY%20%C2%B7%20Codex-6E40C9)](#-quick-start)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-*One portable **Agent Skill** & fast **host CLI** for running **Claude Code**, **Antigravity (`agy`)**, and **Codex CLI** inside isolated Apple Silicon Linux VMs, with their own Docker, dev tools, ~5–10s per-project startup, and zero host credentials.*
+*One portable **Agent Skill**, fast **host CLI**, fixed-port **SSH broker (`Host sbox`)**, and native **Menu Bar padlock** for running **Antigravity Desktop**, **Antigravity IDE**, **Claude Code**, **`agy`**, and **Codex CLI** inside isolated Apple Silicon Linux VMs.*
 
 </div>
 
@@ -22,13 +22,13 @@
 
 ## ✨ Why `sbox`?
 
-Running autonomous coding agents directly on your Mac means choosing between **endless permission prompts** or **exposing your home folder, SSH keys, cloud credentials, and local network**. `sbox` removes that trade-off:
+Running autonomous coding agents directly on your Mac means choosing between **endless permission prompts** or **exposing your home folder, SSH keys, cloud credentials, and local network**. `sbox` removes that trade-off across desktop, IDE, and terminal workflows:
 
-- ⚡ **Unencumbered speed, real isolation:** Agents get a full Debian 13 Linux sandbox with private Docker, `mise`, Playwright OS deps, disk-backed `/tmp`, and optional Rosetta 2 (`linux/amd64`). Inner agent sandboxes use streamlined defaults (Claude `auto`, Codex `auto_review`, Antigravity `always-proceed`) because the VM itself is the primary isolation boundary.
-- 🚀 **5–10 second project startup, non-destructive updates:** Build two sealed base VMs once (~2–4 min). New projects clone via APFS Copy-on-Write in seconds and resume in ~1s when warm. `sbox login` syncs refreshed logins into existing `vm-dev` sandboxes without wiping Docker volumes or caches, and `sbox update` lets you rebuild projects on your own schedule with `sbox refresh`.
-- 💻 **Keep your Mac IDE workflow:** In standard mode (`vm-dev`), edits sync live with your project folder so you can review diffs, browse files, and use your favorite macOS editor as usual, with opt-in multi-port previewing (`sbox forward 3000 8080:8000`).
-- 🛡️ **Zero-trust `--strict` mode for untrusted repos:** Clones from a separate zero-credential base (`sbox-base-clean`) with a **read-only** host mount, then exports screened per-repo `.patch` files for you to review before applying.
-- 🔌 **Cross-harness by design:** Ships as a single portable **Agent Skill** with native plugin manifests for **Antigravity**, **Claude Code**, and **Codex CLI**, or installs via Homebrew (`brew install rjclarke7/tap/sbox`) with tab completions.
+- ⚡ **Unencumbered speed, real isolation:** Agents get a Debian 13 Linux sandbox with private Docker, `mise`, Playwright OS deps, disk-backed `/tmp`, and optional Rosetta 2 (`linux/amd64`). Inner agent settings use streamlined defaults (Claude `auto`, Codex `auto_review`, Antigravity `always-proceed`) because the VM itself is the primary isolation boundary.
+- 🖥️ **Desktop, IDE & CLI in one shared sandbox (`sbox-dev`):** By default, `sbox` runs one warm shared VM (`sbox-dev`) with `~/sbox-workspace` mounted plus any extra folders you add via `sbox mount` or the Menu Bar (`+ Mount Folder…`). Mounted `$HOME` folders appear at matching paths inside the VM, and a `launchd` SSH broker (`Host sbox` in `~/.ssh/config`) auto-wakes `sbox-dev` on connect (~3–5s) and auto-sleeps when idle.
+- 🔒 **Global On/Off padlock & native Menu Bar app:** Flip sandboxing on/off globally with `sbox on` / `sbox off` or the `🔒` / `🔓` SwiftUI Menu Bar app (`SboxMenu.app`, locally compiled via Xcode CLT `swiftc` with zero Gatekeeper quarantine). When OFF, terminal hooks pass through in 0ms, `sbox-dev` stops, and the SSH broker refuses connections.
+- 🛡️ **Zero-trust `--strict` mode for untrusted repos:** Clones from a separate zero-credential base (`sbox-base-clean`) with a **read-only** host mount, isolated `/workspace-rw`, no SSH broker exposure, and screened per-repo `.patch` export (`sbox --strict export-patch`).
+- 🔌 **Cross-harness by design:** Ships as a single portable **Agent Skill** with native plugin manifests for **Antigravity** and **Claude Code**, or installs via Homebrew (`brew install rjclarke7/tap/sbox`) with `zsh`/`bash` tab completions.
 
 ### 🏗️ How It Works
 
@@ -40,11 +40,11 @@ Running autonomous coding agents directly on your Mac means choosing between **e
 
 | Requirement | Supported |
 | :--- | :--- |
-| **Machine & OS** | Apple Silicon Mac (`arm64`), macOS 13+ |
+| **Machine & OS** | Apple Silicon Mac (`arm64`), macOS 13+ (Ventura or newer) |
 | **VM Engine** | **Lima `>= 2.3.0`** (`brew install lima`), the only third-party host dependency |
-| **Runtime** | **Python 3** (standard library only; included with Xcode Command Line Tools or `brew install python`) |
-| **Coding Agents** | **Claude Code** (`claude`), **Antigravity CLI** (`agy`), **Codex CLI** (`codex`). **Not required on your Mac**: they are installed automatically inside the sandbox VM, so you only need accounts/logins for the ones you use. |
-| **Host Shells** | `zsh` and `bash` (optional terminal gateway prompt + tab completions via Homebrew) |
+| **Runtime & Menu Bar** | **Python 3** (stdlib only) + **Xcode Command Line Tools** (`xcode-select --install`, optional—needed to locally compile `SboxMenu.app`) |
+| **Desktop, IDE & CLI Agents** | **Antigravity Desktop**, **Antigravity IDE** (Remote-SSH via `Host sbox`), **Claude Code** (`claude`), **Antigravity CLI** (`agy`), **Codex CLI** (`codex`). CLI agents are installed inside the VM automatically; you only need logins for the ones you use. |
+| **Host Shells** | `zsh` and `bash` (optional terminal gateway hook + tab completions via Homebrew) |
 | **Rosetta 2 *(Optional)*** | Automatically enables `linux/amd64` binaries & Docker images inside VMs when Rosetta 2 is installed on the host Mac |
 
 ---
@@ -116,54 +116,48 @@ skills/agent-sandbox-bootstrap/scripts/sbox export-script --out /tmp/sbox-bootst
 
 ## 🧑‍💻 Day-to-Day Usage
 
-### 🔐 Optional Padlock Terminal Prompt
+### 🔒 Global On/Off Switch, Menu Bar Padlock & Terminal Hook
 
-Enable the shell hook during install and just keep typing `claude`, `agy`, or `codex` as usual. Whenever you're in a new project folder, a clean gateway prompt asks how to run:
-
-```text
-        .-------.
-       /  .---.  \     SANDBOX GATEWAY · claude
-       |  |   |  |     ──────────────────────────────────────
-      ╭───────────╮    Workspace : ~/code/my-app
-      │    .-.    │    FS Scope  : Workspace-only
-      │    | |    │    Secrets   : Zero host ~/.ssh / ~/.aws
-      │    `-'    │    Network   : Host localhost & LAN blocked
-      ╰───────────╯
-
-  Launch claude inside isolated sandbox?
-    [1] Yes, once (default)          [3] No, host once
-    [2] Yes, always for project      [4] No, always host (this dir)
-```
-
-- **Fail-closed by default:** Non-interactive scripts with no saved preference refuse to silently fall back to your Mac.
-- **Project-aware boundaries:** Saving "always sandbox" for a parent folder never silently applies to a nested git repo; saving "always host" applies *only* to that exact directory.
-- **Sensitive paths protected:** In `/`, `~`, `~/Library`, `~/.ssh`, `~/.aws`, and system directories, mounting is blocked and running on your Mac requires explicit confirmation.
+- **Global Switch (`sbox on` / `sbox off`):** Controls both the terminal hook and the `Host sbox` SSH broker.
+  - **ON (`🔒`):** `claude`, `agy`, and `codex` automatically run inside `sbox-dev` when invoked in a mounted folder (or prompt once to mount an unmounted non-sensitive folder). `Host sbox` wakes `sbox-dev` on SSH connect and sleeps after idle inactivity (default 45 min).
+  - **OFF (`🔓`):** Terminal hooks pass through to host binaries with 0ms overhead, `sbox-dev` is stopped, active SSH connections/forwards are closed, and the broker refuses new connections.
+  - **One-shot host run:** Run `sbox --host <claude|agy|codex> [args...]` (or `command <agent>`) for an occasional unsandboxed run without flipping the global switch.
+- **Native Menu Bar App (`SboxMenu.app`):** Compiled locally during `sbox setup` and run as a single lightweight background Menu Bar helper (`dev.sbox.menubar`) that supervises the SSH broker (manage with `sbox ui start|stop|rebuild|status`, or pass `--no-menubar` to `sbox setup` for a single headless `dev.sbox.broker` service). From the `🔒` / `🔓` menu bar icon you can toggle global ON/OFF, mount/reveal/unmount workspaces (`+ Mount Folder…`), open Antigravity, Antigravity IDE, or a sandbox shell, manage port forwards (`+ Forward Port…`), wake/sleep `sbox-dev`, or export/destroy `--strict` sandboxes.
+- **Connecting Antigravity Desktop & Antigravity IDE:** `sbox setup` adds a pinned `Host sbox` block at the top of `~/.ssh/config`. Point Antigravity Desktop or Antigravity IDE's Remote-SSH target at **`sbox`** and open your mirrored folders (such as `~/sbox-workspace` or any `sbox mount` directory)—the broker wakes `sbox-dev` automatically.
+- **Sensitive paths stay protected:** Mounting is always blocked for `/`, `~`, `~/.ssh`, `~/.aws`, all top-level `$HOME` dotdirs, `~/go`, `~/bin`, `/opt/homebrew`, `~/Library`, and system directories; non-interactive runs fail closed (`exit 126`).
 
 ### 🛠️ Everyday Commands
 
 | Command | What It Does |
 | :--- | :--- |
-| `sbox claude` / `sbox agy` / `sbox codex` | Launch an agent inside this project's sandbox *(all trailing args pass verbatim)* |
-| `sbox` *(or `sbox shell`)* | Open an interactive shell inside this project's sandbox |
-| `sbox --strict claude` | Launch in zero-credential, read-only host mount mode |
-| `sbox exec <command...>` | Run any command inside this project's sandbox |
-| `sbox forward 3000 [8080:8000 ...]` | Temporarily preview one or more sandbox dev servers in your Mac browser (`<port>` or `<host>:<guest>`, `Ctrl-C` to close) |
+| `sbox on` / `sbox off` | Turn global sandboxing ON or OFF (stopping `sbox-dev` and closing broker SSH/forwards when OFF) |
+| `sbox status [--json]` | Show global ON/OFF state, enabled agents, `sbox-dev` status/resources, active SSH/CLI sessions, mounts, and forwards |
+| `sbox agents [list \| set <list>]` | View or change enabled coding agents (`claude`, `codex`, `agy`) without re-running full setup |
+| `sbox mount [dir]` / `sbox unmount [dir]` | Add or remove a host folder from `sbox-dev` (use `--restart` / `--no-restart` if sessions are active; `sbox mounts` lists all) |
+| `sbox config [opts]` | View or update `--default-workspace`, `--idle-timeout`, `--cpus`, `--memory`, `--disk`, or `--broker-port` (`--json` supported) |
+| `sbox ui [start\|stop\|rebuild\|status]` | Manage the native SwiftUI Menu Bar app (`SboxMenu.app`) |
+| `sbox claude` / `sbox agy` / `sbox codex` | Launch an agent inside `sbox-dev` *(requires CWD inside a mounted folder; trailing args pass verbatim)* |
+| `sbox` *(or `sbox shell`)* | Open an interactive shell inside `sbox-dev` *(at mirrored CWD, or `~/sbox-workspace` when outside mounted dirs)* |
+| `sbox --host <claude\|agy\|codex> ...` | One-shot unsandboxed run on your Mac without turning off global sandboxing |
+| `sbox --strict <claude\|agy\|codex\|shell>` | Launch in per-repo zero-credential, read-only host mount mode (never exposed via `Host sbox`) |
+| `sbox exec <command...>` | Run any command inside `sbox-dev` (or `--strict` VM with `--strict`) |
+| `sbox forward <port\|host:guest>...` | Temporarily forward guest ports to `127.0.0.1` (`Ctrl-C` to close); or `sbox forward add\|remove\|list` via broker |
 | `sbox --strict export-patch [--out <dir>]` | Export validated per-repo `.patch` files (commits, edits, and new files) from a `--strict` sandbox |
-| `sbox list` | Show all `sbox` sandboxes, modes (including `(stale)` after a base update), status, disk usage, and project paths |
-| `sbox refresh [-y]` | Rebuild this project's sandbox from the latest sealed base (keeps workspace files safe; resets VM-local caches) |
-| `sbox stop` / `sbox destroy` | Stop or permanently delete this project's sandbox |
-| `sbox forget` | Clear saved terminal prompt preferences for the current folder/project |
-| `sbox setup` | All-in-one interactive setup (multiselect agents, optional shell prompt, build base VMs, and sign in) |
-| `sbox update` / `sbox login [agent]` | Rebuild base sandboxes (preserving logins) or refresh saved logins (supports `--auth <agent>=<mode>`; syncs to `vm-dev` VMs without wiping them) |
-| `sbox uninstall` | Cleanly remove tracked sandboxes, CLI, local state, and shell prompt snippets |
+| `sbox list` | Show `sbox-dev`, base VMs, any `--strict` or legacy VMs, status, disk usage, and workspace/mount summary |
+| `sbox refresh [-y] [--clean-auth]` | Rebuild `sbox-dev` (or `--strict` VM) from the latest sealed base (preserves desktop OAuth tokens unless `--clean-auth`) |
+| `sbox stop` / `sbox destroy` | Stop `sbox-dev` (or `--strict` VM); delete a `--strict` VM (or `sbox-dev` with `--name sbox-dev`) |
+| `sbox setup` | All-in-one interactive setup (agents, default workspace, shell hook, base VMs, login, `sbox-dev`, single Menu Bar + SSH broker service; `--no-menubar` for headless broker) |
+| `sbox update` / `sbox login [agent]` | Rebuild base VMs (keeping logins) or refresh agent logins (auto-opens OAuth URLs in macOS browser; `agy` seeds both CLI & Antigravity GUI) |
+| `sbox uninstall [-y]` | Cleanly remove tracked VMs, LaunchAgents, SSH `Host sbox` block, CLI, local state, and shell RC blocks |
 
 <details>
-<summary><b>💡 Working with Live Workspace Mounts (<code>vm-dev</code>)</b> (click to expand)</summary>
+<summary><b>💡 Working with Host-Mirrored Workspace Mounts (<code>sbox-dev</code>)</b> (click to expand)</summary>
 
-- **Cross-OS native artifacts:** Host macOS (`darwin/arm64`) and sandbox Linux (`linux/aarch64`) share the workspace folder live — native builds (`node_modules/` with `esbuild`/`sharp`/`better-sqlite3`, `.venv/`, or Rust `target/`) are not ABI-compatible across OSes. Install dependencies inside the VM, or point `CARGO_TARGET_DIR` / `UV_PROJECT_ENVIRONMENT` to VM-local disk (`/tmp` or `~`).
+- **1:1 Host-Mirrored Paths:** Every mounted folder under `$HOME` (default `~/sbox-workspace`, plus any `sbox mount` folder) is bind-mounted at the matching relative path under guest `$HOME` as a real directory (not a symlink), while also remaining available at `/Users/<user>/...`.
+- **Cross-OS native artifacts:** Host macOS (`darwin/arm64`) and sandbox Linux (`linux/aarch64`) share mounted folders live — native builds (`node_modules/` with `esbuild`/`sharp`/`better-sqlite3`, `.venv/`, or Rust `target/`) are not ABI-compatible across OSes. Install dependencies inside the VM, or point `CARGO_TARGET_DIR` / `UV_PROJECT_ENVIRONMENT` to VM-local disk (`/tmp` or `~`).
 - **Small-file throughput & caches:** VM-local `ext4` (`~`, `/tmp`, Docker named volumes) is much faster than `virtiofs` for heavy build caches; `pnpm` store and `uv` copy mode are preconfigured to stay off `virtiofs`.
 - **APFS case-insensitivity & host editor file watchers:** The `virtiofs` workspace mount inherits macOS APFS case-insensitivity, and saves from a Mac IDE may not trigger Linux `inotify` inside the VM — use polling (`CHOKIDAR_USEPOLLING=1` / `WATCHPACK_POLLING=true`) when running in-VM dev servers while editing on macOS.
-- **Git worktrees:** Standalone `git worktree` directories point to a parent `.git/worktrees` path outside the workspace mount; run `sbox` from the parent repository or a standalone clone.
+- **Git worktrees:** Standalone `git worktree` directories point to a parent `.git/worktrees` path outside the mount; mount the parent repository instead.
 
 </details>
 
@@ -171,7 +165,7 @@ Enable the shell hook during install and just keep typing `claude`, `agy`, or `c
 <summary><b>⚙️ Advanced / Auditing Commands</b> (click to expand)</summary>
 
 - `sbox create --workspace <dir> [--name <vm>] [--strict] [--cpus 4] [--memory 8] [--disk 60] --artifact-only`: Generate an auditable, standalone Python bootstrap script without running it.
-- `sbox verify <vm-name> [--expected-mounts <n>] [--strict]`: Verify isolation invariants, network blocks, and dev capabilities on a running sandbox.
+- `sbox verify <vm-name> [--expected-mounts <n>] [--expected-mount <path>] [--strict]`: Verify isolation invariants, network blocks, `sshd` hardening, and mounts on a running sandbox.
 - `sbox validate-patch <file.patch>`: Screen any patch file against the strict security rules before applying it on your Mac.
 - `sbox --version` / `sbox --help`: Print CLI version or complete option reference.
 
@@ -183,22 +177,24 @@ Enable the shell hook during install and just keep typing `claude`, `agy`, or `c
 
 Instead of fragile outbound domain allowlists that constantly break `npm`, `pip`, `cargo`, and Docker builds, `sbox` keeps public internet access working and **removes host secrets and local access from the sandbox**:
 
-| Security Boundary | Standard Mode (`vm-dev`) | Strict Mode (`--strict`) |
+| Security Boundary | Standard Shared Mode (`sbox-dev` / `Host sbox`) | Strict Mode (`--strict`) |
 | :--- | :---: | :---: |
-| **Host `~`, Keychain, `~/.ssh`, `~/.aws`, other projects** | 🚫 Completely absent | 🚫 Completely absent |
+| **Host `~`, Keychain, `~/.ssh`, `~/.aws`, top-level dotdirs, `/opt/homebrew`, unmounted folders** | 🚫 Completely absent | 🚫 Completely absent |
 | **Host localhost (`127.0.0.1` / `host.lima.internal`)** | 🚫 Blocked *(host-enforced via `hostLoopback: false`)* | 🚫 Blocked *(host-enforced via `hostLoopback: false`)* |
 | **Local network (LAN / VPN / cloud metadata)** | 🛡️ Blocked by guest `nftables` *(soft guard; removable by guest root)* | 🛡️ Blocked by guest `nftables` *(soft guard; removable by guest root)* |
-| **Automatic port forwarding to your Mac** | 🚫 Blocked *(opt-in `sbox forward`)* | 🚫 Blocked *(requires `--allow-strict`)* |
-| **Agent login tokens inside sandbox** | 🔑 Isolated OAuth session *(from `sbox login`)* | 🚫 **Zero credentials** *(separate clean base)* |
-| **Project workspace access** | ✏️ Read-write *(live in Mac IDE; agent can modify host-side git hooks/config)* | 🔒 **Read-only** *(edits stay in isolated copy)* |
-| **Bringing changes back to Mac** | 🔄 Live in workspace | 📋 Screened per-repo `.patch` export |
+| **SSH broker (`Host sbox`) & Remote-SSH hardening** | 🔒 `00-sbox-remote.conf` disables agent/Unix-socket/X11/tunnel forwarding; IDE git auth & auto-port-forward pre-disabled | 🚫 **No SSH broker / `Host sbox` access** |
+| **Port forwarding to your Mac** | 🚫 Opt-in only (`sbox forward` / Menu Bar) | 🚫 Blocked *(requires `--allow-strict`)* |
+| **Agent login tokens inside sandbox** | 🔑 Isolated OAuth tokens *(from `sbox login` / Desktop hub)* | 🚫 **Zero credentials** *(separate clean base)* |
+| **Workspace isolation & access** | ✏️ **Shared VM** across mounted folders *(co-tenant; RW live sync)* | 🔒 **Per-repo VM, read-only host mount** |
+| **Bringing changes back to Mac** | 🔄 Live in mounted folders | 📋 Screened per-repo `.patch` export |
 
 > [!NOTE]
 > **Honest Limitations:**
-> - **Guest root & soft `nftables`:** Inside the VM, the guest user has passwordless `sudo` and rootful Docker for unencumbered dev. Host loopback (`hostLoopback: false`), missing host secrets, and `--strict` read-only mounts are enforced on the macOS host; LAN/RFC1918/metadata filtering is guest-side `nftables` defense-in-depth and can be flushed by guest root.
-> - **Standard mode (`vm-dev`)** is built for trusted everyday projects: your agent's revocable OAuth session lives inside the VM and workspace edits sync directly to your Mac. Review diffs before running host tools (e.g. `git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c diff.external= status`), and use **`--strict`** for untrusted repositories.
-> - **Escalation Contract:** Every sandbox instructs agents to stop and ask you for high-level host actions (like `git push` or cloning a private repo) instead of attempting workarounds.
-> - For the complete threat model (including IDE Remote-SSH caveats, host DNS behavior, and patch screening details), read [threat-model.md](skills/agent-sandbox-bootstrap/references/threat-model.md) and [escalation-contract.md](skills/agent-sandbox-bootstrap/references/escalation-contract.md).
+> - **Shared `sbox-dev` co-tenancy:** In standard mode, all mounted folders (`~/sbox-workspace` and `sbox mount` directories) live inside the same `sbox-dev` VM with read-write host sync and revocable OAuth tokens. Review diffs before running host git commands (e.g. `git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c diff.external= status`), and use **`sbox --strict`** for any untrusted repository.
+> - **Guest root & soft `nftables`:** Inside any VM, the guest user has passwordless `sudo` and rootful Docker for unencumbered dev. Host loopback (`hostLoopback: false`), missing host secrets, and `--strict` read-only mounts are enforced on the macOS host; LAN/RFC1918/metadata filtering is guest-side `nftables` defense-in-depth and can be flushed by guest root.
+> - **Remote-SSH IDE defense-in-depth:** `00-sbox-remote.conf` disables SSH agent forwarding and Unix socket forwarding at the guest `sshd` layer, and pre-seeded remote IDE settings disable git credential helpers and automatic port forwarding—though an attached host IDE window still holds a user-initiated remote UI channel.
+> - **Escalation Contract:** Every sandbox instructs agents to stop and ask you for high-level host actions (like `git push`, private clones, or host port forwarding) instead of attempting workarounds.
+> - For the complete threat model (including `sbox-dev` co-tenancy, Remote-SSH caveats, host DNS behavior, and patch screening details), read [threat-model.md](skills/agent-sandbox-bootstrap/references/threat-model.md) and [escalation-contract.md](skills/agent-sandbox-bootstrap/references/escalation-contract.md).
 
 ---
 
@@ -208,13 +204,13 @@ Instead of fragile outbound domain allowlists that constantly break `npm`, `pip`
 sbox uninstall
 ```
 
-Shows what will be removed and asks to confirm before deleting tracked `sbox` VMs, `~/.local/bin/sbox`, local sandbox state, and terminal prompt snippets in `~/.zshrc`/`~/.bashrc` *(pass `-y` for non-interactive use)*. If installed via Homebrew, follow up with `brew uninstall sbox`. Your installed skills, unrelated Lima VMs, and Lima's image cache stay completely untouched.
+Shows what will be removed and asks to confirm before deleting tracked `sbox` VMs (including `sbox-dev`), the background LaunchAgent (`dev.sbox.menubar`, or `dev.sbox.broker` in headless `--no-menubar` mode), the `# >>> sbox ssh >>>` block in `~/.ssh/config`, `~/.local/bin/sbox`, local sandbox state (including `SboxMenu.app`), and terminal hook snippets in `~/.zshrc`/`~/.bashrc` *(pass `-y` for non-interactive use)*. If installed via Homebrew, follow up with `brew uninstall sbox`. Your workspace folders, installed skills, unrelated Lima VMs, and Lima's image cache stay completely untouched.
 
 ---
 
 ## 🗂️ Repository Layout & Verification
 
-- `skills/agent-sandbox-bootstrap/`: Canonical cross-harness Agent Skill (`SKILL.md`, `scripts/sbox`, `scripts/shell-hook.sh`, `completions/`, `assets/lima-dev.yaml`, and security references)
+- `skills/agent-sandbox-bootstrap/`: Canonical cross-harness Agent Skill (`SKILL.md`, `scripts/sbox`, `scripts/shell-hook.sh`, `menubar/`, `completions/`, `assets/lima-dev.yaml`, and security references)
 - `Formula/sbox.rb`: Homebrew formula template (synced automatically to `rjclarke7/homebrew-tap` on tagged releases via `.github/workflows/release.yml`)
 - `.github/workflows/`: Apple Silicon Layer 0 CI (`ci.yml`) and automated GitHub Release + Homebrew tap sync (`release.yml`)
 - `plugin.json` & `.claude-plugin/`: Native plugin manifests for Antigravity and Claude Code

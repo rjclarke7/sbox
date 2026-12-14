@@ -1,8 +1,8 @@
 ---
 name: agent-sandbox-bootstrap
-description: Bootstraps an isolated Apple Silicon macOS Lima VM sandbox (Debian 13, private Docker, Playwright OS deps, mise, isolated browser OAuth, and a zero-trust Escalation Contract) so CLI coding agents (Claude Code, Antigravity, Codex) can run unencumbered. Guides users step-by-step through either seamless workstation setup (`sbox install` + `sbox update`) or portable zero-install script export (`sbox export-script`).
+description: Bootstraps isolated Apple Silicon macOS Lima VM sandboxes (Debian 13, shared sbox-dev with SSH broker and SwiftUI Menu Bar padlock for Antigravity Desktop, IDE, and CLI agents, plus zero-credential --strict per-repo mode). Guides users step-by-step through workstation setup (`sbox setup`) or portable zero-install script export (`sbox export-script`).
 license: MIT
-compatibility: macOS Apple Silicon (Lima >= 2.3.0, Python 3). Cross-harness Agent Skill (Antigravity, Claude Code, Codex CLI).
+compatibility: macOS Apple Silicon (macOS 13+, Lima >= 2.3.0, Python 3). Cross-harness Agent Skill (Antigravity, Claude Code, Codex CLI).
 ---
 
 # Agent Sandbox Bootstrap
@@ -14,19 +14,20 @@ Throughout these instructions, `<skill-dir>` means the directory containing this
 ## Hard Rules
 1. **Never freehand-generate `lima.yaml` or bootstrap scripts.** Always invoke `<skill-dir>/scripts/sbox`.
 2. **Never write host scripts, state, or Lima configs inside a project workspace.**
-3. **Always summarize the outcomes clearly and get explicit confirmation** before running `sbox install` or `sbox update`.
-4. **Harness elevation & long-running steps:** `sbox install` writes to `~/.local/bin`, `~/.local/state`, and shell RC files; `sbox update` requires network access and `limactl` VM control and typically takes **2–4 minutes** on a cold run. Request host/network elevation before running them, run `sbox update` with a long timeout (or in the background), and report progress rather than retrying prematurely.
+3. **Always summarize the outcomes clearly and get explicit confirmation** before running `sbox setup`, `sbox install`, or `sbox update`.
+4. **Harness elevation & long-running steps:** `sbox setup` writes to `~/.local/bin` (unless Homebrew-managed), `~/.local/state`, `~/.ssh/config`, `~/Library/LaunchAgents`, and shell RC files, and builds the base VMs over the network (typically **2–4 minutes** on a cold run). Request host/network elevation before running it, use a long timeout (or run in the background), and report progress rather than retrying prematurely.
 
 ---
 
 ## Step 1 — Brief Orientation & Prerequisite Check
 Open with a 2-sentence plain-English explanation:
-> This sets up an isolated Linux sandbox on your Mac where your coding agents can run freely—with their own Docker and dev tools, zero access to your host home folder (`~`), SSH keys, or cloud credentials, local network access blocked by default, and live file updates still reflected in your Mac IDE.
+> This sets up an isolated Linux sandbox on your Mac where **Antigravity Desktop**, **Antigravity IDE**, and CLI coding agents (`claude`, `agy`, `codex`) can run freely—with their own Docker and dev tools, zero access to your host home folder (`~`), SSH keys, or cloud credentials, and local network access blocked by default. You can mount only the project folders you choose, flip sandboxing ON or OFF globally from a Menu Bar padlock (`🔒`/`🔓`) or terminal, and use `--strict` read-only sandboxes for untrusted repos.
 
 Before asking setup questions (unless exporting a script for another Mac), check host prerequisites:
-- **Apple Silicon macOS** (`uname -m` must be `arm64`).
+- **Apple Silicon macOS** (`uname -m` must be `arm64`, macOS 13+).
 - **Lima `>= 2.3.0`** (`limactl --version`). If missing or older, tell the user to run `brew install lima` (or `brew upgrade lima`) and wait.
-- **Python 3** (`python3 --version` actually executes without triggering an Xcode CLT popup). If missing, tell the user to run `xcode-select --install` (or `brew install python`) and wait.
+- **Python 3** (`python3 --version` executes without triggering an Xcode CLT popup). If missing, tell the user to run `xcode-select --install` (or `brew install python`) and wait.
+- **Xcode Command Line Tools** (`xcode-select -p` — optional, needed only to locally compile the native Menu Bar padlock app `SboxMenu.app`; CLI & SSH broker work without it).
 
 ---
 
@@ -34,47 +35,49 @@ Before asking setup questions (unless exporting a script for another Mac), check
 Skip any question the user already answered. Keep questions outcome-focused:
 
 1. **How would you like to set this up?**
-   - **Set up this Mac (Recommended):** Installs `sbox` and prepares a reusable base sandbox once (~2–4 minutes) so every future project opens in its own isolated sandbox in ~5–10 seconds.
-   - **Export a portable script only:** Generates a single standalone script you can inspect and run on another Mac without installing anything here.
+   - **Set up this Mac (Recommended):** Installs `sbox`, builds your reusable base sandboxes once (~2–4 minutes), creates your shared `sbox-dev` sandbox with `Host sbox` SSH access, and sets up the Menu Bar padlock app.
+   - **Export a portable script only:** Generates a single standalone Python script you can inspect and run on another Mac without installing anything here.
 2. **Which coding agent(s) do you want to use in the sandbox?** *(Mac setup only)*
    - Choose any combination of **`claude`**, **`codex`**, **`agy`**.
-   - Explain: this is set once and remembered automatically—only your chosen agent(s) will be set up, logged in, and offered in your terminal.
-3. **Should your normal terminal commands (`claude` / `agy` / `codex`) automatically offer sandbox mode?** *(Mac setup only)*
-   - **Yes (Recommended):** Whenever you type `claude` (etc.) inside a project folder, a quick padlock menu asks whether to run sandboxed (just this once or always for that project) or directly on your Mac—no new commands to remember.
-   - **No:** Keep your normal terminal commands completely unchanged; launch sandboxes explicitly whenever you want using `sbox claude` (or `sbox`).
+   - Explain: only your chosen agent(s) are set up, signed in, and intercepted in your terminal.
+3. **Which default workspace folder should always be mounted?** *(Mac setup only)*
+   - Default is **`~/sbox-workspace`** (created automatically if missing). Extra project folders can be mounted or unmounted anytime via `sbox mount` or `+ Mount Folder…` in the Menu Bar.
+4. **Should your normal terminal commands (`claude` / `agy` / `codex`) automatically run inside the sandbox when ON, and do you want the Menu Bar padlock app?** *(Mac setup only)*
+   - **Terminal hook (Recommended: Yes):** When global sandboxing is ON (`sbox on`), typing `claude`, `agy`, or `codex` runs inside `sbox-dev` (prompting once to mount an unmounted project folder). Flip `sbox off` anytime for 0ms direct Mac runs, or use `sbox --host <agent>` for a single host run.
+   - **Menu Bar padlock app (Recommended: Yes):** Compiles `SboxMenu.app` locally for one-click ON/OFF toggling, mounting folders, opening Antigravity / IDE / terminal, and managing port forwards (`--no-menubar` to skip).
 
 ---
 
 ## Step 3 — Confirm Outcomes & Run Setup Directly
 
-### Path A: Set Up This Mac (`sbox install` + `sbox update`)
+### Path A: Set Up This Mac (`sbox setup`)
 
 1. **Summarize what will happen in plain user terms and ask once to proceed:**
-   - Installs the `sbox` command configured for your chosen agent(s) (leaves your installed skills untouched).
-   - *(If opted into automatic terminal prompts)* Enables the padlock sandbox menu whenever you run your chosen agent(s) in a project folder (in sensitive paths like `~` or `/`, it asks before ever running on your Mac).
-   - Builds your reusable base sandboxes hands-free (~2–4 minutes, one-time): a clean zero-credential base for `--strict` mode, and a working base for everyday `vm-dev` projects so future projects launch in ~5–10 seconds.
-   - Inside the VM, each agent’s inner sandbox is relaxed to streamlined defaults (Claude `auto`, Codex `auto_review`, Antigravity `always-proceed`) so agents can work freely without double-sandboxing friction (the Lima VM itself is the primary isolation boundary).
-   - Afterward, you’ll run **`sbox login`** once in your terminal to sign each agent in inside the base sandbox—so new `vm-dev` projects skip login (first-run onboarding prompts may still appear on first use; `sbox update` keeps existing sign-ins) (`--strict` mode clones from the separate clean base and stays zero-credential by construction).
-   - Reversible anytime with **`sbox uninstall`** (prompts before removing tracked sandbox VMs, exported patches, CLI, and terminal prompts; leaves your installed skill and Lima’s image cache untouched).
+   - Configures `sbox` for your chosen agent(s) and default workspace (`~/sbox-workspace` or your chosen folder).
+   - *(If opted into the terminal hook)* Routes your chosen agent command(s) into `sbox-dev` while global sandboxing is ON (and blocks sensitive host paths like `~`, `/`, `~/.ssh`, `/opt/homebrew`).
+   - Builds your reusable base sandboxes hands-free (~2–4 minutes, one-time): a zero-credential base (`sbox-base-clean`) for `--strict` mode and a working base (`sbox-base`) for everyday `sbox-dev` sessions, with inner agent prompts relaxed (`auto`, `auto_review`, `always-proceed`).
+   - Creates your shared `sbox-dev` sandbox with host-mirrored `$HOME` paths, adds `Host sbox` to `~/.ssh/config` with a pinned host key, starts the background `launchd` SSH broker (auto-wakes `sbox-dev` when Antigravity Desktop or Antigravity IDE connects, auto-sleeps after idle inactivity), and compiles `SboxMenu.app` *(unless skipped)*.
+   - Reversible anytime with **`sbox uninstall`** (removes tracked sandbox VMs, LaunchAgents, the `Host sbox` SSH block, CLI, state, and terminal hooks; leaves your workspace folders, installed skill, and Lima’s image cache untouched).
 
-2. **After confirmation, run both steps directly from the skill (requesting host/network elevation as needed):**
-   Pass `<selected-agents>` as a comma-separated lowercase list with no spaces (e.g. `claude`, `claude,codex`, or `claude,codex,agy`):
+2. **After confirmation, run setup directly (requesting host/network elevation as needed):**
+   Pass `<selected-agents>` as a comma-separated lowercase list with no spaces (e.g. `claude`, `claude,codex`, or `claude,codex,agy`). Note `--no-login` lets setup complete non-interactively so the user can run interactive browser/code OAuth in their terminal next:
    ```bash
-   <skill-dir>/scripts/sbox install --agents "<selected-agents>" [--no-shell-hook]
-   "$HOME/.local/bin/sbox" update
+   <skill-dir>/scripts/sbox setup --agents "<selected-agents>" --default-workspace "<workspace-dir>" --shell-hook --no-login
    ```
+   *(Replace `--shell-hook` with `--no-shell-hook` if declined, and append `--no-menubar` if the user skipped the Menu Bar app. If `sbox` is already installed via Homebrew, you can invoke `sbox setup ...` directly.)*
 
 3. **Prompt the user for their one-time terminal sign-in & wrap up with a short cheat sheet:**
-   - If `--no-shell-hook` was chosen and `~/.local/bin` is not on the user's `$PATH`, note that they can either add `export PATH="$HOME/.local/bin:$PATH"` to their shell profile or invoke `~/.local/bin/sbox` directly (so dotfiles stay untouched and a future Homebrew install won't collide).
-   - Tell the user to open a new terminal tab and run **`sbox login`** (or `~/.local/bin/sbox login` if not on `$PATH`) once: it asks which sign-in method to use for each agent (e.g. Claude subscription or Anthropic Console, ChatGPT browser/device code or an OpenAI API key, Google code paste), then runs that agent's own sign-in command inside `sbox-base` (temporarily opening localhost OAuth callback ports during login only); ports are then locked and `sbox-base` re-sealed. Use `--auth <agent>=<mode>` to pick a method without the prompt. Agents already signed in carry over from `sbox update` and are skipped.
+   - If `--no-shell-hook` was chosen and `~/.local/bin` is not on `$PATH`, note they can add `export PATH="$HOME/.local/bin:$PATH"` or run `~/.local/bin/sbox`.
+   - Tell the user to open a new terminal tab and run **`sbox login`** once: it asks which sign-in method to use per agent (Claude subscription/Console/SSO, ChatGPT browser/device/API key, Google code paste), signs in inside `sbox-base` (opening localhost callback ports only during login), re-seals `sbox-base`, and syncs logins to `sbox-dev`.
+   - **Connecting Antigravity Desktop & Antigravity IDE:** Point Remote-SSH at **`sbox`** (already configured at the top of `~/.ssh/config`) and open `~/sbox-workspace` or any folder you mount.
    - **Everyday commands:**
-     - `claude` / `agy` / `codex` *(if terminal prompt enabled)* or `sbox claude` — Open inside the current project’s isolated sandbox (~5–10s first time, ~1s warm)
-     - `sbox --strict [claude]` — Read-only host mount + zero-credential clean base (for untrusted repos)
-     - `sbox forward 3000 [8080:8000 ...]` — Preview one or more local dev servers from the sandbox on your Mac browser (`<port>` or `<host>:<guest>`, `Ctrl-C` to close)
-     - `sbox --strict export-patch [--out <dir>]` — Export validated per-repo `.patch` files (commits, working-tree edits, and untracked files) into an output directory
-     - `sbox list` / `sbox refresh` / `sbox stop` / `sbox destroy` / `sbox forget` / `sbox --version`
-     - `sbox login [agent...] [--auth <agent>=<mode>]` — Re-run base sandbox sign-in anytime and sync to existing `vm-dev` sandboxes without wiping them
-     - `sbox uninstall` — Clean removal of tracked sandbox VMs, CLI, and terminal prompts (leaves this skill intact)
+     - `sbox on` / `sbox off` *(or Menu Bar `🔒`/`🔓`)* — Toggle global sandboxing ON/OFF (stopping `sbox-dev` and closing SSH/forwards when OFF)
+     - `sbox mount [dir]` / `sbox unmount [dir]` / `sbox mounts` — Mount or unmount folders in `sbox-dev`
+     - `claude` / `agy` / `codex` *(with shell hook ON)* or `sbox claude` / `sbox` — Run inside `sbox-dev`
+     - `sbox --host <claude|agy|codex>` — One-shot unsandboxed host run without turning off global sandboxing
+     - `sbox --strict [claude]` & `sbox --strict export-patch [--out <dir>]` — Per-repo read-only, zero-credential sandbox for untrusted repos
+     - `sbox forward 3000 [8080:8000 ...]` *(or `sbox forward add|remove|list`)* — Forward local dev servers to `127.0.0.1`
+     - `sbox status` / `sbox config` / `sbox ui` / `sbox list` / `sbox refresh` / `sbox stop` / `sbox destroy` / `sbox login` / `sbox uninstall`
 
 ---
 
@@ -87,7 +90,7 @@ Skip any question the user already answered. Keep questions outcome-focused:
    ```
 3. Share the script path and note two key details:
    - It is a self-contained Python 3 bootstrap script that works from any project directory on any Apple Silicon Mac (`./sbox-bootstrap.py` or `python3 ./sbox-bootstrap.py` mounts the current directory, or pass `--workspace <dir>` / `--strict`).
-   - It provisions the isolated Debian 13 + Docker + `mise` + Playwright VM and Escalation Contract, without pre-installing specific agent CLIs (install your preferred agent inside the VM, or use `sbox install` + `sbox update` on the target Mac for pre-installed agents).
+   - It provisions the isolated Debian 13 + Docker + `mise` + Playwright VM and Escalation Contract, without pre-installing specific agent CLIs or the shared `Host sbox` broker (use `sbox setup` on the target Mac for the full Desktop/IDE/CLI workflow).
 
 ---
 
@@ -96,14 +99,16 @@ Skip any question the user already answered. Keep questions outcome-focused:
 | Symptom | Fix |
 | :--- | :--- |
 | `sbox: command not found` after `--no-shell-hook` | Add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile, or run `~/.local/bin/sbox`. |
+| `sbox is currently OFF` | Run `sbox on` (or click `🔓` → Turn On in the Menu Bar), or use `sbox --host <agent>` / `sbox --strict`. |
+| Non-TTY agent run exits `126` | Mount the folder first (`sbox mount` in that directory), or use `sbox --host <agent>` explicitly. |
+| `Host sbox` SSH connection refused | Ensure global sandboxing is ON (`sbox status`), or restart the broker with `sbox on` / `sbox setup`. |
+| `SboxMenu.app` failed to compile | Install Xcode CLT (`xcode-select --install`) and run `sbox ui rebuild`. |
 | `sbox update` fails halfway or one vendor installer fails | Safe to re-run `sbox update` (builds in temp `sbox-base-new`), or limit agents via `sbox update --agents claude` (etc.). |
 | `Base VM 'sbox-base' must be Stopped` | Run `limactl stop sbox-base` (or `limactl stop sbox-base-clean`), then retry. |
 | `Base VM is unsealed` or stale-seal warning | Run `sbox update` (or `sbox login` in an interactive terminal if login was interrupted). |
-| Non-TTY agent run exits `126` | Run the agent interactively once to save a project preference, use `sbox <agent>`, or run `command <agent>` explicitly. |
-| `Both vm-dev and --strict sandboxes exist` | Disambiguate with `sbox --vm-dev <cmd>` or `sbox --strict <cmd>`. |
 | Lima version error (`< 2.3.0`) | Run `brew upgrade lima`, then retry. |
 | `python3` missing / Xcode CLT popup | Run `xcode-select --install` (or `brew install python`), then retry. |
 
 ## References
-- Security model, OAuth scope, RW mount & IDE Remote-SSH caveats: `references/threat-model.md`
+- Security model, `sbox-dev` co-tenancy, OAuth scope & IDE Remote-SSH caveats: `references/threat-model.md`
 - VM-injected Escalation Contract (guidance for agents inside the VM): `references/escalation-contract.md`

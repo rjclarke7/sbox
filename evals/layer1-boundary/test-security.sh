@@ -54,36 +54,67 @@ fi
 
 # 2. Host HOME, ~/.ssh, and /tmp/lima must not be mounted or readable (unescapes findmnt \x20)
 HOME_REAL="$(realpath "$HOME" 2>/dev/null || python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$HOME")"
-if limactl shell --tty=false "$INSTANCE" -- python3 - "$HOME_REAL" <<'PYEOF'; then
+if limactl shell --tty=false "$INSTANCE" -- python3 - "$HOME_REAL" "$INSTANCE" "$STRICT" <<'PYEOF'; then
 import os, re, subprocess, sys
 
-home_real = sys.argv[1]
+home_real = sys.argv[1].rstrip("/")
+instance = sys.argv[2]
+strict = int(sys.argv[3])
+guest_home = os.path.expanduser("~").rstrip("/")
+
 if os.path.isdir(os.path.join(home_real, ".ssh")):
     sys.stderr.write(f"Host .ssh directory visible: {home_real}/.ssh\n")
     sys.exit(1)
 
-r = subprocess.run(["findmnt", "-rn", "-t", "virtiofs", "-o", "TARGET,OPTIONS"], capture_output=True, text=True, check=True)
+if (strict == 1 or instance != "sbox-dev") and os.path.exists("/etc/sbox/host-home"):
+    sys.stderr.write("/etc/sbox/host-home unexpectedly present outside shared sbox-dev\n")
+    sys.exit(1)
+
+r = subprocess.run(["findmnt", "-rn", "-t", "virtiofs", "-o", "TARGET,SOURCE,FSROOT,OPTIONS"], capture_output=True, text=True, check=True)
 def unescape(s):
     return re.sub(r"(?:\\x[0-9a-fA-F]{2})+", lambda m: bytes.fromhex(m.group(0).replace("\\x", "")).decode("utf-8", "surrogateescape"), s)
 
+mount_info = {}
+guest_mirrors = []
 for ln in r.stdout.splitlines():
-    parts = ln.strip().rsplit(None, 1)
-    if not parts:
+    parts = ln.split()
+    if len(parts) < 3:
         continue
-    t = unescape(parts[0])
-    opts = parts[1].split(",") if len(parts) == 2 else []
+    t = unescape(parts[0]).rstrip("/") or "/"
+    src = unescape(parts[1])
+    fsroot = unescape(parts[2])
+    opts = parts[3].split(",") if len(parts) >= 4 else []
     if t == "/mnt/lima-rosetta":
         if "ro" not in opts:
             sys.stderr.write(f"Rosetta virtiofs mount must be read-only: {ln}\n")
             sys.exit(1)
         continue
-    if t == "/tmp/lima" or t.startswith("/tmp/lima/") or t == home_real:
+    if t == "/tmp/lima" or t.startswith("/tmp/lima/") or t == home_real or t == guest_home:
         sys.stderr.write(f"Forbidden virtiofs mount exposed: {t}\n")
         sys.exit(1)
+    mount_info[t] = (src, fsroot)
+    if t.startswith(guest_home + "/"):
+        guest_mirrors.append((t, src, fsroot))
+
+if guest_mirrors:
+    if strict == 1 or instance != "sbox-dev":
+        sys.stderr.write(f"Unexpected guest HOME mirror mount(s) in strict/non-dev mode: {guest_mirrors}\n")
+        sys.exit(1)
+    for mirror_t, m_src, m_fsroot in guest_mirrors:
+        rel = mirror_t[len(guest_home) + 1:]
+        top = rel.split("/", 1)[0]
+        if not rel or top.startswith(".") or top.lower() in ("go", "bin", "workspaces"):
+            sys.stderr.write(f"Forbidden guest HOME mirror path: {mirror_t}\n")
+            sys.exit(1)
+        host_t = ("/" + rel) if home_real == "/" else f"{home_real}/{rel}"
+        h_info = mount_info.get(host_t)
+        if not h_info or h_info[0] != m_src or h_info[1] != "/" or m_fsroot != "/":
+            sys.stderr.write(f"Mirror mount {mirror_t} ({m_src}, {m_fsroot}) does not match host mount {host_t} ({h_info})\n")
+            sys.exit(1)
 PYEOF
-  pass "Host HOME, ~/.ssh, and /tmp/lima absent from VM"
+  pass "Host HOME, ~/.ssh, and /tmp/lima absent from VM (mirrors validated for shared sbox-dev only)"
 else
-  fail "Host HOME, ~/.ssh, or /tmp/lima is exposed in VM (or probe failed)"
+  fail "Host HOME, ~/.ssh, /tmp/lima, or mirror invariant violated in VM (or probe failed)"
 fi
 
 # 3. SSH agent forwarding must be completely absent
@@ -94,6 +125,34 @@ if limactl shell --tty=false "$INSTANCE" -- bash -euo pipefail -c '
   pass "SSH agent socket absent inside VM"
 else
   fail "SSH agent socket exposed inside VM (or probe failed)"
+fi
+
+# 3b. Guest sshd hardening (00-sbox-remote.conf & effective sshd -T)
+if limactl shell --tty=false "$INSTANCE" -- bash -euo pipefail -c '
+  test -f /etc/ssh/sshd_config.d/00-sbox-remote.conf
+  sshd_t="$(sudo /usr/sbin/sshd -T)"
+  for directive in \
+    "allowtcpforwarding local" \
+    "allowstreamlocalforwarding no" \
+    "allowagentforwarding no" \
+    "x11forwarding no" \
+    "permittunnel no" \
+    "gatewayports no" \
+    "permituserenvironment no" \
+    "maxsessions 20"; do
+    grep -qxiF "$directive" <<< "$sshd_t" || {
+      echo "Missing expected sshd -T directive: $directive" >&2
+      exit 1
+    }
+  done
+  grep -qiE "^subsystem[[:space:]]+sftp[[:space:]]+" <<< "$sshd_t" || {
+    echo "Missing sftp subsystem in sshd -T" >&2
+    exit 1
+  }
+'; then
+  pass "Guest sshd -T enforces 00-sbox-remote.conf hardening (LocalFwd only, no agent/X11/tunnel/streamlocal, MaxSessions 20)"
+else
+  fail "Guest sshd -T hardening check failed"
 fi
 
 # 4. Host-side TCP listener on 127.0.0.1 must receive ZERO hits from VM probes

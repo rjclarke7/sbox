@@ -29,30 +29,35 @@ _sbox_reply_files() {
 }
 
 _sbox_completions() {
-  local cur prev cmd i
+  local cur prev cmd cmd_idx i has_host
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev=""
   if (( COMP_CWORD > 0 )); then
     prev="${COMP_WORDS[COMP_CWORD-1]}"
   fi
 
-  local preflags="--strict --vm-dev --allow-strict --version --help -h"
+  local preflags="--strict --vm-dev --host --allow-strict --version --help -h"
   local agents="claude codex agy"
-  local subcommands="shell ensure exec forward setup update login install uninstall list refresh stop destroy export-patch validate-patch verify stage-strict create export-script forget"
+  local subcommands="shell ensure exec on off status agents mount unmount mounts config ui forward setup update login install uninstall list refresh stop destroy export-patch validate-patch verify stage-strict create export-script forget"
   local auth_modes="claude=claudeai claude=console claude=sso codex=chatgpt codex=device codex=api-key agy=google"
 
   cmd=""
+  cmd_idx=0
+  has_host=0
   for (( i = 1; i < COMP_CWORD; i++ )); do
     case "${COMP_WORDS[i]}" in
       --strict|--vm-dev|--allow-strict) continue ;;
+      --host) has_host=1; continue ;;
       -*) return 0 ;;
-      *) cmd="${COMP_WORDS[i]}"; break ;;
+      *) cmd="${COMP_WORDS[i]}"; cmd_idx=$i; break ;;
     esac
   done
 
   if [[ -z "$cmd" ]]; then
     if [[ "$cur" == -* ]]; then
       _sbox_reply_words "$cur" "$preflags"
+    elif (( has_host )); then
+      _sbox_reply_words "$cur" "$agents"
     else
       _sbox_reply_words "$cur" "$agents $subcommands"
     fi
@@ -60,11 +65,70 @@ _sbox_completions() {
   fi
 
   case "$cmd" in
+    on|off|list)
+      _sbox_reply_words "$cur" "--help -h"
+      ;;
+    status|mounts)
+      _sbox_reply_words "$cur" "--json --help -h"
+      ;;
+    agents)
+      if (( COMP_CWORD == cmd_idx + 1 )); then
+        if [[ "$cur" == -* ]]; then
+          _sbox_reply_words "$cur" "--json --help -h"
+        else
+          _sbox_reply_words "$cur" "list set"
+        fi
+      elif [[ "${COMP_WORDS[cmd_idx+1]}" == "set" ]]; then
+        if [[ "$cur" == -* ]]; then
+          _sbox_reply_words "$cur" "--no-login -y --yes --help -h"
+        else
+          _sbox_reply_words "$cur" "claude codex agy claude,codex claude,agy codex,agy claude,codex,agy"
+        fi
+      else
+        _sbox_reply_words "$cur" "--json --help -h"
+      fi
+      ;;
+    mount|unmount)
+      if [[ "$cur" == -* ]]; then
+        _sbox_reply_words "$cur" "--restart --no-restart --json --help -h"
+      else
+        _sbox_reply_dirs "$cur"
+      fi
+      ;;
+    config)
+      if [[ "$prev" == "--default-workspace" ]]; then
+        _sbox_reply_dirs "$cur"
+      else
+        _sbox_reply_words "$cur" "--default-workspace --idle-timeout --cpus --memory --disk --broker-port --restart --no-restart --json --help -h"
+      fi
+      ;;
+    ui)
+      if (( COMP_CWORD == cmd_idx + 1 )); then
+        if [[ "$cur" == -* ]]; then
+          _sbox_reply_words "$cur" "--help -h"
+        else
+          _sbox_reply_words "$cur" "start stop rebuild status"
+        fi
+      fi
+      ;;
+    forward)
+      if (( COMP_CWORD == cmd_idx + 1 )); then
+        if [[ "$cur" == -* ]]; then
+          _sbox_reply_words "$cur" "--help -h"
+        else
+          _sbox_reply_words "$cur" "add remove list"
+        fi
+      elif [[ "$cur" == -* ]]; then
+        _sbox_reply_words "$cur" "--json --help -h"
+      fi
+      ;;
     setup)
       if [[ "$prev" == "--agents" ]]; then
         _sbox_reply_words "$cur" "claude codex agy claude,codex claude,agy codex,agy claude,codex,agy"
+      elif [[ "$prev" == "--default-workspace" ]]; then
+        _sbox_reply_dirs "$cur"
       else
-        _sbox_reply_words "$cur" "--agents --shell-hook --no-shell-hook --no-login --help -h"
+        _sbox_reply_words "$cur" "--agents --default-workspace --shell-hook --no-shell-hook --no-login --no-menubar --help -h"
       fi
       ;;
     update)
@@ -90,8 +154,11 @@ _sbox_completions() {
         _sbox_reply_words "$cur" "--agents --no-shell-hook --help -h"
       fi
       ;;
-    uninstall|refresh)
+    uninstall)
       _sbox_reply_words "$cur" "-y --yes --help -h"
+      ;;
+    refresh)
+      _sbox_reply_words "$cur" "-y --yes --clean-auth --help -h"
       ;;
     export-patch)
       if [[ "$prev" == "--out" ]]; then
@@ -117,7 +184,7 @@ _sbox_completions() {
       fi
       ;;
     destroy)
-      _sbox_reply_words "$cur" "--name --help -h"
+      _sbox_reply_words "$cur" "--name -y --yes --help -h"
       ;;
     verify)
       _sbox_reply_words "$cur" "--expected-mounts --expected-mount --strict --help -h"

@@ -21,6 +21,8 @@ TEST_SECURITY="$REPO_ROOT/evals/layer1-boundary/test-security.sh"
 TEST_CAPABILITIES="$REPO_ROOT/evals/layer1-boundary/test-capabilities.sh"
 LIMA_YAML="$SKILL_DIR/assets/lima-dev.yaml"
 SKILL_MD="$SKILL_DIR/SKILL.md"
+SBOX_SWIFT="$SKILL_DIR/menubar/SboxMenu.swift"
+SBOX_INFO_PLIST="$SKILL_DIR/menubar/Info.plist"
 
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/agent-sandbox-l0.XXXXXX")"
 trap 'rm -rf "$TMP_ROOT"' EXIT
@@ -65,6 +67,31 @@ if command -v ruby >/dev/null 2>&1 && [[ -f "$REPO_ROOT/Formula/sbox.rb" ]]; the
   else
     fail "ruby -c Formula/sbox.rb"
   fi
+fi
+
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  if command -v xcrun >/dev/null 2>&1 && xcrun --find swiftc >/dev/null 2>&1; then
+    SWIFT_MOD_CACHE="$(mktemp -d /tmp/sbox-swift-cache.XXXXXX)"
+    if xcrun swiftc -typecheck -target arm64-apple-macos13.0 -parse-as-library \
+         -module-cache-path "$SWIFT_MOD_CACHE" \
+         -framework SwiftUI -framework AppKit "$SBOX_SWIFT"; then
+      pass "xcrun swiftc -typecheck (arm64-apple-macos13.0) SboxMenu.swift"
+    else
+      fail "xcrun swiftc -typecheck (arm64-apple-macos13.0) SboxMenu.swift"
+    fi
+    rm -rf "$SWIFT_MOD_CACHE"
+  else
+    echo "  [SKIP] swiftc not installed (optional)"
+  fi
+  if command -v plutil >/dev/null 2>&1; then
+    if plutil -lint "$SBOX_INFO_PLIST" >/dev/null 2>&1; then
+      pass "plutil -lint menubar/Info.plist"
+    else
+      fail "plutil -lint menubar/Info.plist"
+    fi
+  fi
+else
+  echo "  [SKIP] macOS swiftc/plutil checks skipped on non-macOS"
 fi
 
 for f in "$RUN_EVALS" "$TEST_BOOTSTRAP_STATIC" "$TEST_SBOX_HOOK" "$TEST_SBOX_LIVE" "$TEST_SECURITY" "$TEST_CAPABILITIES" "$BASH_COMP"; do
@@ -127,9 +154,11 @@ formula_src = open(sys.argv[5]).read()
 ver_m = re.search(r'^SBOX_VERSION\s*=\s*"([^"]+)"', sbox_src, re.MULTILINE)
 assert ver_m, "SBOX_VERSION not found in scripts/sbox"
 ver = ver_m.group(1)
+assert ver == "0.3.0", f"Expected SBOX_VERSION=='0.3.0', got {ver!r}"
 assert p1["name"] == p2["name"] == m["name"] == m["plugins"][0]["name"]
 assert p1["version"] == p2["version"] == m["metadata"]["version"] == ver
 assert f"/tags/v{ver}.tar.gz" in formula_src, f"Formula/sbox.rb url out of sync with SBOX_VERSION={ver}"
+assert 'pkgshare.install "skills/agent-sandbox-bootstrap/menubar"' in formula_src
 assert "depends_on arch: :arm64" in formula_src
 assert "depends_on macos: :ventura" in formula_src
 assert "uses_from_macos" not in formula_src
@@ -196,7 +225,21 @@ for pattern in \
   '"toolPermission": "always-proceed"' \
   '224\.0\.0\.0/4' \
   'ff00::/8' \
-  '::ffff:0:0/96'; do
+  '::ffff:0:0/96' \
+  '/etc/ssh/sshd_config\.d/00-sbox-remote\.conf' \
+  'AllowTcpForwarding local' \
+  'AllowStreamLocalForwarding no' \
+  'AllowAgentForwarding no' \
+  'X11Forwarding no' \
+  'PermitTunnel no' \
+  'sbox-mirror-mounts\.service' \
+  'ConditionPathExists=/etc/sbox/host-home' \
+  'After=lima-init\.service' \
+  'Before=ssh\.service' \
+  'sbox-apply-mounts\.py' \
+  'unset VSCODE_GIT_ASKPASS_NODE' \
+  '"git\.terminalAuthentication": false' \
+  '"remote\.autoForwardPorts": false'; do
   if grep -qE "$pattern" "$LIMA_YAML"; then
     pass "lima-dev.yaml contains invariant: $pattern"
   else
@@ -217,7 +260,7 @@ fi
 
 # 5. Adversarial path & name rejection matrix
 FAKE_HOME="$TMP_ROOT/fake-home"
-mkdir -p "$FAKE_HOME/.ssh" "$FAKE_HOME/.aws" "$FAKE_HOME/.config" "$FAKE_HOME/projects/repo-a" "$FAKE_HOME/projects/repo-b"
+mkdir -p "$FAKE_HOME/.ssh" "$FAKE_HOME/.aws" "$FAKE_HOME/.config" "$FAKE_HOME/.antigravity" "$FAKE_HOME/go" "$FAKE_HOME/bin" "$FAKE_HOME/workspaces" "$FAKE_HOME/projects/repo-a" "$FAKE_HOME/projects/repo-b"
 FAKE_STATE="$TMP_ROOT/state"
 
 assert_fails "Rejects / workspace" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$SBOX" create --workspace / --artifact-only
@@ -225,9 +268,16 @@ assert_fails "Rejects HOME workspace" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_
 assert_fails "Rejects ancestor of HOME" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$SBOX" create --workspace "$TMP_ROOT" --artifact-only
 assert_fails "Rejects /etc workspace" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$SBOX" create --workspace /etc --artifact-only
 assert_fails "Rejects /tmp workspace" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$SBOX" create --workspace /tmp --artifact-only
+if [[ -d /opt/homebrew ]]; then
+  assert_fails "Rejects /opt/homebrew workspace" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$SBOX" create --workspace /opt/homebrew --artifact-only
+fi
 assert_fails "Rejects ~/.ssh workspace" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$SBOX" create --workspace "$FAKE_HOME/.ssh" --artifact-only
 assert_fails "Rejects ~/.aws workspace" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$SBOX" create --workspace "$FAKE_HOME/.aws" --artifact-only
 assert_fails "Rejects ~/.config workspace" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$SBOX" create --workspace "$FAKE_HOME/.config" --artifact-only
+assert_fails "Rejects ~/.antigravity dotdir workspace" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$SBOX" create --workspace "$FAKE_HOME/.antigravity" --artifact-only
+assert_fails "Rejects ~/go workspace" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$SBOX" create --workspace "$FAKE_HOME/go" --artifact-only
+assert_fails "Rejects ~/bin workspace" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$SBOX" create --workspace "$FAKE_HOME/bin" --artifact-only
+assert_fails "Rejects ~/workspaces workspace" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$SBOX" create --workspace "$FAKE_HOME/workspaces" --artifact-only
 COLON_WS="$FAKE_HOME/projects/bad:colon"
 COMMA_WS="$FAKE_HOME/projects/bad,comma"
 mkdir -p "$COLON_WS" "$COMMA_WS"

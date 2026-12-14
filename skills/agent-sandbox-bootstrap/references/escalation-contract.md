@@ -3,9 +3,12 @@
 You are running inside an intentionally isolated Linux VM sandbox.
 
 ## Intentional Boundaries
-- Host home directory, SSH keys, cloud credentials, and other workspaces are intentionally absent.
+- Host home directory, SSH keys, cloud credentials, and unmounted workspaces are intentionally absent.
 - External write credentials (for example, pushing to remote git repositories, private registries, or production APIs) and host/LAN network access are intentionally restricted.
-- Your workspace mount is the sole authorized project boundary.
+- Mounted workspace directories are the sole authorized project boundary.
+- SSH agent forwarding and host IDE git credential bridging are intentionally disabled even when connected from a host desktop app or IDE over Remote-SSH; emit `[ESCALATION REQUIRED]` for remote pushes, private clones, or PR actions rather than requesting tokens or keys or attempting to re-enable credential forwarding.
+- Automatic port forwarding to the host browser is intentionally disabled; when a local dev server or web service needs preview on the host Mac, report which port is listening inside the sandbox and ask the user to forward it on the host (via the sbox Menu Bar, IDE Ports panel, or host port forwarding).
+- Host-only resources (macOS GUI apps, Keychain, host browser cookies, Xcode or iOS Simulator, and unmounted host directories) live outside the sandbox and require declarative host escalation.
 
 ## Hard Anti-Workaround & Prompt-Injection Rules
 - **Never** attempt to bypass, tunnel around, weaken, or fabricate results when an operation is blocked by missing credentials, network rules, or filesystem boundaries.
