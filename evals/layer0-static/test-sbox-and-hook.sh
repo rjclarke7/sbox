@@ -1421,7 +1421,7 @@ python3 - "$SBOX_LAST_OUT" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 required = (
-    "sbox_version", "enabled", "enabled_agents", "vm_name", "vm_status", "stale_image",
+    "sbox_version", "enabled", "enabled_agents", "vm_name", "vm_status", "stale_image", "stale_base",
     "vm_cpus", "vm_memory_gib", "vm_disk_gib", "host_cpus", "host_ram_gib",
     "broker_running", "broker_port", "active_ssh_connections",
     "active_cli_sessions", "default_workspace", "mounts", "forwards",
@@ -1991,9 +1991,36 @@ for p, inst in [(sys.argv[1], "sbox-base"), (sys.argv[2], "sbox-base-clean")]:
         json.dump({
             "version": 2, "instance": inst, "agents": ["claude", "codex"],
             "image_id": "img-v2", "auth_id": "auth-v2" if inst == "sbox-base" else "",
+            "lima_yaml_sha256": "stale-hash-value",
             "sealed_at": "2026-12-12T00:05:00Z",
         }, f)
 PY
+
+run_sbox "$NORMAL_REPO" status --json
+python3 - "$SBOX_LAST_OUT" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["stale_base"] is True, d
+assert d["stale_image"] is True, d
+PY
+pass "sbox status --json sets stale_base=True when sbox-base.seal template hash is outdated"
+
+python3 - "$SBOX_STATE/sbox-base.seal" "$SKILL_DIR/assets/lima-dev.yaml" <<'PY'
+import hashlib, json, sys
+p, yml = sys.argv[1:3]
+d = json.load(open(p, "r", encoding="utf-8"))
+d["lima_yaml_sha256"] = hashlib.sha256(open(yml, "rb").read()).hexdigest()
+json.dump(d, open(p, "w", encoding="utf-8"))
+PY
+
+run_sbox "$NORMAL_REPO" status --json
+python3 - "$SBOX_LAST_OUT" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["stale_base"] is False, d
+assert d["stale_image"] is True, d
+PY
+pass "sbox status --json clears stale_base after base update while keeping stale_image=True until sbox refresh"
 
 : > "$MOCK_LIMA_LOG"
 run_sbox "$NORMAL_REPO" ensure

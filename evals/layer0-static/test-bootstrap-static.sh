@@ -755,6 +755,22 @@ else
   fail "Formula caveats or SboxMenu.swift missing post-brew-uninstall recovery"
 fi
 
+if python3 - "$MENUBAR_SWIFT" <<'PY'
+import sys
+src = open(sys.argv[1], "r", encoding="utf-8").read()
+upd_idx = src.index('title: "Update Base Image"')
+reb_idx = src.index('title: "Rebuild sbox-dev"')
+ver_idx = src.index('title: "Verify Security Boundaries"')
+assert "status?.staleBase == true" in src[upd_idx:reb_idx], "Update Base Image should use staleBase"
+assert "status?.staleImage == true" not in src[upd_idx:reb_idx], "Update Base Image must not use staleImage"
+assert "status?.staleImage == true" in src[reb_idx:ver_idx], "Rebuild sbox-dev should use staleImage"
+PY
+then
+  pass "SboxMenu.swift maps staleBase to Update Base Image and staleImage to Rebuild sbox-dev"
+else
+  fail "SboxMenu.swift staleBase/staleImage badge mapping check failed"
+fi
+
 echo ""
 echo "Layer 0 Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed."
 [[ "$FAIL_COUNT" -eq 0 ]]

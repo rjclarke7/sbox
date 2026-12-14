@@ -265,7 +265,7 @@ def resolve_stable_sbox_bin() -> str:
     return os.path.abspath(__file__)
 
 
-def resolve_skill_dir() -> Path:
+def _try_resolve_skill_dir() -> Optional[Path]:
     state_root = Path(get_state_root())
     home = Path.home()
     resolved_parent = Path(__file__).resolve().parent.parent
@@ -285,6 +285,13 @@ def resolve_skill_dir() -> Path:
     for cand in candidates:
         if (cand / "assets" / "lima-dev.yaml").is_file():
             return cand
+    return None
+
+
+def resolve_skill_dir() -> Path:
+    found = _try_resolve_skill_dir()
+    if found is not None:
+        return found
     die("Could not locate agent-sandbox-bootstrap runtime assets (assets/lima-dev.yaml not found)")
     raise AssertionError("unreachable")
 
@@ -1629,6 +1636,24 @@ def is_meta_image_stale(meta: Dict[str, object], seal_file: str) -> bool:
     if want_img and have_img:
         return have_img != want_img
     return str(meta.get("base_seal_sha256") or "") != sha256_file(Path(seal_file))
+
+
+def is_base_template_stale(seal_file: str) -> bool:
+    sdata = read_seal_data(seal_file)
+    if not sdata:
+        return False
+    skill_dir = _try_resolve_skill_dir()
+    if skill_dir is None:
+        return False
+    want_lima = str(sdata.get("lima_yaml_sha256") or "")
+    lima_yaml = skill_dir / "assets" / "lima-dev.yaml"
+    if want_lima and lima_yaml.is_file() and want_lima != sha256_file(lima_yaml):
+        return True
+    want_contract = str(sdata.get("contract_sha256") or "")
+    contract_md = skill_dir / "references" / "escalation-contract.md"
+    if want_contract and contract_md.is_file() and want_contract != sha256_file(contract_md):
+        return True
+    return False
 
 
 def is_meta_auth_stale(meta: Dict[str, object], seal_file: str) -> bool:
@@ -3421,6 +3446,7 @@ def cmd_status(args: List[str]) -> None:
     vm_status = lima_instance_status(DEV_INSTANCE) or "NotCreated"
 
     seal_file = os.path.join(state_root, "sbox-base.seal")
+    stale_base = is_base_template_stale(seal_file)
     dev_meta_path = os.path.join(state_root, "instances", f"{DEV_INSTANCE}.meta")
     stale_image = False
     if is_owned_regular_file(dev_meta_path):
@@ -3470,6 +3496,7 @@ def cmd_status(args: List[str]) -> None:
         "vm_name": DEV_INSTANCE,
         "vm_status": vm_status,
         "stale_image": stale_image,
+        "stale_base": stale_base,
         "vm_cpus": int(cfg["vm_cpus"]),  # type: ignore[arg-type]
         "vm_memory_gib": int(cfg["vm_memory_gib"]),  # type: ignore[arg-type]
         "vm_disk_gib": int(cfg["vm_disk_gib"]),  # type: ignore[arg-type]

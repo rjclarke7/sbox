@@ -11,6 +11,7 @@ struct SboxStatus: Codable, Sendable, Equatable {
     let vmName: String
     let vmStatus: String
     let staleImage: Bool
+    let staleBase: Bool
     let brokerRunning: Bool
     let brokerPort: Int
     let activeSshConnections: Int
@@ -37,6 +38,7 @@ struct SboxStatus: Codable, Sendable, Equatable {
         case vmName = "vm_name"
         case vmStatus = "vm_status"
         case staleImage = "stale_image"
+        case staleBase = "stale_base"
         case brokerRunning = "broker_running"
         case brokerPort = "broker_port"
         case activeSshConnections = "active_ssh_connections"
@@ -61,6 +63,7 @@ struct SboxStatus: Codable, Sendable, Equatable {
         vmName = try container.decode(String.self, forKey: .vmName)
         vmStatus = try container.decode(String.self, forKey: .vmStatus)
         staleImage = try container.decode(Bool.self, forKey: .staleImage)
+        staleBase = try container.decodeIfPresent(Bool.self, forKey: .staleBase) ?? false
         brokerRunning = try container.decode(Bool.self, forKey: .brokerRunning)
         brokerPort = try container.decode(Int.self, forKey: .brokerPort)
         activeSshConnections = try container.decode(Int.self, forKey: .activeSshConnections)
@@ -1839,7 +1842,7 @@ private struct SboxMainView: View {
                 title: "Manage & Settings…",
                 icon: "gearshape",
                 trailingText: activeForwardsBadge,
-                showWarningDot: status?.staleImage == true,
+                showWarningDot: status?.staleImage == true || status?.staleBase == true,
                 showChevron: true
             ) {
                 viewModel.openSettings()
@@ -2100,13 +2103,18 @@ private struct SboxSettingsView: View {
             HoverMenuRow(
                 title: "Update Base Image",
                 icon: "arrow.down.circle",
-                trailingText: status?.staleImage == true ? "Update available" : nil,
+                trailingText: status?.staleBase == true ? "Update available" : nil,
                 trailingColor: .orange
             ) {
                 viewModel.openInTerminal(.update)
             }
 
-            HoverMenuRow(title: "Rebuild sbox-dev", icon: "arrow.clockwise") {
+            HoverMenuRow(
+                title: "Rebuild sbox-dev",
+                icon: "arrow.clockwise",
+                trailingText: status?.staleImage == true ? "Rebuild needed" : nil,
+                trailingColor: .orange
+            ) {
                 viewModel.openInTerminal(.refresh)
             }
 
