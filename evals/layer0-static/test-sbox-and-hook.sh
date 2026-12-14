@@ -1632,6 +1632,23 @@ else
   fail "Broker foreground functional test failed"
 fi
 
+rm -f "$BRK_STATE/config.json"
+MISSING_CFG_STATUS="$(env -i HOME="$SBOX_HOME" AGENT_SANDBOX_STATE_ROOT="$BRK_STATE" LIMA_HOME="$SBOX_LIMA" SBOX_NO_LAUNCHD=1 PATH="$MOCK_BIN:/usr/bin:/bin" "$SBOX_BIN" status --json)"
+MISSING_CFG_DEF="$(env -i HOME="$SBOX_HOME" AGENT_SANDBOX_STATE_ROOT="$BRK_STATE" LIMA_HOME="$SBOX_LIMA" SBOX_NO_LAUNCHD=1 PATH="$MOCK_BIN:/usr/bin:/bin" "$SBOX_BIN" config --json)"
+if python3 - "$BRK_PORT" "$MISSING_CFG_STATUS" "$MISSING_CFG_DEF" <<'PY'
+import json, sys
+want = int(sys.argv[1])
+st = json.loads(sys.argv[2])
+cf = json.loads(sys.argv[3])
+assert st["broker_port"] == want, st
+assert cf["broker_port"] == want, cf
+PY
+then
+  pass "Missing config.json adopts live broker_port instead of drifting to another port"
+else
+  fail "Missing config.json drifted broker_port (status=$MISSING_CFG_STATUS cfg=$MISSING_CFG_DEF)"
+fi
+
 kill -TERM "$BRK_PID" 2>/dev/null || true
 BRK_EXIT=0
 wait "$BRK_PID" 2>/dev/null || BRK_EXIT=$?

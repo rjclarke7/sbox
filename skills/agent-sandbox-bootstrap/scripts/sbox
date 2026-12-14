@@ -707,6 +707,16 @@ def _validate_config_dir(path_str: object, label: str) -> str:
     return resolved
 
 
+def _live_broker_port() -> Optional[int]:
+    bstat = broker_rpc("status", timeout=0.3)
+    if bstat is None:
+        return None
+    port = bstat.get("broker_port")
+    if type(port) is int and 1024 <= port <= 65535:
+        return port
+    return None
+
+
 def default_config() -> Dict[str, object]:
     host_cpus = get_host_cpus()
     host_ram_gib = get_host_ram_gib()
@@ -715,12 +725,15 @@ def default_config() -> Dict[str, object]:
     vm_memory_gib = max(2, min(max(2, host_ram_gib - 2), raw_mem))
     home_real = canonicalize_dir(os.path.expanduser("~"))
     default_ws = os.path.join(home_real, "sbox-workspace")
+    broker_port = _live_broker_port()
+    if broker_port is None:
+        broker_port = probe_free_port(22220, 22299)
     return {
         "version": 1,
         "enabled": True,
         "default_workspace": default_ws,
         "mounts": [default_ws],
-        "broker_port": probe_free_port(22220, 22299),
+        "broker_port": broker_port,
         "idle_timeout_minutes": 45,
         "vm_cpus": vm_cpus,
         "vm_memory_gib": vm_memory_gib,
@@ -1000,6 +1013,9 @@ def kickstart_broker_if_stale(bstat: Optional[Dict[str, object]] = None) -> Opti
 def ensure_broker_hook() -> bool:
     """Install/load broker LaunchAgent (or SboxMenu.app when menubar is enabled) and wait briefly for broker.sock."""
     cfg = load_config(fail_closed_on_corrupt=False)
+    cfg_path = os.path.join(get_state_root(), "config.json")
+    if not os.path.lexists(cfg_path):
+        save_config(cfg)
     _app_dir, _c, _m, _r, bin_dst, _p, _h = _menubar_paths()
     if cfg.get("menubar_enabled", True):
         if os.path.isfile(get_menubar_plist_path()) or is_owned_regular_file(bin_dst):
@@ -1187,6 +1203,9 @@ def build_menubar_app(*, force: bool = False) -> Optional[str]:
 
 def ensure_menubar_hook(*, rebuild: bool = False) -> bool:
     """Build/update SboxMenu.app, remove any standalone dev.sbox.broker plist, and load dev.sbox.menubar."""
+    cfg_path = os.path.join(get_state_root(), "config.json")
+    if not os.path.lexists(cfg_path):
+        save_config(load_config(fail_closed_on_corrupt=False))
     app_dir = build_menubar_app(force=rebuild)
     if app_dir is None:
         return False
@@ -2526,6 +2545,10 @@ def ensure_dev_vm(cfg: Optional[Dict[str, object]] = None) -> str:
         lima_yaml = skill_dir / "assets" / "lima-dev.yaml"
         contract_md = skill_dir / "references" / "escalation-contract.md"
         state_root = get_state_root()
+        cfg_path = os.path.join(state_root, "config.json")
+        cfg_created = not os.path.lexists(cfg_path)
+        if cfg_created:
+            save_config(cfg)
         seal_file = os.path.join(state_root, "sbox-base.seal")
         home_real = canonicalize_dir(os.path.expanduser("~"))
 
@@ -2569,6 +2592,8 @@ def ensure_dev_vm(cfg: Optional[Dict[str, object]] = None) -> str:
             kh_path = os.path.join(state_root, "sbox-dev.known_hosts")
             if not is_owned_regular_file(kh_path):
                 refresh_dev_known_hosts()
+            if cfg_created:
+                sync_ssh_config("install", cfg)
 
             was_stopped = status != "Running"
             needs_guard = (
@@ -3409,6 +3434,8 @@ def cmd_status(args: List[str]) -> None:
 
     bstat = kickstart_broker_if_stale(broker_rpc("status"))
     broker_running = bstat is not None
+    live_port = bstat.get("broker_port") if bstat else None
+    broker_port = int(live_port) if (type(live_port) is int and 1024 <= live_port <= 65535) else int(cfg["broker_port"])  # type: ignore[arg-type]
     active_ssh = int(bstat.get("active_ssh_connections", 0)) if (bstat and type(bstat.get("active_ssh_connections")) is int) else 0
     forwards = list(bstat.get("forwards", [])) if (bstat and isinstance(bstat.get("forwards"), list)) else []
     active_cli = count_active_cli_sessions()
@@ -3449,7 +3476,7 @@ def cmd_status(args: List[str]) -> None:
         "host_cpus": get_host_cpus(),
         "host_ram_gib": get_host_ram_gib(),
         "broker_running": broker_running,
-        "broker_port": int(cfg["broker_port"]),  # type: ignore[arg-type]
+        "broker_port": broker_port,
         "active_ssh_connections": active_ssh,
         "active_cli_sessions": active_cli,
         "default_workspace": str(cfg["default_workspace"]),
@@ -3465,7 +3492,7 @@ def cmd_status(args: List[str]) -> None:
     sys.stdout.write(f"sbox {SBOX_VERSION} — {'ON' if cfg['enabled'] else 'OFF'}\n")
     sys.stdout.write(f"  Agents:        {', '.join(enabled_agents_list)}\n")
     sys.stdout.write(f"  Shared VM:     {DEV_INSTANCE} ({vm_status}{', stale base' if stale_image else ''})\n")
-    sys.stdout.write(f"  SSH Broker:    {'running' if broker_running else 'stopped'} (127.0.0.1:{cfg['broker_port']})\n")
+    sys.stdout.write(f"  SSH Broker:    {'running' if broker_running else 'stopped'} (127.0.0.1:{broker_port})\n")
     sys.stdout.write(f"  Sessions:      {active_ssh} SSH, {active_cli} CLI\n")
     sys.stdout.write(f"  Idle timeout:  {cfg['idle_timeout_minutes']} min\n")
     sys.stdout.write(f"  Workspace:     {cfg['default_workspace']}\n")
@@ -4675,6 +4702,11 @@ def cmd_ui(args: List[str]) -> int:
     if not is_owned_regular_file(bin_dst):
         return 1
     if loaded:
+        cfg_live = load_config(fail_closed_on_corrupt=False)
+        if cfg_live.get("ssh_managed", True) and shutil.which("limactl") and lima_instance_status(DEV_INSTANCE) is not None:
+            kh = os.path.join(get_state_root(), "sbox-dev.known_hosts")
+            if is_owned_regular_file(kh):
+                sync_ssh_config("install", cfg_live)
         sys.stdout.write(f"SboxMenu.app {'rebuilt and ' if rebuild else ''}started.\n")
     else:
         sys.stdout.write(f"SboxMenu.app {'rebuilt' if rebuild else 'built'} (launchd load skipped or unavailable).\n")
