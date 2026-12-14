@@ -735,8 +735,8 @@ fi
 # SboxMenu.swift invariants for Antigravity launch and uninstall warning
 MENUBAR_SWIFT="$REPO_ROOT/skills/agent-sandbox-bootstrap/menubar/SboxMenu.swift"
 if grep -Fq 'config.arguments = ["--ssh-host=sbox"]' "$MENUBAR_SWIFT" && \
-   ! grep -Fq 'createsNewApplicationInstance' "$MENUBAR_SWIFT"; then
-  pass "SboxMenu.swift openAntigravity launches with --ssh-host=sbox without createsNewApplicationInstance"
+   grep -Fq 'config.createsNewApplicationInstance = true' "$MENUBAR_SWIFT"; then
+  pass "SboxMenu.swift openAntigravity passes --ssh-host=sbox with createsNewApplicationInstance = true"
 else
   fail "SboxMenu.swift openAntigravity invariant check failed"
 fi

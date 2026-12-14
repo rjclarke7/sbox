@@ -1235,12 +1235,14 @@ final class SboxViewModel: ObservableObject {
             errorMessage = "Antigravity.app not found in /Applications."
             return
         }
-        // Note: Antigravity 2.0 enforces app.requestSingleInstanceLock() and opens/focuses a
-        // local Hub window as parent before openSshHostFromArgs(--ssh-host=sbox) connects,
-        // with no CLI flag to suppress the local window or pass a remote workspace path.
-        // Accepted as upstream behavior (reusing existing instance cleanly without hacky
-        // Accessibility window closing); revisit if Antigravity adds a direct remote launch flag.
+        // Note: createsNewApplicationInstance = true is REQUIRED on macOS so NSWorkspace
+        // actually delivers config.arguments (--ssh-host=sbox) when Antigravity.app is
+        // already running (without it, LaunchServices activates the existing process and
+        // drops arguments). Antigravity's Electron single-instance lock forwards argv to
+        // 'second-instance' in the running app and exits the transient process; upstream
+        // Antigravity opens/focuses a local Hub parent window before the SSH window opens.
         let config = NSWorkspace.OpenConfiguration()
+        config.createsNewApplicationInstance = true
         config.arguments = ["--ssh-host=sbox"]
         showToast("Opening Antigravity (SSH: sbox)…")
         NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: appPath), configuration: config) { [weak self] _, error in
