@@ -1,5 +1,5 @@
 {
   "name": "agent-sandbox-bootstrap",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Bootstraps isolated Apple Silicon macOS Lima VM sandboxes (shared Host sbox VM with SSH broker and SwiftUI Menu Bar padlock for Antigravity Desktop, IDE, and CLI agents, plus zero-credential --strict per-repo mode)."
 }

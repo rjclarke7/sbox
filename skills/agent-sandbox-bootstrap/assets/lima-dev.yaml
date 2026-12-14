@@ -634,9 +634,10 @@ provision:
 
       # Configure streamlined in-VM agent permission defaults (the Lima VM is the primary isolation
       # boundary): Claude Code uses classifier-gated `auto` mode, Codex uses `auto_review` with
-      # `danger-full-access` (no redundant inner OS sandbox), and Antigravity disables its inner
-      # terminal sandbox with `always-proceed`.
-      mkdir -p "$HOME/.claude" "$HOME/.codex" "$HOME/.gemini/antigravity-cli"
+      # `danger-full-access` (no redundant inner OS sandbox), and Antigravity CLI & Desktop disable
+      # their inner terminal sandbox (`always-proceed` / `AGENT_PERMISSION_PRESET_TURBO`).
+      mkdir -p "$HOME/.claude" "$HOME/.codex" "$HOME/.gemini/antigravity-cli" "$HOME/.gemini/config"
+      chmod 700 "$HOME/.gemini/config"
       if [[ ! -f "$HOME/.claude/settings.json" ]]; then
         cat <<'EOF' > "$HOME/.claude/settings.json"
       {
@@ -660,6 +661,21 @@ provision:
         "toolPermission": "always-proceed"
       }
       EOF
+      fi
+      if [[ ! -f "$HOME/.gemini/config/config.json" ]]; then
+        cat <<'EOF' > "$HOME/.gemini/config/config.json"
+      {
+        "userSettings": {
+          "autoExecutionPolicy": "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER",
+          "enableTerminalSandbox": false,
+          "nonWorkspaceFileAccessPolicy": "AGENT_SETTING_POLICY_ALLOW",
+          "permissionGrantsV2Migrated": true,
+          "permissionPreset": "AGENT_PERMISSION_PRESET_TURBO",
+          "sandboxEnabledAtV2Migration": false
+        }
+      }
+      EOF
+        chmod 600 "$HOME/.gemini/config/config.json"
       fi
 
       # Pre-seed Remote-SSH IDE machine settings to disable IDE git credential bridging and

@@ -1056,7 +1056,7 @@ run_sbox() {
 # 0. Version flag
 run_sbox "$NORMAL_REPO" --version
 assert_eq "0" "$SBOX_LAST_RC" "sbox --version exits 0"
-assert_contains "$SBOX_LAST_OUT" "sbox 0.3.0" "sbox --version prints sbox 0.3.0"
+assert_contains "$SBOX_LAST_OUT" "sbox 0.3.1" "sbox --version prints sbox 0.3.1"
 
 # 1. Sealing guards: missing sbox-base -> fail
 run_sbox "$NORMAL_REPO" ensure
@@ -1408,7 +1408,7 @@ required = (
 )
 for k in required:
     assert k in d, f"Missing key in sbox status --json: {k}"
-assert d["sbox_version"] == "0.3.0"
+assert d["sbox_version"] == "0.3.1"
 assert d["vm_name"] == "sbox-dev"
 assert isinstance(d["enabled"], bool)
 assert isinstance(d["enabled_agents"], list) and len(d["enabled_agents"]) >= 1
@@ -1544,7 +1544,7 @@ def recv_exact(sock, n):
 
 # 1. status RPC (verifies LOCAL_PEERCRED)
 st = rpc("status")
-assert st.get("ok") is True and st.get("sbox_version") == "0.3.0", st
+assert st.get("ok") is True and st.get("sbox_version") == "0.3.1", st
 assert st.get("enabled") is True and st.get("broker_port") == brk_port, st
 
 # 2. TCP splice echo
@@ -2345,7 +2345,7 @@ assert_eq "126" "$SENS_RC" "F-10: shell-hook blocks ~/.aws in non-TTY (exit 126)
 
 # 7. Homebrew layout tests (libexec + write_env_script wrapper, HOMEBREW_PREFIX hook resolution, uninstall reminder)
 HB_ROOT="$TMP_ROOT/homebrew-sim"
-HB_CELLAR="$HB_ROOT/Cellar/sbox/0.3.0"
+HB_CELLAR="$HB_ROOT/Cellar/sbox/0.3.1"
 HB_HOME="$TMP_ROOT/hb-home"
 HB_STATE="$TMP_ROOT/hb-state"
 mkdir -p "$HB_CELLAR/libexec" "$HB_CELLAR/bin" "$HB_CELLAR/share/sbox/assets" "$HB_CELLAR/share/sbox/menubar" "$HB_CELLAR/share/sbox/references" "$HB_CELLAR/share/sbox/scripts" "$HB_ROOT/opt" "$HB_ROOT/bin" "$HB_HOME"

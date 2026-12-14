@@ -1818,7 +1818,7 @@ private struct SboxMainView: View {
 
     private var footerSection: some View {
         HStack {
-            Text("v\(status?.sboxVersion ?? "0.3.0")")
+            Text("v\(status?.sboxVersion ?? "0.3.1")")
                 .font(.system(size: 11))
                 .foregroundColor(.secondary)
             Spacer()

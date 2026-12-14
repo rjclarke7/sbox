@@ -1,6 +1,14 @@
 # Sandbox Operating Contract
 
-You are running inside an intentionally isolated Linux VM sandbox.
+You are running inside an intentionally isolated Debian 13 Linux VM sandbox managed by **`sbox`** (Apple Silicon Lima VM).
+
+## How `sbox` Is Configured
+- **Outer VM boundary:** The Lima VM itself—paired with a guest `nftables` egress guard—is the primary isolation boundary. Public internet egress is allowed (for package installs, builds, and docs), while host loopback and private/LAN RFC1918 networks are intentionally blocked.
+- **Workspaces:** In shared `sbox-dev` mode, host folders explicitly mounted by the user (default `~/sbox-workspace` plus any folders added via `sbox mount` or the Menu Bar) are mirrored into your VM `$HOME` as read-write `virtiofs` bind mounts. In `--strict` mode, the host repo is mounted read-only and you work on a clean writable copy in `/workspace-rw/<repo>` for screened patch export.
+- **Inner agent sandboxes disabled by design:** Because the Lima VM already isolates the host Mac, `sbox` intentionally configures agents without redundant inner OS sandboxes (Antigravity Desktop **Turbo** preset + Antigravity CLI `enableTerminalSandbox: false` / `always-proceed`, Codex `danger-full-access`, Claude Code `auto`). Normal VM-local tools—public internet, private Docker (`/var/run/docker.sock`), `mise`, `apt`, `.git` writes, and compilers—should work directly inside the VM.
+- **Recognizing accidental double-sandboxing:** If an agent harness re-enables its own inner OS/namespace sandbox inside the VM (for example, Antigravity Desktop switched from **Turbo** to **Auto** or **Request Review**), commands run inside a second restricted namespace with symptoms distinct from normal `sbox` VM boundaries: `systemd-detect-virt` reports `container-other` instead of `apple`, `ip -br addr` shows only `lo` (no `eth0`), public internet/DNS fails (`curl` cannot resolve hosts), `/var/run/docker.sock` appears missing, or `.git` is mounted read-only. If you encounter these symptoms:
+  - **Do not** attempt to bypass the inner sandbox or edit permission/sandbox config files yourself.
+  - Clearly inform the user that double-sandboxing is active inside the `sbox` VM and ask them to switch their agent's permission preset to **Turbo** (inner terminal sandbox off) in settings, or emit `[ESCALATION REQUIRED]` if it blocks the current task.
 
 ## Intentional Boundaries
 - Host home directory, SSH keys, cloud credentials, and unmounted workspaces are intentionally absent.

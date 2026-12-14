@@ -154,7 +154,7 @@ formula_src = open(sys.argv[5]).read()
 ver_m = re.search(r'^SBOX_VERSION\s*=\s*"([^"]+)"', sbox_src, re.MULTILINE)
 assert ver_m, "SBOX_VERSION not found in scripts/sbox"
 ver = ver_m.group(1)
-assert ver == "0.3.0", f"Expected SBOX_VERSION=='0.3.0', got {ver!r}"
+assert ver == "0.3.1", f"Expected SBOX_VERSION=='0.3.1', got {ver!r}"
 assert p1["name"] == p2["name"] == m["name"] == m["plugins"][0]["name"]
 assert p1["version"] == p2["version"] == m["metadata"]["version"] == ver
 assert f"/tags/v{ver}.tar.gz" in formula_src, f"Formula/sbox.rb url out of sync with SBOX_VERSION={ver}"
@@ -223,6 +223,8 @@ for pattern in \
   '"defaultMode": "auto"' \
   'approvals_reviewer = "auto_review"' \
   '"toolPermission": "always-proceed"' \
+  '"permissionPreset": "AGENT_PERMISSION_PRESET_TURBO"' \
+  '\$HOME/\.gemini/config/config\.json' \
   '224\.0\.0\.0/4' \
   'ff00::/8' \
   '::ffff:0:0/96' \
