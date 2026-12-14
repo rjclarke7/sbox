@@ -39,16 +39,19 @@ _asb_run_tool() {
     fi
   fi
   unset _asb_state_root _asb_disabled _asb_duid
-  _asb_hb_sbox="${HOMEBREW_PREFIX:-/opt/homebrew}/bin/sbox"
   if [ -x "$HOME/.local/bin/sbox" ]; then _asb_sbox="$HOME/.local/bin/sbox"
-  elif [ -x "$_asb_hb_sbox" ]; then _asb_sbox="$_asb_hb_sbox"
+  elif [ -n "${HOMEBREW_PREFIX:-}" ]; then _asb_sbox="$HOMEBREW_PREFIX/bin/sbox"
   elif [ -x "/opt/homebrew/bin/sbox" ]; then _asb_sbox="/opt/homebrew/bin/sbox"
   elif [ -x "/usr/local/bin/sbox" ]; then _asb_sbox="/usr/local/bin/sbox"
   else _asb_sbox="$HOME/.local/bin/sbox"; fi
-  unset _asb_hb_sbox
   if [ ! -x "$_asb_sbox" ]; then
-    printf '%s\n' "agent-sandbox: 'sbox' binary not found at '$_asb_sbox'. Reinstall sbox, remove the hook from your shell rc file, or run 'command $_asb_tool'." >&2
-    unset _asb_tool _asb_sbox
+    _asb_rt_sbox="${AGENT_SANDBOX_STATE_ROOT:-$HOME/.local/state/agent-sandbox}/runtime/scripts/sbox"
+    if [ -x "$_asb_rt_sbox" ] && [ ! -L "$_asb_rt_sbox" ]; then
+      printf '%s\n' "agent-sandbox: 'sbox' CLI not found (removed via 'brew uninstall sbox'?). Run '$_asb_rt_sbox uninstall' to clean up VMs and hooks, reinstall sbox, or run 'command $_asb_tool'." >&2
+    else
+      printf '%s\n' "agent-sandbox: 'sbox' binary not found at '$_asb_sbox'. Reinstall sbox, remove the hook from your shell rc file, or run 'command $_asb_tool'." >&2
+    fi
+    unset _asb_tool _asb_sbox _asb_rt_sbox
     return 127
   fi
   _asb_rc=0

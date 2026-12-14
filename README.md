@@ -93,7 +93,12 @@ brew install rjclarke7/tap/sbox
 
 # Interactive all-in-one setup (pick agents, optional shell prompt, build base VMs, and sign in):
 sbox setup
+
+# To uninstall completely later (removes VMs, Menu Bar helper, SSH config, and shell hooks before Cellar removal):
+sbox uninstall && brew uninstall sbox
 ```
+
+*(Note: Homebrew formulae cannot delete state or Lima VMs outside Cellar on `brew uninstall` alone. If you already ran `brew uninstall sbox`, run `~/.local/state/agent-sandbox/runtime/scripts/sbox uninstall` or click **Uninstall sbox…** in the Menu Bar app.)*
 
 **Without Homebrew** (from a cloned repo):
 
@@ -149,7 +154,7 @@ skills/agent-sandbox-bootstrap/scripts/sbox export-script --out /tmp/sbox-bootst
 | `sbox stop` / `sbox destroy` | Stop `sbox-dev` (or `--strict` VM); delete a `--strict` VM (or `sbox-dev` with `--name sbox-dev`, preserving `sbox-dev` conversation history until `sbox uninstall`) |
 | `sbox setup` | All-in-one interactive setup (agents, default workspace, shell hook, base VMs, login, `sbox-dev`, single Menu Bar + SSH broker service; `--no-menubar` for headless broker) |
 | `sbox update` / `sbox login [agent]` | Rebuild base VMs (keeping logins) or refresh agent logins (auto-opens OAuth URLs in macOS browser; `agy` seeds both CLI & Antigravity GUI) |
-| `sbox uninstall [-y]` | Cleanly remove tracked VMs (permanently deleting VM conversation history and state), LaunchAgents, SSH `Host sbox` block, CLI, local state, and shell RC blocks |
+| `sbox uninstall [-y]` | Cleanly remove tracked VMs (permanently deleting VM conversation history and state), LaunchAgents, SSH `Host sbox` block, CLI, local state, and shell RC blocks *(run before `brew uninstall sbox`)* |
 
 <details>
 <summary><b>💡 Working with Host-Mirrored Workspace Mounts (<code>sbox-dev</code>)</b> (click to expand)</summary>

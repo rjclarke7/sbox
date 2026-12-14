@@ -2422,6 +2422,32 @@ else
   fail "Homebrew sbox uninstall did not clean state or print brew reminder: $HB_UNINST_OUT"
 fi
 
+# Verify recovery when 'brew uninstall sbox' ran before 'sbox uninstall' (CLI gone, runtime/scripts/sbox still present)
+HB_REC_HOME="$TMP_ROOT/hb-recovery-home"
+HB_REC_STATE="$TMP_ROOT/hb-recovery-state"
+mkdir -p "$HB_REC_HOME"
+env -i HOME="$HB_REC_HOME" AGENT_SANDBOX_STATE_ROOT="$HB_REC_STATE" SBOX_NO_LAUNCHD=1 PATH="/usr/bin:/bin" \
+  "$HB_ROOT/bin/sbox" install --agents claude </dev/null >/dev/null 2>&1
+# Simulate 'brew uninstall sbox' deleting Cellar/bin while runtime/scripts/sbox and shell hook remain
+rm -rf "$HB_HOOK_PREFIX/bin/sbox"
+HB_MISSING_ERR="$(
+  cd "$HB_HOME/proj-hb" && \
+  env -i HOME="$HB_REC_HOME" AGENT_SANDBOX_STATE_ROOT="$HB_REC_STATE" HOMEBREW_PREFIX="$HB_HOOK_PREFIX" SBOX_NO_LAUNCHD=1 PATH="/usr/bin:/bin" \
+    bash -ic '. "'"$HB_REC_STATE"'/shell-hook.sh" && claude --ping' </dev/null 2>&1 >/dev/null || true
+)"
+if grep -Fq "$HB_REC_STATE/runtime/scripts/sbox uninstall" <<< "$HB_MISSING_ERR"; then
+  pass "shell-hook.sh prints runtime/scripts/sbox uninstall recovery command when brew uninstalled sbox first"
+else
+  fail "shell-hook.sh missing recovery hint after brew uninstall: $HB_MISSING_ERR"
+fi
+env -i HOME="$HB_REC_HOME" AGENT_SANDBOX_STATE_ROOT="$HB_REC_STATE" SBOX_NO_LAUNCHD=1 PATH="/usr/bin:/bin" \
+  "$HB_REC_STATE/runtime/scripts/sbox" uninstall -y </dev/null >/dev/null 2>&1
+if [[ ! -e "$HB_REC_STATE" ]] && ! grep -Fq "agent-sandbox shell hook" "$HB_REC_HOME/.zshrc"; then
+  pass "Fallback runtime/scripts/sbox uninstall cleans state and RC hook even after brew uninstall"
+else
+  fail "Fallback runtime/scripts/sbox uninstall failed to clean state or RC hook"
+fi
+
 # 8. sbox setup (non-TTY fail-closed, non-interactive flags, interactive PTY multiselect + cancel)
 SETUP_HOME="$TMP_ROOT/setup-home"
 SETUP_STATE="$TMP_ROOT/setup-state"

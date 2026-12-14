@@ -5076,7 +5076,10 @@ def cmd_update(args: List[str]) -> Set[str]:
 
     sys.stderr.write(f"Sealed clean base 'sbox-base-clean' (for --strict) and 'sbox-base' (for vm-dev) [agents: {agents_clean}].\n")
 
-    # Keep an already-installed shell-hook.sh in sync after upgrades (e.g. brew upgrade sbox && sbox update).
+    # Keep installed runtime assets and shell-hook.sh in sync after upgrades (e.g. brew upgrade sbox && sbox update).
+    rt_dir = os.path.join(state_root, "runtime")
+    if os.path.isdir(rt_dir) and not os.path.islink(rt_dir):
+        install_runtime_assets(skill_dir)
     hook_src = skill_dir / "scripts" / "shell-hook.sh"
     hook_dst = os.path.join(state_root, "shell-hook.sh")
     if hook_src.is_file() and is_owned_regular_file(hook_dst):

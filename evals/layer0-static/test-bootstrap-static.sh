@@ -747,6 +747,14 @@ else
   fail "SboxMenu.swift uninstall confirmation missing conversation history warning"
 fi
 
+if grep -Fq "resolveUninstallBinary" "$MENUBAR_SWIFT" && \
+   grep -Fq "sbox uninstall && brew uninstall sbox" "$REPO_ROOT/Formula/sbox.rb" && \
+   grep -Fq "runtime/scripts/sbox uninstall" "$REPO_ROOT/Formula/sbox.rb"; then
+  pass "Formula caveats and SboxMenu.swift support post-brew-uninstall recovery"
+else
+  fail "Formula caveats or SboxMenu.swift missing post-brew-uninstall recovery"
+fi
+
 echo ""
 echo "Layer 0 Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed."
 [[ "$FAIL_COUNT" -eq 0 ]]

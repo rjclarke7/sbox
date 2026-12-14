@@ -684,6 +684,21 @@ final class SboxViewModel: ObservableObject {
         return "\(homeDirectory)/.local/state/agent-sandbox"
     }
 
+    nonisolated static func resolveUninstallBinary() -> String? {
+        if let binary = resolveSboxBinary() {
+            return binary
+        }
+        let fallback = "\(resolveStateRoot())/runtime/scripts/sbox"
+        let fm = FileManager.default
+        guard fm.isExecutableFile(atPath: fallback) else { return nil }
+        if let values = try? URL(fileURLWithPath: fallback).resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey]),
+           values.isSymbolicLink != true,
+           values.isRegularFile == true {
+            return fallback
+        }
+        return nil
+    }
+
     nonisolated static func isValidStrictName(_ name: String) -> Bool {
         guard !name.isEmpty, name.count <= 32 else { return false }
         guard let first = name.first,
@@ -782,7 +797,11 @@ final class SboxViewModel: ObservableObject {
 
     private func invokeSbox(_ arguments: [String], label: String? = nil) async -> CommandResult? {
         guard let binary = Self.resolveSboxBinary() else {
-            errorMessage = "sbox CLI not found. Install sbox or set SBOX_BIN."
+            if Self.resolveUninstallBinary() != nil {
+                errorMessage = "sbox CLI not found (uninstalled via brew?). Click Settings → Uninstall sbox… to remove VMs and this helper, or reinstall sbox."
+            } else {
+                errorMessage = "sbox CLI not found. Install sbox or set SBOX_BIN."
+            }
             return nil
         }
         if let label {
@@ -1264,7 +1283,13 @@ final class SboxViewModel: ObservableObject {
 
     func openInTerminal(_ action: TerminalAction) {
         errorMessage = nil
-        guard let binary = Self.resolveSboxBinary() else {
+        let binary: String?
+        if case .uninstall = action {
+            binary = Self.resolveUninstallBinary()
+        } else {
+            binary = Self.resolveSboxBinary()
+        }
+        guard let binary else {
             errorMessage = "sbox CLI not found. Install sbox or set SBOX_BIN."
             return
         }
