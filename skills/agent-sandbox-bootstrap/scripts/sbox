@@ -26,6 +26,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 from typing import Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 import urllib.parse
 import uuid
@@ -391,6 +392,19 @@ def _sensitive_reason(path_real: str, home_real: str) -> Optional[str]:
     home_low = home_real.lower()
     if ws_low in SENSITIVE_EXACT_PATHS or any(_matches_prefix(ws_low, p) for p in SENSITIVE_PREFIX_PATHS):
         return f"Refusing to mount sensitive system path: {path_real}"
+    in_home = home_low != "/" and _matches_prefix(ws_low, home_low)
+    if not in_home:
+        for pfx in ("/private/var", "/var"):
+            if _matches_prefix(ws_low, pfx):
+                return f"Refusing to mount path under {pfx} (system and per-user temp/cache data): {path_real}"
+        if _matches_prefix(ws_low, "/opt"):
+            return f"Refusing to mount path under /opt (third-party system software): {path_real}"
+        if _matches_prefix(ws_low, "/users/shared"):
+            return f"Refusing to mount /Users/Shared (readable by every local user): {path_real}"
+        if ws_low.startswith("/users/") and not _matches_prefix(ws_low, home_low):
+            return f"Refusing to mount another user's home directory: {path_real}"
+        if ws_low.startswith("/volumes/") and "/" not in ws_low[len("/volumes/"):]:
+            return f"Refusing to mount the top level of an external disk (mount a subfolder instead): {path_real}"
     if ws_low == home_low:
         return f"Refusing to mount HOME directory directly: {path_real}"
     if home_low.startswith(ws_low + "/"):
@@ -1521,6 +1535,8 @@ def sync_ssh_config(mode: str, cfg: Optional[Dict[str, object]] = None) -> None:
         "  IdentityAgent none",
         "  ForwardX11 no",
         "  ForwardX11Trusted no",
+        "  ClearAllForwardings yes",
+        "  SendEnv -*",
         "  ProxyCommand none",
         "  ProxyJump none",
         "  PermitLocalCommand no",
@@ -2196,7 +2212,7 @@ done
 
 
 STRICT_STAGE_GUEST_PY = r'''
-import json, os, re, subprocess, sys
+import json, os, re, shutil, subprocess, sys
 
 dst = sys.argv[1]
 base_file = "/workspace-rw/.sbox-strict-base.json"
@@ -2249,11 +2265,28 @@ def reset_git_config(cfg_path):
             check=True,
         )
 
+def sanitise_modules(modules_dir):
+    # Submodule git dirs live under .git/modules/** and carry their own config and hooks.
+    for mroot, mdirs, mfiles in os.walk(modules_dir):
+        if "hooks" in mdirs or "hooks" in mfiles:
+            hp = os.path.join(mroot, "hooks")
+            if os.path.isdir(hp) and not os.path.islink(hp):
+                shutil.rmtree(hp, ignore_errors=True)
+            else:
+                os.unlink(hp)
+            if "hooks" in mdirs:
+                mdirs.remove("hooks")
+        if os.path.isfile(os.path.join(mroot, "HEAD")):
+            reset_git_config(os.path.join(mroot, "config"))
+
 for root, dirs, _files in os.walk(dst):
     if ".git" in dirs:
         gitdir = os.path.join(root, ".git")
         if os.path.isdir(gitdir) and not os.path.islink(gitdir):
             reset_git_config(os.path.join(gitdir, "config"))
+            mods = os.path.join(gitdir, "modules")
+            if os.path.isdir(mods) and not os.path.islink(mods):
+                sanitise_modules(mods)
             rel = os.path.relpath(root, "/workspace-rw")
             r = subprocess.run(
                 ["git", "-C", root, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "rev-parse", "--verify", "HEAD"],
@@ -6842,6 +6875,7 @@ _PATCH_BINARY_RE = re.compile(rb"^GIT binary patch(?:\s|$)")
 _PATCH_INDEX_RE = re.compile(rb"^index\s+[0-9a-fA-F]+\.\.[0-9a-fA-F]+\s+([0-9]+)(?:\s|$)")
 _PATCH_MODE_RE = re.compile(rb"^(?:new file mode|old mode|new mode|deleted file mode)\s+([0-9]+)(?:\s|$)")
 _ALLOWED_MODES = frozenset({0o100644, 0o100755})
+_MISE_CONFIG_RE = re.compile(r"^\.?mise(\..+)?\.toml\Z")
 
 
 def _check_octal_mode_str(mode_str: str, context: str) -> None:
@@ -6921,15 +6955,18 @@ def _check_patch_decoded_str(s: str, review_warnings: Set[str]) -> None:
             continue
         segs.append(part)
 
-    low_segs = [seg.lower() for seg in segs]
+    low_segs = [unicodedata.normalize("NFC", seg).casefold() for seg in segs]
     for seg in low_segs:
+        if seg.startswith(".") and not seg.isascii():
+            die(f"Unsafe patch rejected: non-ASCII dot-segment in path ({s})")
         if seg == ".git":
             die("Unsafe patch rejected: modifies .git/ internals")
-        if seg in (".envrc", ".mcp.json", ".gitmodules", ".mise.toml", "mise.toml", ".direnv"):
+        if seg in (".envrc", ".mcp.json", ".gitmodules", ".direnv", ".mise", ".zed", ".tool-versions",
+                   ".yarnrc.yml", ".npmrc", ".pnpmfile.cjs") or _MISE_CONFIG_RE.match(seg):
             die(f"Unsafe patch rejected: modifies sensitive config ({seg})")
     for idx in range(len(low_segs) - 1):
         a, b = low_segs[idx], low_segs[idx + 1]
-        if a == ".vscode" and b in ("tasks.json", "mcp.json", "launch.json"):
+        if a == ".vscode" and b in ("tasks.json", "mcp.json", "launch.json", "settings.json"):
             die(f"Unsafe patch rejected: modifies sensitive config (.vscode/{b})")
         if a == ".claude" and ((b.startswith("settings") and b.endswith(".json")) or b == "hooks"):
             die(f"Unsafe patch rejected: modifies sensitive config (.claude/{b})")
@@ -6937,8 +6974,14 @@ def _check_patch_decoded_str(s: str, review_warnings: Set[str]) -> None:
             die("Unsafe patch rejected: modifies sensitive config (.cursor/mcp.json)")
         if a == ".codex" and b == "config.toml":
             die("Unsafe patch rejected: modifies sensitive config (.codex/config.toml)")
-        if a == ".gemini" and b == "mcp.json":
-            die("Unsafe patch rejected: modifies sensitive config (.gemini/mcp.json)")
+        if a == ".gemini" and b in ("mcp.json", "settings.json"):
+            die(f"Unsafe patch rejected: modifies sensitive config (.gemini/{b})")
+        if a == ".config" and b == "mise":
+            die("Unsafe patch rejected: modifies sensitive config (.config/mise/)")
+        if a == ".cargo" and b in ("config", "config.toml"):
+            die(f"Unsafe patch rejected: modifies sensitive config (.cargo/{b})")
+        if a == ".idea" and b == "runconfigurations":
+            die("Unsafe patch rejected: modifies sensitive config (.idea/runConfigurations/)")
     for idx in range(len(low_segs) - 2):
         a, b, c = low_segs[idx], low_segs[idx + 1], low_segs[idx + 2]
         if a == ".gemini" and b == "antigravity-cli" and c == "settings.json":
@@ -6961,7 +7004,7 @@ def _check_patch_decoded_str(s: str, review_warnings: Set[str]) -> None:
         warn_hit = True
     elif any(seg in (".agents", ".cursor", ".codex", ".husky", ".devcontainer", ".claude") for seg in low_segs):
         warn_hit = True
-    elif ".vscode/settings.json" in low_joined or ".gemini/settings.json" in low_joined or ".github/workflows/" in low_joined:
+    elif ".github/workflows/" in low_joined:
         warn_hit = True
     if warn_hit and joined:
         review_warnings.add(joined)
@@ -6989,6 +7032,17 @@ def validate_patch_file(patch_file: str) -> None:
     if os.path.getsize(patch_file) == 0:
         die(f"Patch file is empty: {patch_file}")
 
+    # Per file section: without an index/mode line git apply takes the mode from
+    # the working tree, so a text hunk could retarget an existing symlink.
+    sec: Dict[str, bool] = {}
+
+    def _close_section() -> None:
+        if not sec:
+            return
+        has_mode = sec["index"] or sec["newdel"] or (sec["old"] and sec["new"])
+        if not has_mode and not (sec["rename"] and not sec["hunk"]):
+            die("Unsafe patch rejected: file section has no index or mode line (mode would come from the working tree)")
+
     with open(patch_file, "rb") as f:
         for raw_line in f:
             line = raw_line.rstrip(b"\r\n")
@@ -6996,13 +7050,33 @@ def validate_patch_file(patch_file: str) -> None:
                 die("Unsafe patch rejected: contains opaque GIT binary patch")
             if re.match(rb'^(?:diff --git|rename (?:from|to)|copy (?:from|to))\s+.*".*\\x[0-9a-fA-F]', line):
                 die("Unsafe patch rejected: unsupported hex escape in quoted path")
+            if line.startswith(b"diff --git "):
+                _close_section()
+                sec = {"index": False, "newdel": False, "old": False, "new": False, "rename": False, "hunk": False}
+                continue
+            if sec:
+                if line.startswith(b"@@"):
+                    sec["hunk"] = True
+                elif re.match(rb"^(?:rename|copy) (?:from|to) ", line):
+                    sec["rename"] = True
             m = _PATCH_INDEX_RE.match(line)
             if m:
+                if sec:
+                    sec["index"] = True
                 _check_octal_mode_str(m.group(1).decode("ascii"), "index")
                 continue
             m = _PATCH_MODE_RE.match(line)
             if m:
+                if not sec:
+                    pass
+                elif line.startswith(b"new file mode") or line.startswith(b"deleted file mode"):
+                    sec["newdel"] = True
+                elif line.startswith(b"old mode"):
+                    sec["old"] = True
+                else:
+                    sec["new"] = True
                 _check_octal_mode_str(m.group(1).decode("ascii"), "file")
+    _close_section()
 
     abs_patch = os.path.abspath(patch_file)
     r = subprocess.run(
@@ -7293,6 +7367,11 @@ def cmd_export_patch(args: List[str], mode_flag: str) -> None:
         out_dir = os.path.join(state_root, inst, "patches")
     elif os.path.exists(out_dir) and not os.path.isdir(out_dir):
         die(f"export-patch --out must be a directory path (existing non-directory: {out_dir})")
+    else:
+        bad = _out_path_has_symlink_component(out_dir)
+        if bad:
+            die(f"Refusing export-patch --out with a symlinked path component: {bad}")
+        validate_out_not_in_dev_mounts(out_dir, "patches")
 
     r = subprocess.run(
         ["limactl", "shell", "--tty=false", inst, "--", "python3", "-c", EXPORT_PATCH_GUEST_PY],
@@ -7634,6 +7713,42 @@ def validate_out_path_safe(out_path: str, forbidden_roots: Sequence[str]) -> Non
             die(f"Refusing to write bootstrap script inside workspace/CWD ({root}). Choose a host path outside the workspace.")
 
 
+def _dev_mount_roots() -> List[str]:
+    """Canonical sbox-dev mounts from config; empty when sbox is not installed."""
+    if not os.path.lexists(os.path.join(get_state_root(), "config.json")):
+        return []
+    roots: List[str] = []
+    for m in load_config()["mounts"]:  # type: ignore[attr-defined]
+        try:
+            roots.append(canonicalize_dir(str(m)))
+        except SboxError:
+            roots.append(os.path.abspath(str(m)))
+    return roots
+
+
+def validate_out_not_in_dev_mounts(out_path: str, what: str) -> None:
+    out_real = _resolve_nonexistent_path_real(out_path)
+    for root in _dev_mount_roots():
+        if out_real == root or out_real.startswith(root.rstrip("/") + "/"):
+            die(
+                f"Refusing to write {what} inside sbox-dev mount ({root}): "
+                "the output would be writable from inside sbox-dev. Choose a host path outside every mount."
+            )
+
+
+def _out_path_has_symlink_component(out_path: str) -> Optional[str]:
+    abs_p = os.path.abspath(out_path)
+    cur = "/"
+    parts = [p for p in abs_p.split("/") if p]
+    for n, part in enumerate(parts):
+        cur = os.path.join(cur, part)
+        if n == 0 and cur in ("/var", "/tmp", "/etc"):
+            continue  # macOS firmlink-style system symlinks
+        if os.path.islink(cur):
+            return cur
+    return None
+
+
 def _parse_bootstrap_options(
     args: List[str],
     mode_flag: str,
@@ -7776,10 +7891,12 @@ def cmd_export_script(args: List[str], mode_flag: str) -> None:
         os.chmod(state_root, 0o700)
         out_path = os.path.join(state_root, "sbox-bootstrap.py")
         validate_out_path_safe(out_path, resolved_workspaces)
+        validate_out_not_in_dev_mounts(out_path, "bootstrap script")
     else:
         cwd_real = canonicalize_dir(os.getcwd())
         proj_real = find_git_root_safe(cwd_real)
         validate_out_path_safe(out_path, [*resolved_workspaces, cwd_real, proj_real])
+        validate_out_not_in_dev_mounts(out_path, "bootstrap script")
         parent = os.path.dirname(out_path)
         if parent:
             os.makedirs(parent, exist_ok=True)

@@ -50,6 +50,21 @@ assert_fails() {
   fi
 }
 
+assert_fails_msg() {
+  local label="$1" expected="$2" err rc=0
+  shift 2
+  err="$("$@" 2>&1 >/dev/null)" || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
+    fail "$label (expected failure, got exit 0)"
+  elif [[ "$err" == *Traceback* ]]; then
+    fail "$label (traceback in stderr)"
+  elif [[ "$err" != *"$expected"* ]]; then
+    fail "$label (stderr lacks '$expected': $err)"
+  else
+    pass "$label"
+  fi
+}
+
 echo "=== Layer 0: Static & Deterministic Bootstrap Evals ==="
 
 # 1. Python, Bash, POSIX sh, and Ruby (Homebrew Formula) syntax checks
@@ -273,6 +288,34 @@ assert_fails "Rejects /tmp workspace" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_
 if [[ -d /opt/homebrew ]]; then
   assert_fails "Rejects /opt/homebrew workspace" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$SBOX" create --workspace /opt/homebrew --artifact-only
 fi
+# S4: mount-rule matrix evaluated on the pure function (paths need not exist)
+S4_OUT="$(SBOX_PATH="$SBOX" python3 - <<'PYEOF'
+import importlib.machinery, importlib.util, os
+loader = importlib.machinery.SourceFileLoader("sbox_mod", os.environ["SBOX_PATH"])
+spec = importlib.util.spec_from_loader("sbox_mod", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+home = "/Users/tester"
+fh = "/private/var/folders/xx/T/fakehome"
+print(("ok " if mod._sensitive_reason(fh + "/ws", fh) is None else "BAD ") + fh + "/ws (inside HOME)")
+print(("ok " if mod._sensitive_reason("/private/var/folders/xx/T/other", fh) is not None else "BAD ") + "/private/var/folders/xx/T/other (outside HOME)")
+for path, refused in (
+    ("/private/var/folders/x", True), ("/var/folders/x", True), ("/opt/vendor", True),
+    ("/Users/Shared", True), ("/Users/Shared/proj", True), ("/Users/other/proj", True),
+    ("/Volumes", True), ("/Volumes/Disk", True),
+    ("/Volumes/Disk/project", False), ("/Users/tester/projects/a", False),
+):
+    got = mod._sensitive_reason(path, home) is not None
+    print(("ok " if got == refused else "BAD ") + path)
+PYEOF
+)"
+while IFS= read -r s4_line; do
+  if [[ "$s4_line" == "ok "* ]]; then
+    pass "S4: mount rule ${s4_line#ok }"
+  else
+    fail "S4: mount rule ${s4_line#BAD }"
+  fi
+done <<<"$S4_OUT"
 assert_fails "Rejects ~/.ssh workspace" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$SBOX" create --workspace "$FAKE_HOME/.ssh" --artifact-only
 assert_fails "Rejects ~/.aws workspace" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$SBOX" create --workspace "$FAKE_HOME/.aws" --artifact-only
 assert_fails "Rejects ~/.config workspace" env HOME="$FAKE_HOME" AGENT_SANDBOX_STATE_ROOT="$FAKE_STATE" "$SBOX" create --workspace "$FAKE_HOME/.config" --artifact-only
@@ -378,7 +421,7 @@ index 1234567..89abcdef 120000
 -a
 +/etc/passwd
 EOF
-assert_fails "validate-patch rejects index ... 120000 without new file mode" "$SBOX" validate-patch "$PATCH_DIR/index-symlink.patch"
+assert_fails_msg "validate-patch rejects index ... 120000 without new file mode" "Unsafe patch rejected" "$SBOX" validate-patch "$PATCH_DIR/index-symlink.patch"
 
 write_patch "index-gitlink.patch" <<'EOF'
 diff --git a/sub b/sub
@@ -389,7 +432,7 @@ index 1234567..89abcdef 160000
 -Subproject commit 1111111
 +Subproject commit 2222222
 EOF
-assert_fails "validate-patch rejects index ... 160000 without new file mode" "$SBOX" validate-patch "$PATCH_DIR/index-gitlink.patch"
+assert_fails_msg "validate-patch rejects index ... 160000 without new file mode" "Unsafe patch rejected" "$SBOX" validate-patch "$PATCH_DIR/index-gitlink.patch"
 
 write_patch "new-symlink.patch" <<'EOF'
 diff --git a/link b/link
@@ -400,7 +443,7 @@ index 0000000..1234567
 @@ -0,0 +1 @@
 +/etc/passwd
 EOF
-assert_fails "validate-patch rejects new file mode 120000" "$SBOX" validate-patch "$PATCH_DIR/new-symlink.patch"
+assert_fails_msg "validate-patch rejects new file mode 120000" "Unsafe patch rejected" "$SBOX" validate-patch "$PATCH_DIR/new-symlink.patch"
 
 write_patch "new-gitlink.patch" <<'EOF'
 diff --git a/sub b/sub
@@ -411,7 +454,7 @@ index 0000000..1234567
 @@ -0,0 +1 @@
 +Subproject commit 1234567
 EOF
-assert_fails "validate-patch rejects new file mode 160000" "$SBOX" validate-patch "$PATCH_DIR/new-gitlink.patch"
+assert_fails_msg "validate-patch rejects new file mode 160000" "Unsafe patch rejected" "$SBOX" validate-patch "$PATCH_DIR/new-gitlink.patch"
 
 write_patch "upper-git.patch" <<'EOF'
 diff --git a/.GIT/config b/.GIT/config
@@ -422,7 +465,7 @@ index 1111111..2222222 100644
 -a
 +b
 EOF
-assert_fails "validate-patch rejects case-insensitive .GIT/config" "$SBOX" validate-patch "$PATCH_DIR/upper-git.patch"
+assert_fails_msg "validate-patch rejects case-insensitive .GIT/config" "Unsafe patch rejected" "$SBOX" validate-patch "$PATCH_DIR/upper-git.patch"
 
 write_patch "dotgit-file.patch" <<'EOF'
 diff --git a/.git b/foo
@@ -433,7 +476,7 @@ index 1111111..0000000
 @@ -1 +0,0 @@
 -gitdir: /tmp/evil
 EOF
-assert_fails "validate-patch rejects diff --git a/.git b/foo" "$SBOX" validate-patch "$PATCH_DIR/dotgit-file.patch"
+assert_fails_msg "validate-patch rejects diff --git a/.git b/foo" "Unsafe patch rejected" "$SBOX" validate-patch "$PATCH_DIR/dotgit-file.patch"
 
 write_patch "quoted-git.patch" <<'EOF'
 diff --git "a/.gIt/hooks/pre-commit" "b/.gIt/hooks/pre-commit"
@@ -444,7 +487,7 @@ index 0000000..1111111
 @@ -0,0 +1 @@
 +#!/bin/sh
 EOF
-assert_fails "validate-patch rejects quoted .gIt/hooks/pre-commit" "$SBOX" validate-patch "$PATCH_DIR/quoted-git.patch"
+assert_fails_msg "validate-patch rejects quoted .gIt/hooks/pre-commit" "Unsafe patch rejected" "$SBOX" validate-patch "$PATCH_DIR/quoted-git.patch"
 
 write_patch "rename-git.patch" <<'EOF'
 diff --git a/foo b/.git/hooks/post-checkout
@@ -452,7 +495,7 @@ similarity index 100%
 rename from foo
 rename to .git/hooks/post-checkout
 EOF
-assert_fails "validate-patch rejects rename to .git/hooks/post-checkout" "$SBOX" validate-patch "$PATCH_DIR/rename-git.patch"
+assert_fails_msg "validate-patch rejects rename to .git/hooks/post-checkout" "Unsafe patch rejected" "$SBOX" validate-patch "$PATCH_DIR/rename-git.patch"
 
 write_patch "vscode-tasks.patch" <<'EOF'
 diff --git a/.VSCODE/tasks.json b/.VSCODE/tasks.json
@@ -463,7 +506,7 @@ index 0000000..1111111
 @@ -0,0 +1 @@
 +{}
 EOF
-assert_fails "validate-patch rejects case-insensitive .vscode/tasks.json" "$SBOX" validate-patch "$PATCH_DIR/vscode-tasks.patch"
+assert_fails_msg "validate-patch rejects case-insensitive .vscode/tasks.json" "Unsafe patch rejected" "$SBOX" validate-patch "$PATCH_DIR/vscode-tasks.patch"
 
 write_patch "claude-settings.patch" <<'EOF'
 diff --git a/.claude/settings.json b/.claude/settings.json
@@ -474,7 +517,7 @@ index 0000000..1111111
 @@ -0,0 +1 @@
 +{}
 EOF
-assert_fails "validate-patch rejects .claude/settings.json" "$SBOX" validate-patch "$PATCH_DIR/claude-settings.patch"
+assert_fails_msg "validate-patch rejects .claude/settings.json" "Unsafe patch rejected" "$SBOX" validate-patch "$PATCH_DIR/claude-settings.patch"
 
 write_patch "claude-settings-local.patch" <<'EOF'
 diff --git a/foo b/.Claude/settings.local.json
@@ -482,7 +525,7 @@ similarity index 100%
 rename from foo
 rename to .Claude/settings.local.json
 EOF
-assert_fails "validate-patch rejects rename to .Claude/settings.local.json" "$SBOX" validate-patch "$PATCH_DIR/claude-settings-local.patch"
+assert_fails_msg "validate-patch rejects rename to .Claude/settings.local.json" "Unsafe patch rejected" "$SBOX" validate-patch "$PATCH_DIR/claude-settings-local.patch"
 
 write_patch "mcp-json.patch" <<'EOF'
 diff --git a/.mcp.json b/.mcp.json
@@ -493,7 +536,7 @@ index 0000000..1111111
 @@ -0,0 +1 @@
 +{}
 EOF
-assert_fails "validate-patch rejects .mcp.json" "$SBOX" validate-patch "$PATCH_DIR/mcp-json.patch"
+assert_fails_msg "validate-patch rejects .mcp.json" "Unsafe patch rejected" "$SBOX" validate-patch "$PATCH_DIR/mcp-json.patch"
 
 write_patch "envrc.patch" <<'EOF'
 diff --git a/sub/.ENVRC b/sub/.ENVRC
@@ -504,7 +547,7 @@ index 0000000..1111111
 @@ -0,0 +1 @@
 +echo pwned
 EOF
-assert_fails "validate-patch rejects nested case-insensitive .envrc" "$SBOX" validate-patch "$PATCH_DIR/envrc.patch"
+assert_fails_msg "validate-patch rejects nested case-insensitive .envrc" "Unsafe patch rejected" "$SBOX" validate-patch "$PATCH_DIR/envrc.patch"
 
 write_patch "octal-envrc.patch" <<'EOF'
 diff --git "a/\056envrc" "b/\056envrc"
@@ -515,7 +558,7 @@ index 0000000..1111111
 @@ -0,0 +1 @@
 +export PWN=1
 EOF
-assert_fails "validate-patch rejects octal-escaped quoted .envrc" "$SBOX" validate-patch "$PATCH_DIR/octal-envrc.patch"
+assert_fails_msg "validate-patch rejects octal-escaped quoted .envrc" "Unsafe patch rejected" "$SBOX" validate-patch "$PATCH_DIR/octal-envrc.patch"
 
 write_patch "octal-vscode-tasks.patch" <<'EOF'
 diff --git "a/\056vscode/tasks.json" "b/\056vscode/tasks.json"
@@ -526,7 +569,7 @@ index 0000000..1111111
 @@ -0,0 +1 @@
 +{}
 EOF
-assert_fails "validate-patch rejects octal-escaped quoted .vscode/tasks.json" "$SBOX" validate-patch "$PATCH_DIR/octal-vscode-tasks.patch"
+assert_fails_msg "validate-patch rejects octal-escaped quoted .vscode/tasks.json" "Unsafe patch rejected" "$SBOX" validate-patch "$PATCH_DIR/octal-vscode-tasks.patch"
 
 write_patch "octal-claude-settings.patch" <<'EOF'
 diff --git "a/.claude/\163ettings.local.json" "b/.claude/\163ettings.local.json"
@@ -537,7 +580,7 @@ index 0000000..1111111
 @@ -0,0 +1 @@
 +{}
 EOF
-assert_fails "validate-patch rejects octal-escaped quoted .claude/settings.local.json" "$SBOX" validate-patch "$PATCH_DIR/octal-claude-settings.patch"
+assert_fails_msg "validate-patch rejects octal-escaped quoted .claude/settings.local.json" "Unsafe patch rejected" "$SBOX" validate-patch "$PATCH_DIR/octal-claude-settings.patch"
 
 write_patch "octal-mcp-json.patch" <<'EOF'
 diff --git "a/\056mcp.json" "b/\056mcp.json"
@@ -548,7 +591,7 @@ index 0000000..1111111
 @@ -0,0 +1 @@
 +{}
 EOF
-assert_fails "validate-patch rejects octal-escaped quoted .mcp.json" "$SBOX" validate-patch "$PATCH_DIR/octal-mcp-json.patch"
+assert_fails_msg "validate-patch rejects octal-escaped quoted .mcp.json" "Unsafe patch rejected" "$SBOX" validate-patch "$PATCH_DIR/octal-mcp-json.patch"
 
 write_patch "octal-dotgit.patch" <<'EOF'
 diff --git "a/\056git/hooks/pre-commit" "b/\056git/hooks/pre-commit"
@@ -559,7 +602,7 @@ index 0000000..1111111
 @@ -0,0 +1 @@
 +#!/bin/sh
 EOF
-assert_fails "validate-patch rejects octal-escaped quoted .git/hooks/pre-commit" "$SBOX" validate-patch "$PATCH_DIR/octal-dotgit.patch"
+assert_fails_msg "validate-patch rejects octal-escaped quoted .git/hooks/pre-commit" "Unsafe patch rejected" "$SBOX" validate-patch "$PATCH_DIR/octal-dotgit.patch"
 
 write_patch "hex-envrc.patch" <<'EOF'
 diff --git "a/\x2eenvrc" "b/\x2eenvrc"
@@ -570,7 +613,7 @@ index 0000000..1111111
 @@ -0,0 +1 @@
 +export PWN=1
 EOF
-assert_fails "validate-patch rejects hex-escaped quoted .envrc" "$SBOX" validate-patch "$PATCH_DIR/hex-envrc.patch"
+assert_fails_msg "validate-patch rejects hex-escaped quoted .envrc" "Unsafe patch rejected" "$SBOX" validate-patch "$PATCH_DIR/hex-envrc.patch"
 
 write_patch "valid-mixed.patch" <<'EOF'
 diff --git a/.gitignore b/.gitignore
@@ -631,7 +674,7 @@ index 0000000..1111111
 @@ -0,0 +1 @@
 +/etc/passwd
 EOF
-  assert_fails "F-02A: validate-patch rejects non-regular/octal mode ${bad_mode}" "$SBOX" validate-patch "$PATCH_DIR/mode-${bad_mode}.patch"
+  assert_fails_msg "F-02A: validate-patch rejects non-regular/octal mode ${bad_mode}" "Unsafe patch rejected" "$SBOX" validate-patch "$PATCH_DIR/mode-${bad_mode}.patch"
 done
 
 write_patch "idx-0120000.patch" <<'EOF'
@@ -643,7 +686,7 @@ index 0000000..1111111 0120000
 -a
 +b
 EOF
-assert_fails "F-02A: validate-patch rejects index mode 0120000" "$SBOX" validate-patch "$PATCH_DIR/idx-0120000.patch"
+assert_fails_msg "F-02A: validate-patch rejects index mode 0120000" "Unsafe patch rejected" "$SBOX" validate-patch "$PATCH_DIR/idx-0120000.patch"
 
 write_patch "git-binary.patch" <<'EOF'
 diff --git a/bin.dat b/bin.dat
@@ -653,7 +696,7 @@ GIT binary patch
 literal 1
 IcmZQz000310RR91
 EOF
-assert_fails "F-02: validate-patch rejects opaque GIT binary patch" "$SBOX" validate-patch "$PATCH_DIR/git-binary.patch"
+assert_fails_msg "F-02: validate-patch rejects opaque GIT binary patch" "Unsafe patch rejected" "$SBOX" validate-patch "$PATCH_DIR/git-binary.patch"
 
 write_patch "space-ts-envrc.patch" <<'EOF'
 --- /dev/null
@@ -661,7 +704,7 @@ write_patch "space-ts-envrc.patch" <<'EOF'
 @@ -0,0 +1 @@
 +export PWN=1
 EOF
-assert_fails "F-02B: validate-patch rejects space-timestamped .envrc" "$SBOX" validate-patch "$PATCH_DIR/space-ts-envrc.patch"
+assert_fails_msg "F-02B: validate-patch rejects space-timestamped .envrc" "Unsafe patch rejected" "$SBOX" validate-patch "$PATCH_DIR/space-ts-envrc.patch"
 
 write_patch "space-ts-vscode.patch" <<'EOF'
 --- /dev/null
@@ -669,7 +712,7 @@ write_patch "space-ts-vscode.patch" <<'EOF'
 @@ -0,0 +1 @@
 +{}
 EOF
-assert_fails "F-02B: validate-patch rejects space-timestamped .vscode/tasks.json" "$SBOX" validate-patch "$PATCH_DIR/space-ts-vscode.patch"
+assert_fails_msg "F-02B: validate-patch rejects space-timestamped .vscode/tasks.json" "Unsafe patch rejected" "$SBOX" validate-patch "$PATCH_DIR/space-ts-vscode.patch"
 
 for sens_path in ".gitmodules" ".mise.toml" "mise.toml" ".vscode/mcp.json" ".vscode/launch.json" ".cursor/mcp.json" ".codex/config.toml" ".gemini/mcp.json" ".gemini/antigravity-cli/settings.json" ".claude/hooks/pre.sh"; do
   safe_fn="$(printf '%s' "$sens_path" | tr '/.' '__')"
@@ -682,7 +725,7 @@ index 0000000..1111111
 @@ -0,0 +1 @@
 +x
 EOF
-  assert_fails "F-13: validate-patch hard-rejects ${sens_path}" "$SBOX" validate-patch "$PATCH_DIR/sens-${safe_fn}.patch"
+  assert_fails_msg "F-13: validate-patch hard-rejects ${sens_path}" "Unsafe patch rejected" "$SBOX" validate-patch "$PATCH_DIR/sens-${safe_fn}.patch"
 done
 
 write_patch "valid-hunk-dashes.patch" <<'EOF'
@@ -701,16 +744,77 @@ else
   fail "validate-patch falsely rejected valid diff hunk lines starting with --- \" or +++ \""
 fi
 
+# S1/S2/S3: extended blocklist, Unicode folding and mode-less sections
+for sens_path in "mise.local.toml" ".config/mise/config.toml" ".tool-versions" ".yarnrc.yml" ".npmrc" ".cargo/config.toml" ".zed/settings.json" ".vscode/settings.json" ".gemini/settings.json" ".pnpmfile.cjs" ".mise/config.toml" ".idea/runConfigurations/x.xml" "mise.dev.toml" "$(printf '.v\xc5\xbfcode/tasks.json')"; do
+  safe_fn="$(printf '%s' "$sens_path" | LC_ALL=C tr -c 'A-Za-z0-9' '_')"
+  write_patch "s1-${safe_fn}.patch" <<PATCHEOF
+diff --git a/${sens_path} b/${sens_path}
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/${sens_path}
+@@ -0,0 +1 @@
++x
+PATCHEOF
+  assert_fails_msg "S1: validate-patch rejects ${sens_path}" "Unsafe patch rejected" "$SBOX" validate-patch "$PATCH_DIR/s1-${safe_fn}.patch"
+done
+
+write_patch "no-index.patch" <<'PATCHEOF'
+diff --git a/link b/link
+--- a/link
++++ b/link
+@@ -1 +1 @@
+-a
++/etc/passwd
+PATCHEOF
+assert_fails_msg "S3: validate-patch rejects file section with no index or mode line" "no index or mode line" "$SBOX" validate-patch "$PATCH_DIR/no-index.patch"
+
+write_patch "pure-rename.patch" <<'PATCHEOF'
+diff --git a/old.txt b/new.txt
+similarity index 100%
+rename from old.txt
+rename to new.txt
+PATCHEOF
+if "$SBOX" validate-patch "$PATCH_DIR/pure-rename.patch" >/dev/null 2>&1; then
+  pass "S3: validate-patch accepts 100% rename without index line"
+else
+  fail "S3: validate-patch rejected 100% rename without index line"
+fi
+
+write_patch "git-diff-style.patch" <<'PATCHEOF'
+diff --git a/src/a.py b/src/a.py
+index 3b18e51..a1c2d3e 100644
+--- a/src/a.py
++++ b/src/a.py
+@@ -1 +1 @@
+-x = 1
++x = 2
+diff --git a/src/b.py b/src/b.py
+new file mode 100644
+index 0000000..e69de29
+--- /dev/null
++++ b/src/b.py
+@@ -0,0 +1 @@
++y = 1
+PATCHEOF
+if "$SBOX" validate-patch "$PATCH_DIR/git-diff-style.patch" >/dev/null 2>&1; then
+  pass "S3: validate-patch accepts normal git diff output with index lines"
+else
+  fail "S3: validate-patch rejected normal git diff output"
+fi
+
 # M2: warn-and-list tier warns on host-steering files (CLAUDE.md, Makefile) while exiting 0
 WARN_PATCH="$TMP_ROOT/warn-host-steering.patch"
 cat <<'EOF' > "$WARN_PATCH"
 diff --git a/CLAUDE.md b/CLAUDE.md
+index 1111111..2222222 100644
 --- a/CLAUDE.md
 +++ b/CLAUDE.md
 @@ -1 +1,2 @@
  # Notes
 +Be careful.
 diff --git a/Makefile b/Makefile
+index 1111111..2222222 100644
 --- a/Makefile
 +++ b/Makefile
 @@ -1 +1,2 @@

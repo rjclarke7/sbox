@@ -1313,6 +1313,8 @@ for directive in (
     "  IdentityAgent none",
     "  ForwardX11 no",
     "  ForwardX11Trusted no",
+    "  ClearAllForwardings yes",
+    "  SendEnv -*",
     "  ProxyCommand none",
     "  ProxyJump none",
     "  PermitLocalCommand no",
