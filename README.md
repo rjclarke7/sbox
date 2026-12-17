@@ -26,8 +26,8 @@ Running autonomous coding agents directly on your Mac means choosing between **e
 
 - ⚡ **Unencumbered speed, real isolation:** Agents get a Debian 13 Linux sandbox with private Docker, `mise`, Playwright OS deps, disk-backed `/tmp`, and optional Rosetta 2 (`linux/amd64`). Inner agent settings use streamlined defaults (Claude `auto`, Codex `auto_review` + `danger-full-access`, Antigravity Desktop `Turbo` & CLI `always-proceed`) because the VM itself is the primary isolation boundary, preventing double-sandboxing.
 - 🖥️ **Desktop, IDE & CLI in one shared sandbox (`sbox-dev`):** By default, `sbox` runs one warm shared VM (`sbox-dev`) with `~/sbox-workspace` mounted plus any extra folders you add via `sbox mount` or the Menu Bar (`+ Mount Folder…`). Mounted `$HOME` folders appear at matching paths inside the VM, and a `launchd` SSH broker (`Host sbox` in `~/.ssh/config`) auto-wakes `sbox-dev` on connect (~3–5s) and auto-sleeps when idle.
-- 🔒 **Global On/Off padlock & native Menu Bar app:** Flip sandboxing on/off globally with `sbox on` / `sbox off` or the `🔒` / `🔓` SwiftUI Menu Bar app (`SboxMenu.app`, locally compiled via Xcode CLT `swiftc` with zero Gatekeeper quarantine). When OFF, terminal hooks pass through in 0ms, `sbox-dev` stops, and the SSH broker refuses connections.
-- 🛡️ **Zero-trust `--strict` mode for untrusted repos:** Clones from a separate zero-credential base (`sbox-base-clean`) with a **read-only** host mount, isolated `/workspace-rw`, no SSH broker exposure, and screened per-repo `.patch` export (`sbox --strict export-patch`).
+- 🔒 **Global On/Off padlock & native Menu Bar app:** Flip sandboxing on/off globally with `sbox on` / `sbox off` or the `🔒` / `🔓` SwiftUI Menu Bar app (`SboxMenu.app`, locally compiled via Xcode CLT `swiftc` with zero Gatekeeper quarantine). When OFF, terminal hooks pass straight through to the host binaries, `sbox-dev` stops, and the SSH broker refuses connections.
+- 🛡️ **`--strict` mode for untrusted repos:** Clones from a separate base with no stored sign-ins (`sbox-base-clean`) with a **read-only** host mount, isolated `/workspace-rw`, no SSH broker exposure, and screened per-repo `.patch` export (`sbox --strict export-patch`).
 - 🔌 **Cross-harness by design:** Ships as a single portable **Agent Skill** with native plugin manifests for **Antigravity** and **Claude Code**, or installs via Homebrew (`brew install rjclarke7/tap/sbox`) with `zsh`/`bash` tab completions.
 
 ### 🏗️ How It Works
@@ -119,12 +119,12 @@ skills/agent-sandbox-bootstrap/scripts/sbox export-script --out /tmp/sbox-bootst
 ### 🔒 Global On/Off Switch, Menu Bar Padlock & Terminal Hook
 
 - **Global Switch (`sbox on` / `sbox off`):** Controls both the terminal hook and the `Host sbox` SSH broker.
-  - **ON (`🔒`):** `claude`, `agy`, and `codex` automatically run inside `sbox-dev` when invoked in a mounted folder (or prompt once to mount an unmounted non-sensitive folder). `Host sbox` wakes `sbox-dev` on SSH connect and sleeps after idle inactivity (default 45 min).
-  - **OFF (`🔓`):** Terminal hooks pass through to host binaries with 0ms overhead, `sbox-dev` is stopped, active SSH connections/forwards are closed, and the broker refuses new connections.
+  - **ON (`🔒`):** `claude`, `agy`, and `codex` automatically run inside `sbox-dev` when invoked in a mounted folder (or prompt to mount an unmounted non-sensitive folder). Only terminals opened after the hook was installed are routed: restart any terminal or agent session that was already open. `Host sbox` wakes `sbox-dev` on SSH connect and sleeps after idle inactivity (default 45 min).
+  - **OFF (`🔓`):** Terminal hooks pass through to host binaries, `sbox-dev` is stopped, active SSH connections/forwards are closed, and the broker refuses new connections.
   - **One-shot host run:** Run `sbox --host <claude|agy|codex> [args...]` (or `command <agent>`) for an occasional unsandboxed run without flipping the global switch.
-- **Native Menu Bar App (`SboxMenu.app`):** Compiled locally during `sbox setup` and run as a single lightweight background Menu Bar helper (`dev.sbox.menubar`) that supervises the SSH broker (manage with `sbox ui start|stop|rebuild|status`, or pass `--no-menubar` to `sbox setup` for a single headless `dev.sbox.broker` service). From the `🔒` / `🔓` menu bar icon you can toggle global ON/OFF, mount/reveal/unmount workspaces (`+ Mount Folder…`), open Antigravity, Antigravity IDE, or a sandbox shell, manage port forwards (`+ Forward Port…`), wake/sleep `sbox-dev`, or export/destroy `--strict` sandboxes.
+- **Native Menu Bar App (`SboxMenu.app`):** Compiled locally during `sbox setup` and run as a single lightweight background Menu Bar helper (`dev.sbox.menubar`) that supervises the SSH broker (manage with `sbox ui start|stop|rebuild|status`, or pass `--no-menubar` to `sbox setup` for a single headless `dev.sbox.broker` service). From the menu bar padlock you can toggle global ON/OFF, open each enabled agent (Claude Code, Codex, Antigravity CLI) in Terminal inside `sbox-dev`, open Antigravity Desktop (when `agy` is enabled and installed) or a sandbox shell, mount, reveal and unmount folders, wake or sleep `sbox-dev`, create, export and destroy `--strict` sandboxes, and manage port forwards under Manage & Settings. The header shows whether *new* agent sessions will be sandboxed; it cannot tell you about terminals that were already open. Quitting the app also stops the `Host sbox` SSH broker.
 - **Connecting Antigravity Desktop & Antigravity IDE:** `sbox setup` adds a pinned `Host sbox` block at the top of `~/.ssh/config`. Point Antigravity Desktop or Antigravity IDE's Remote-SSH target at **`sbox`** and open your mirrored folders (such as `~/sbox-workspace` or any `sbox mount` directory)—the broker wakes `sbox-dev` automatically.
-- **Sensitive paths stay protected:** Mounting is always blocked for `/`, `~`, `~/.ssh`, `~/.aws`, all top-level `$HOME` dotdirs, `~/go`, `~/bin`, `/opt/homebrew`, `~/Library`, and system directories; non-interactive runs fail closed (`exit 126`).
+- **Sensitive paths stay protected:** Mounting is always blocked for `/`, `~`, `~/.ssh`, `~/.aws`, all top-level `$HOME` dotdirs, `~/go`, `~/bin`, `~/workspaces`, `~/Library`, `/opt` and everything under it, `/private/var`, `/Users/Shared` and other users' home folders, the top level of each `/Volumes/<disk>` (subfolders on external disks are allowed), and system directories. `~/Desktop`, `~/Documents` and `~/Downloads` need an explicit yes; non-interactive runs fail closed (`exit 126`).
 
 ### 🛠️ Everyday Commands
 
@@ -133,7 +133,7 @@ skills/agent-sandbox-bootstrap/scripts/sbox export-script --out /tmp/sbox-bootst
 | `sbox on` / `sbox off` | Turn global sandboxing ON or OFF (stopping `sbox-dev` and closing broker SSH/forwards when OFF) |
 | `sbox status [--json]` | Show global ON/OFF state, enabled agents, `sbox-dev` status/resources, active SSH/CLI sessions, mounts, and forwards |
 | `sbox agents [list \| set <list>]` | View or change enabled coding agents (`claude`, `codex`, `agy`) without re-running full setup |
-| `sbox mount [dir]` / `sbox unmount [dir]` | Add or remove a host folder from `sbox-dev` (use `--restart` / `--no-restart` if sessions are active; `sbox mounts` lists all) |
+| `sbox mount [dir]` / `sbox unmount [dir]` | Add or remove a host folder from `sbox-dev`. If `sbox-dev` is running this restarts it, which **ends every session in it**: `--restart` does so without asking, `--no-restart` saves nothing and exits (code 25) so you can retry later. `sbox mounts` lists all |
 | `sbox config [opts]` | View or update `--default-workspace`, `--idle-timeout`, `--cpus`, `--memory`, `--disk`, or `--broker-port` (`--json` supported) |
 | `sbox ui [start\|stop\|rebuild\|status]` | Manage the native SwiftUI Menu Bar app (`SboxMenu.app`) |
 | `sbox claude` / `sbox agy` / `sbox codex` | Launch an agent inside `sbox-dev` *(requires CWD inside a mounted folder; trailing args pass verbatim)* |
@@ -179,7 +179,7 @@ Instead of fragile outbound domain allowlists that constantly break `npm`, `pip`
 
 | Security Boundary | Standard Shared Mode (`sbox-dev` / `Host sbox`) | Strict Mode (`--strict`) |
 | :--- | :---: | :---: |
-| **Host `~`, Keychain, `~/.ssh`, `~/.aws`, top-level dotdirs, `/opt/homebrew`, unmounted folders** | 🚫 Completely absent | 🚫 Completely absent |
+| **Host `~` (except folders you mount), Keychain, `~/.ssh`, `~/.aws`, top-level dotdirs, `/opt/homebrew`, unmounted folders** | 🚫 Not mounted | 🚫 Not mounted |
 | **Host localhost (`127.0.0.1` / `host.lima.internal`)** | 🚫 Blocked *(host-enforced via `hostLoopback: false`)* | 🚫 Blocked *(host-enforced via `hostLoopback: false`)* |
 | **Local network (LAN / VPN / cloud metadata)** | 🛡️ Blocked by guest `nftables` *(soft guard; removable by guest root)* | 🛡️ Blocked by guest `nftables` *(soft guard; removable by guest root)* |
 | **SSH broker (`Host sbox`) & Remote-SSH hardening** | 🔒 `00-sbox-remote.conf` disables agent/Unix-socket/X11/tunnel forwarding; IDE git auth & auto-port-forward pre-disabled | 🚫 **No SSH broker / `Host sbox` access** |
