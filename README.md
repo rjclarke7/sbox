@@ -204,7 +204,7 @@ Instead of fragile outbound domain allowlists that constantly break `npm`, `pip`
 sbox uninstall
 ```
 
-Shows what will be removed and asks to confirm before deleting tracked `sbox` VMs (including `sbox-dev`), the background LaunchAgent (`dev.sbox.menubar`, or `dev.sbox.broker` in headless `--no-menubar` mode), the `# >>> sbox ssh >>>` block in `~/.ssh/config`, `~/.local/bin/sbox`, local sandbox state (including `SboxMenu.app`), and terminal hook snippets in `~/.zshrc`/`~/.bashrc` *(pass `-y` for non-interactive use)*. If installed via Homebrew, follow up with `brew uninstall sbox`. Your workspace folders, installed skills, unrelated Lima VMs, and Lima's image cache stay completely untouched.
+Shows what will be removed and asks to confirm before deleting tracked `sbox` VMs (including `sbox-dev`), the background LaunchAgent (`dev.sbox.menubar`, or `dev.sbox.broker` in headless `--no-menubar` mode), the `# >>> sbox ssh >>>` block in `~/.ssh/config`, `~/.local/bin/sbox`, local sandbox state (including `SboxMenu.app`), and terminal hook snippets in `~/.zshrc`/`~/.bashrc` *(pass `-y` for non-interactive use)*. If installed via Homebrew, run `sbox uninstall` **first** and then `brew uninstall sbox`: Homebrew cannot run clean-up code, so `brew uninstall` on its own leaves the VMs, `Host sbox` SSH block, shell hooks and menu bar app behind. If you already removed it with Homebrew, finish with `~/.local/state/agent-sandbox/runtime/scripts/sbox uninstall` (a private copy sbox keeps for this) or **Finish Uninstalling sbox…** in the menu bar. Your workspace folders, installed skills, unrelated Lima VMs, and Lima's image cache stay completely untouched.
 
 ---
 

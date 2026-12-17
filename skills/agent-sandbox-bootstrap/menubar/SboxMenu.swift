@@ -420,6 +420,7 @@ final class SboxViewModel: ObservableObject {
     @Published var busyLabel: String?
     @Published var transitionLabel: String?
     @Published var errorMessage: String?
+    @Published var cliRemoved: Bool = false
     @Published var toastMessage: String?
     @Published var portInput: String = ""
     @Published var activePage: ActivePage = .main
@@ -722,7 +723,22 @@ final class SboxViewModel: ObservableObject {
         candidates.append("/opt/homebrew/bin/sbox")
         candidates.append("/usr/local/bin/sbox")
         candidates.append("\(homeDirectory)/.local/bin/sbox")
-        return candidates.first { fm.isExecutableFile(atPath: $0) }
+        if let found = candidates.first(where: { fm.isExecutableFile(atPath: $0) }) {
+            return found
+        }
+        // The installed CLI was removed (e.g. `brew uninstall sbox`) but sbox state is still present:
+        // fall back to the private runtime copy so status and "Finish Uninstall" keep working.
+        let runtimeCopy = runtimeSboxBinary
+        return fm.isExecutableFile(atPath: runtimeCopy) ? runtimeCopy : nil
+    }
+
+    nonisolated static var runtimeSboxBinary: String {
+        "\(resolveStateRoot())/runtime/scripts/sbox"
+    }
+
+    /// True when only the private runtime copy of sbox is left, i.e. the user removed the CLI without `sbox uninstall`.
+    nonisolated static var isCLIRemoved: Bool {
+        resolveSboxBinary() == runtimeSboxBinary
     }
 
     nonisolated static func resolveStateRoot() -> String {
@@ -898,6 +914,7 @@ final class SboxViewModel: ObservableObject {
     }
 
     func refresh(silent: Bool = false, waitIfInFlight: Bool = false) async {
+        cliRemoved = Self.isCLIRemoved
         if waitIfInFlight {
             while isRefreshing {
                 try? await Task.sleep(nanoseconds: 50_000_000)
@@ -1683,6 +1700,21 @@ private struct SboxMainView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             headerSection
+
+            if viewModel.cliRemoved {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("The sbox command was removed (for example by brew uninstall), but its VMs, SSH host, shell hooks and this app are still installed.")
+                        .font(.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Finish Uninstalling sbox…") {
+                        Task { await viewModel.uninstallSboxFlow() }
+                    }
+                    .accessibilityLabel("Finish uninstalling sbox")
+                }
+                .padding(8)
+                .background(Color.orange.opacity(0.15))
+                .cornerRadius(6)
+            }
 
             if let err = viewModel.errorMessage {
                 StatusBannerView(text: err, isError: true) {

@@ -938,6 +938,23 @@ else
   fail "edit_rc_file_for_hook install into fake HOME failed"
 fi
 
+# Uninstall must still work after the installed CLI is removed (e.g. `brew uninstall sbox` first):
+# the private runtime copy has to be self-sufficient.
+UN_HOME="$TMP_ROOT/un-home"
+mkdir -p "$UN_HOME"
+un_env() { env HOME="$UN_HOME" AGENT_SANDBOX_STATE_ROOT="$UN_HOME/state" SBOX_NO_LAUNCHD=1 LIMA_HOME="$UN_HOME/lima" "$@"; }
+if un_env "$SBOX" install --no-menubar >/dev/null 2>&1 && [[ -x "$UN_HOME/state/runtime/scripts/sbox" ]]; then
+  rm -f "$UN_HOME/.local/bin/sbox"
+  if un_env "$UN_HOME/state/runtime/scripts/sbox" uninstall -y >/dev/null 2>&1 \
+     && [[ ! -e "$UN_HOME/state" ]] && ! grep -Fq "agent-sandbox shell hook" "$UN_HOME/.zshrc" 2>/dev/null; then
+    pass "runtime copy of sbox uninstalls cleanly after the installed CLI is removed"
+  else
+    fail "runtime copy of sbox could not uninstall after the installed CLI was removed"
+  fi
+else
+  fail "sbox install into fake HOME did not create runtime/scripts/sbox"
+fi
+
 echo ""
 echo "Layer 0 Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed."
 [[ "$FAIL_COUNT" -eq 0 ]]
