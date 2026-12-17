@@ -745,7 +745,7 @@ else
 fi
 
 # S1/S2/S3: extended blocklist, Unicode folding and mode-less sections
-for sens_path in "mise.local.toml" ".config/mise/config.toml" ".tool-versions" ".yarnrc.yml" ".npmrc" ".cargo/config.toml" ".zed/settings.json" ".vscode/settings.json" ".gemini/settings.json" ".pnpmfile.cjs" ".mise/config.toml" ".idea/runConfigurations/x.xml" "mise.dev.toml" "$(printf '.v\xc5\xbfcode/tasks.json')"; do
+for sens_path in "mise.local.toml" ".config/mise/config.toml" ".tool-versions" ".yarnrc.yml" ".npmrc" ".cargo/config.toml" ".zed/settings.json" ".vscode/settings.json" ".gemini/settings.json" ".pnpmfile.cjs" ".yarnrc" ".yarn/releases/x.cjs" "mise-tasks/build" "pip.conf" "bunfig.toml" ".mise/config.toml" ".idea/runConfigurations/x.xml" "mise.dev.toml" "$(printf '.v\xc5\xbfcode/tasks.json')"; do
   safe_fn="$(printf '%s' "$sens_path" | LC_ALL=C tr -c 'A-Za-z0-9' '_')"
   write_patch "s1-${safe_fn}.patch" <<PATCHEOF
 diff --git a/${sens_path} b/${sens_path}
@@ -801,6 +801,78 @@ if "$SBOX" validate-patch "$PATCH_DIR/git-diff-style.patch" >/dev/null 2>&1; the
   pass "S3: validate-patch accepts normal git diff output with index lines"
 else
   fail "S3: validate-patch rejected normal git diff output"
+fi
+
+write_patch "headerless.patch" <<'PATCHEOF'
+--- a/link
++++ b/link
+@@ -1 +1 @@
+-real.txt
+\ No newline at end of file
++/etc/hosts
+\ No newline at end of file
+PATCHEOF
+assert_fails_msg "S3: validate-patch rejects header-less plain unified diff" "outside a diff --git section" "$SBOX" validate-patch "$PATCH_DIR/headerless.patch"
+
+write_patch "junk-trailing-index.patch" <<'PATCHEOF'
+diff --git a/link b/link
+--- a/link
++++ b/link
+@@ -1 +1 @@
+-real.txt
++/etc/hosts
+index 1111111..2222222 100644
+PATCHEOF
+assert_fails_msg "S3: validate-patch rejects index line placed after the hunk" "no index or mode line" "$SBOX" validate-patch "$PATCH_DIR/junk-trailing-index.patch"
+
+write_patch "hunk-dashes-in-git-diff.patch" <<'PATCHEOF'
+diff --git a/notes.sql b/notes.sql
+index 1111111..2222222 100644
+--- a/notes.sql
++++ b/notes.sql
+@@ -1,2 +1,2 @@
+--- foo
+ keep
++index 1111111..2222222 100644
+diff --git a/b.txt b/b.txt
+index 1111111..2222222 100644
+--- a/b.txt
++++ b/b.txt
+@@ -1 +1 @@
+-old
++new
+PATCHEOF
+if "$SBOX" validate-patch "$PATCH_DIR/hunk-dashes-in-git-diff.patch" >/dev/null 2>&1; then
+  pass "S3: validate-patch accepts hunk content resembling headers (--- foo)"
+else
+  fail "S3: validate-patch rejected hunk content resembling headers"
+fi
+
+write_patch "format-patch.patch" <<'PATCHEOF'
+From 1111111111111111111111111111111111111111 Mon Sep 17 00:00:00 2001
+From: A Dev <dev@example.com>
+Date: Mon, 1 Jan 2026 00:00:00 +0000
+Subject: [PATCH] Update a
+
+---
+ a.txt | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/a.txt b/a.txt
+index 1111111..2222222 100644
+--- a/a.txt
++++ b/a.txt
+@@ -1 +1 @@
+-old
++new
+-- 
+2.43.0
+
+PATCHEOF
+if "$SBOX" validate-patch "$PATCH_DIR/format-patch.patch" >/dev/null 2>&1; then
+  pass "S3: validate-patch accepts format-patch shaped input"
+else
+  fail "S3: validate-patch rejected format-patch shaped input"
 fi
 
 # M2: warn-and-list tier warns on host-steering files (CLAUDE.md, Makefile) while exiting 0

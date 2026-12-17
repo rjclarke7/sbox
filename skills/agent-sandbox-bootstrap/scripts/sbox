@@ -34,7 +34,7 @@ import uuid
 SBOX_VERSION = "0.3.1"
 MIN_LIMA_VERSION = "2.3.0"
 ALLOWED_AGENTS = ("claude", "codex", "agy")
-BASE_NAMES = ("sbox-base", "sbox-base-clean", "sbox-base-new", "sbox-base-next")
+BASE_NAMES = ("sbox-base", "sbox-base-clean", "sbox-base-new", "sbox-base-next", "sbox-base-stage", "sbox-base-clean-stage")
 DEV_INSTANCE = "sbox-dev"
 ALLOWED_LOCK_NAMES = frozenset({"sbox-dev", "base", "broker"})
 DESKTOP_AUTH_PATHS = (
@@ -591,12 +591,27 @@ def cli_session_lock() -> Iterator[None]:
     sessions_dir = os.path.join(get_state_root(), "sessions")
     os.makedirs(sessions_dir, mode=0o700, exist_ok=True)
     os.chmod(sessions_dir, 0o700)
-    lock_path = os.path.join(sessions_dir, f"{uuid.uuid4().hex}.lock")
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(lock_path, flags, 0o600)
+    # count_active_cli_sessions() unlinks lock files it can lock. If it unlinks ours between open()
+    # and flock(), we would hold a lock on an orphan inode that is never counted, so verify the
+    # path still names the inode we locked and retry otherwise.
+    fd = -1
+    lock_path = ""
+    for _attempt in range(5):
+        lock_path = os.path.join(sessions_dir, f"{uuid.uuid4().hex}.lock")
+        fd = os.open(lock_path, flags, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            if os.stat(lock_path).st_ino == os.fstat(fd).st_ino:
+                break
+        except OSError:
+            pass
+        os.close(fd)
+        fd = -1
+    if fd < 0:
+        die("Could not register CLI session lock (session file kept being removed).")
     try:
-        os.fchmod(fd, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
         yield
     finally:
         try:
@@ -2535,9 +2550,11 @@ def broker_touch() -> None:
         pass
 
 
-def ensure_dev_vm(cfg: Optional[Dict[str, object]] = None) -> str:
+def ensure_dev_vm(cfg: Optional[Dict[str, object]] = None, touch: bool = True) -> str:
+    """Start/create sbox-dev. Callers already holding the sbox-dev lock pass touch=False and call broker_touch() after release."""
     inst = _ensure_dev_vm_locked(cfg)
-    broker_touch()
+    if touch:
+        broker_touch()
     return inst
 
 
@@ -3228,7 +3245,7 @@ def cmd_mount(args: List[str]) -> int:
             save_config(cfg)
             restarted = False
             if restart_opt == "yes":
-                ensure_dev_vm(cfg)
+                ensure_dev_vm(cfg, touch=False)
                 restarted = True
 
     if restarted:
@@ -4748,15 +4765,15 @@ def _replace_base_instance(src: str, final: str, seal_path: str) -> None:
         _run_checked(["limactl", "clone", "--tty=false", stage, final], capture=True)
     except StepFailedError as exc:
         raise StepFailedError(
-            f"Failed to place new '{final}' (old image already removed). The verified replacement is kept as "
-            f"'{stage}'; re-run 'sbox update'.",
+            f"Failed to place new '{final}' (old image already removed). The staged image '{stage}' "
+            "will be discarded; 'sbox update' rebuilds it.",
             exc.output,
         )
     _drop(stage)
 
 
 def _cleanup_base_new() -> None:
-    for tmp in ("sbox-base-new", "sbox-base-next"):
+    for tmp in ("sbox-base-new", "sbox-base-next", "sbox-base-stage", "sbox-base-clean-stage"):
         subprocess.run(["limactl", "stop", tmp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(["limactl", "delete", "--force", tmp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -6555,7 +6572,7 @@ def cmd_list(args: List[str]) -> None:
         elif name == "sbox-base-clean":
             mode = "base-clean"
             workspace = "-"
-        elif name in ("sbox-base-new", "sbox-base-next"):
+        elif name in ("sbox-base-new", "sbox-base-next", "sbox-base-stage", "sbox-base-clean-stage"):
             mode = "base-new"
             workspace = "-"
         elif name == DEV_INSTANCE:
@@ -6793,12 +6810,13 @@ def cmd_refresh(args: List[str], mode_flag: str) -> None:
             saved_desktop_auth = _export_dev_desktop_auth(DEV_INSTANCE)
 
         run_step(f"Removing old sandbox '{DEV_INSTANCE}'", lambda: rollback_clone(DEV_INSTANCE))
-        ensure_dev_vm(cfg)
+        ensure_dev_vm(cfg, touch=False)
         if saved_desktop_auth:
             _import_dev_desktop_auth(DEV_INSTANCE, saved_desktop_auth)
         refresh_dev_known_hosts()
         sync_ssh_config("install", cfg)
         broker_rpc("reload")
+    broker_touch()
 
 
 def cmd_stop(args: List[str], mode_flag: str) -> None:
@@ -6992,7 +7010,8 @@ def _check_patch_decoded_str(s: str, review_warnings: Set[str]) -> None:
         if seg == ".git":
             die("Unsafe patch rejected: modifies .git/ internals")
         if seg in (".envrc", ".mcp.json", ".gitmodules", ".direnv", ".mise", ".zed", ".tool-versions",
-                   ".yarnrc.yml", ".npmrc", ".pnpmfile.cjs") or _MISE_CONFIG_RE.match(seg):
+                   ".yarnrc.yml", ".npmrc", ".pnpmfile.cjs", ".yarnrc", ".yarn",
+                   "mise-tasks", ".mise-tasks", "pip.conf", "bunfig.toml") or _MISE_CONFIG_RE.match(seg):
             die(f"Unsafe patch rejected: modifies sensitive config ({seg})")
     for idx in range(len(low_segs) - 1):
         a, b = low_segs[idx], low_segs[idx + 1]
@@ -7062,9 +7081,14 @@ def validate_patch_file(patch_file: str) -> None:
     if os.path.getsize(patch_file) == 0:
         die(f"Patch file is empty: {patch_file}")
 
-    # Per file section: without an index/mode line git apply takes the mode from
-    # the working tree, so a text hunk could retarget an existing symlink.
+    # Hunk-aware scan. Without an index/mode line in a section's extended header git
+    # apply takes the mode from the working tree, so a text hunk could retarget an
+    # existing symlink. Only lines in the header state count towards that; hunk
+    # content (counted via the @@ line) is never interpreted as headers.
+    state = "outside"  # outside | header | body | hunk
     sec: Dict[str, bool] = {}
+    old_left = new_left = 0
+    hunk_re = re.compile(rb"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
 
     def _close_section() -> None:
         if not sec:
@@ -7076,6 +7100,21 @@ def validate_patch_file(patch_file: str) -> None:
     with open(patch_file, "rb") as f:
         for raw_line in f:
             line = raw_line.rstrip(b"\r\n")
+            if state == "hunk":
+                if line[:1] in (b" ", b"") :
+                    old_left -= 1
+                    new_left -= 1
+                elif line[:1] == b"-":
+                    old_left -= 1
+                elif line[:1] == b"+":
+                    new_left -= 1
+                elif line[:1] != b"\\":
+                    die("Unsafe patch rejected: malformed hunk body")
+                if old_left < 0 or new_left < 0:
+                    die("Unsafe patch rejected: malformed hunk body")
+                if old_left == 0 and new_left == 0:
+                    state = "body"
+                continue
             if _PATCH_BINARY_RE.match(line):
                 die("Unsafe patch rejected: contains opaque GIT binary patch")
             if re.match(rb'^(?:diff --git|rename (?:from|to)|copy (?:from|to))\s+.*".*\\x[0-9a-fA-F]', line):
@@ -7083,29 +7122,41 @@ def validate_patch_file(patch_file: str) -> None:
             if line.startswith(b"diff --git "):
                 _close_section()
                 sec = {"index": False, "newdel": False, "old": False, "new": False, "rename": False, "hunk": False}
+                state = "header"
                 continue
-            if sec:
-                if line.startswith(b"@@"):
-                    sec["hunk"] = True
-                elif re.match(rb"^(?:rename|copy) (?:from|to) ", line):
-                    sec["rename"] = True
+            hm = hunk_re.match(line)
+            if hm:
+                if state == "outside":
+                    die("Unsafe patch rejected: file header outside a diff --git section")
+                sec["hunk"] = True
+                old_left = int(hm.group(1)) if hm.group(1) is not None else 1
+                new_left = int(hm.group(2)) if hm.group(2) is not None else 1
+                state = "hunk" if (old_left or new_left) else "body"
+                continue
+            if line.startswith(b"@@"):
+                die("Unsafe patch rejected: malformed hunk header")
+            if state != "header":
+                if line.startswith(b"--- ") or line.startswith(b"+++ "):
+                    die("Unsafe patch rejected: file header outside a diff --git section")
+                continue
+            if re.match(rb"^(?:rename|copy) (?:from|to) ", line):
+                sec["rename"] = True
             m = _PATCH_INDEX_RE.match(line)
             if m:
-                if sec:
-                    sec["index"] = True
+                sec["index"] = True
                 _check_octal_mode_str(m.group(1).decode("ascii"), "index")
                 continue
             m = _PATCH_MODE_RE.match(line)
             if m:
-                if not sec:
-                    pass
-                elif line.startswith(b"new file mode") or line.startswith(b"deleted file mode"):
+                if line.startswith(b"new file mode") or line.startswith(b"deleted file mode"):
                     sec["newdel"] = True
                 elif line.startswith(b"old mode"):
                     sec["old"] = True
                 else:
                     sec["new"] = True
                 _check_octal_mode_str(m.group(1).decode("ascii"), "file")
+    if state == "hunk":
+        die("Unsafe patch rejected: truncated hunk")
     _close_section()
 
     abs_patch = os.path.abspath(patch_file)
