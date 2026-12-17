@@ -133,7 +133,8 @@ struct CommandResult: Sendable {
 }
 
 enum TerminalAction: Sendable {
-    case shell
+    case shell(directory: String?)
+    case agent(name: String, directory: String?)
     case login
     case update
     case refresh
@@ -146,6 +147,10 @@ enum TerminalAction: Sendable {
         switch self {
         case .shell:
             return []
+        case .agent(let name, _):
+            let allowed: Set<String> = ["claude", "codex", "agy"]
+            guard allowed.contains(name) else { return nil }
+            return [name]
         case .login:
             return ["login"]
         case .update:
@@ -171,6 +176,10 @@ enum TerminalAction: Sendable {
         switch self {
         case .strictCreate(let folderPath):
             return folderPath
+        case .shell(let directory):
+            return directory
+        case .agent(_, let directory):
+            return directory
         default:
             return nil
         }
@@ -421,7 +430,11 @@ final class SboxViewModel: ObservableObject {
     @Published var draftMemoryGib: Int = 8
     @Published var draftDiskGib: Int = 80
 
+    @Published private(set) var consecutiveStatusFailures: Int = 0
+    @Published private(set) var lastStatusSuccess: Date?
+
     private var pollingTask: Task<Void, Never>?
+    private var backgroundRefreshTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
     private var isRefreshing: Bool = false
     private var firstBrokenSeenAt: Date?
@@ -445,6 +458,49 @@ final class SboxViewModel: ObservableObject {
 
     var isTransientBroken: Bool {
         status?.vmStatus == "Broken" && !isBrokenConfirmed
+    }
+
+    nonisolated static let commandTimedOutExitCode: Int32 = 124
+    nonisolated static let statusTimeoutSeconds: TimeInterval = 15
+    nonisolated static let actionTimeoutSeconds: TimeInterval = 120
+    nonisolated static let backgroundRefreshSeconds: UInt64 = 45
+
+    var isStatusDegraded: Bool {
+        consecutiveStatusFailures >= 2
+    }
+
+    var lastCheckedText: String {
+        guard let lastStatusSuccess else { return "never" }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_GB")
+        formatter.timeZone = TimeZone(identifier: "Europe/London")
+        formatter.dateFormat = "HH:mm"
+        return formatter.string(from: lastStatusSuccess)
+    }
+
+    var orderedEnabledAgents: [String] {
+        let enabledSet = Set(status?.enabledAgents ?? [])
+        return Self.canonicalAgentOrder.filter { enabledSet.contains($0) }
+    }
+
+    nonisolated static func agentDisplayName(_ agent: String) -> String {
+        switch agent {
+        case "agy":
+            return "Antigravity"
+        case "claude":
+            return "Claude Code"
+        case "codex":
+            return "Codex"
+        default:
+            return agent
+        }
+    }
+
+    nonisolated static let antigravityAppPath = "/Applications/Antigravity.app"
+
+    var antigravityDesktopAvailable: Bool {
+        (status?.enabledAgents.contains("agy") ?? false)
+            && FileManager.default.fileExists(atPath: Self.antigravityAppPath)
     }
 
     var formattedEnabledAgents: String {
@@ -492,6 +548,7 @@ final class SboxViewModel: ObservableObject {
         Task { [weak self] in
             await self?.refresh(silent: true)
         }
+        startBackgroundRefresh()
     }
 
     // MARK: Formatting & Bounds Helpers
@@ -504,16 +561,7 @@ final class SboxViewModel: ObservableObject {
         }
 
         let displayNames = ordered.map { agent -> String in
-            switch agent {
-            case "agy":
-                return "Antigravity"
-            case "claude":
-                return "Claude"
-            case "codex":
-                return "Codex"
-            default:
-                return agent
-            }
+            agent == "claude" ? "Claude" : agentDisplayName(agent)
         }
 
         switch displayNames.count {
@@ -711,6 +759,21 @@ final class SboxViewModel: ObservableObject {
         }
     }
 
+    /// Slow refresh so the menu bar padlock stays current while the popover is closed.
+    /// refresh() ignores calls while another is in flight, so refreshes never overlap.
+    private func startBackgroundRefresh() {
+        guard backgroundRefreshTask == nil else { return }
+        backgroundRefreshTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: Self.backgroundRefreshSeconds * 1_000_000_000)
+                guard let self, !Task.isCancelled else { return }
+                if self.pollingTask == nil {
+                    await self.refresh(silent: true)
+                }
+            }
+        }
+    }
+
     func stopPolling() {
         pollingTask?.cancel()
         pollingTask = nil
@@ -718,7 +781,11 @@ final class SboxViewModel: ObservableObject {
 
     // MARK: Subprocess Execution (Off Main Thread)
 
-    nonisolated private static func runCLI(binary: String, arguments: [String]) async -> CommandResult {
+    nonisolated private static func runCLI(
+        binary: String,
+        arguments: [String],
+        timeout: TimeInterval
+    ) async -> CommandResult {
         await Task.detached(priority: .userInitiated) {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: binary)
@@ -749,14 +816,25 @@ final class SboxViewModel: ObservableObject {
                 pollfd(fd: errFD, events: Int16(POLLIN), revents: 0),
             ]
             var buffer = [UInt8](repeating: 0, count: 8192)
+            let deadline = Date().addingTimeInterval(timeout)
+            var timedOut = false
 
             while fds[0].fd >= 0 || fds[1].fd >= 0 {
                 fds[0].revents = 0
                 fds[1].revents = 0
-                let ready = Darwin.poll(&fds, 2, -1)
+                let ready = Darwin.poll(&fds, 2, 250)
                 if ready < 0 {
                     if errno == EINTR { continue }
                     break
+                }
+                if ready == 0 {
+                    if Date() >= deadline {
+                        timedOut = true
+                        break
+                    }
+                    // Process has exited but a descendant still holds the pipes open: stop waiting.
+                    if !process.isRunning { break }
+                    continue
                 }
                 for idx in 0..<2 where fds[idx].fd >= 0 {
                     let rev = fds[idx].revents
@@ -775,12 +853,33 @@ final class SboxViewModel: ObservableObject {
                 }
             }
 
+            if timedOut {
+                if process.isRunning {
+                    process.terminate()
+                    let killDeadline = Date().addingTimeInterval(2.0)
+                    while process.isRunning && Date() < killDeadline {
+                        usleep(50_000)
+                    }
+                    if process.isRunning {
+                        Darwin.kill(process.processIdentifier, SIGKILL)
+                    }
+                }
+                process.waitUntilExit()
+                let secs = Int(timeout)
+                let msg = Data("Timed out after \(secs)s: \(URL(fileURLWithPath: binary).lastPathComponent) \(arguments.first ?? "")".utf8)
+                return CommandResult(exitCode: commandTimedOutExitCode, stdout: outData, stderr: msg)
+            }
+
             process.waitUntilExit()
             return CommandResult(exitCode: process.terminationStatus, stdout: outData, stderr: errData)
         }.value
     }
 
-    private func invokeSbox(_ arguments: [String], label: String? = nil) async -> CommandResult? {
+    private func invokeSbox(
+        _ arguments: [String],
+        label: String? = nil,
+        timeout: TimeInterval = SboxViewModel.actionTimeoutSeconds
+    ) async -> CommandResult? {
         guard let binary = Self.resolveSboxBinary() else {
             errorMessage = "sbox CLI not found. Install sbox or set SBOX_BIN."
             return nil
@@ -795,7 +894,7 @@ final class SboxViewModel: ObservableObject {
                 busyLabel = nil
             }
         }
-        return await Self.runCLI(binary: binary, arguments: arguments)
+        return await Self.runCLI(binary: binary, arguments: arguments, timeout: timeout)
     }
 
     func refresh(silent: Bool = false, waitIfInFlight: Bool = false) async {
@@ -809,7 +908,10 @@ final class SboxViewModel: ObservableObject {
         isRefreshing = true
         defer { isRefreshing = false }
 
-        guard let result = await invokeSbox(["status", "--json"]) else { return }
+        guard let result = await invokeSbox(["status", "--json"], timeout: Self.statusTimeoutSeconds) else {
+            consecutiveStatusFailures += 1
+            return
+        }
         if result.exitCode == 0 {
             do {
                 let decoded = try JSONDecoder().decode(SboxStatus.self, from: result.stdout)
@@ -822,16 +924,22 @@ final class SboxViewModel: ObservableObject {
                 }
                 status = decoded
                 syncDrafts(from: decoded)
+                consecutiveStatusFailures = 0
+                lastStatusSuccess = Date()
                 if !silent {
                     errorMessage = nil
                 }
             } catch {
+                consecutiveStatusFailures += 1
                 if !silent {
                     errorMessage = "Failed to parse sbox status: \(error.localizedDescription)"
                 }
             }
-        } else if !silent {
-            errorMessage = extractErrorMessage(from: result, fallback: "Failed to read sbox status.")
+        } else {
+            consecutiveStatusFailures += 1
+            if !silent {
+                errorMessage = extractErrorMessage(from: result, fallback: "Failed to read sbox status.")
+            }
         }
     }
 
@@ -879,7 +987,8 @@ final class SboxViewModel: ObservableObject {
             let confirmed = await confirmFloatingAlert(
                 title: "Turn off sbox?",
                 message: "\(sessions) active session(s) connected. Turning sbox OFF will stop sbox-dev and disconnect them.",
-                confirmTitle: "Turn Off"
+                confirmTitle: "Turn Off",
+                destructive: true
             )
             guard confirmed else { return }
         }
@@ -1133,7 +1242,8 @@ final class SboxViewModel: ObservableObject {
         let confirmed = await confirmFloatingAlert(
             title: "Uninstall sbox?",
             message: "This stops and deletes sbox VMs, removes the SSH broker and shell hooks, and uninstalls sbox. Your host workspace folders are not touched.",
-            confirmTitle: "Uninstall"
+            confirmTitle: "Uninstall",
+            destructive: true
         )
         guard confirmed else { return }
         openInTerminal(.uninstall)
@@ -1211,7 +1321,7 @@ final class SboxViewModel: ObservableObject {
     // MARK: Quick Actions & Strict VMs
 
     func openAntigravity() {
-        let appPath = "/Applications/Antigravity.app"
+        let appPath = Self.antigravityAppPath
         guard FileManager.default.fileExists(atPath: appPath) else {
             errorMessage = "Antigravity.app not found in /Applications."
             return
@@ -1229,6 +1339,20 @@ final class SboxViewModel: ObservableObject {
         }
     }
 
+    func quitFlow() async {
+        let sessions = status?.totalActiveSessions ?? 0
+        if sessions > 0 {
+            let confirmed = await confirmFloatingAlert(
+                title: "Quit sbox?",
+                message: "\(sessions) active session(s) are connected. Quitting stops the SSH broker (host sbox) and disconnects them.",
+                confirmTitle: "Quit",
+                destructive: true
+            )
+            guard confirmed else { return }
+        }
+        NSApp.terminate(nil)
+    }
+
     func revealInFinder(_ path: String) {
         let url = URL(fileURLWithPath: path)
         NSWorkspace.shared.activateFileViewerSelecting([url])
@@ -1243,8 +1367,9 @@ final class SboxViewModel: ObservableObject {
 
         let confirmed = await confirmFloatingAlert(
             title: "Destroy strict sandbox '\(vm.name)'?",
-            message: "This stops and deletes VM '\(vm.name)'. Your host workspace files are not touched.",
-            confirmTitle: "Destroy"
+            message: "This stops and deletes VM '\(vm.name)'. Your host workspace files are not touched, but any changes that exist only inside the VM and have not been exported are lost. Export a patch first if you need them.",
+            confirmTitle: "Destroy",
+            destructive: true
         )
         guard confirmed else { return }
 
@@ -1341,7 +1466,12 @@ final class SboxViewModel: ObservableObject {
 
     // MARK: Floating AppKit Dialogs
 
-    private func confirmFloatingAlert(title: String, message: String, confirmTitle: String) async -> Bool {
+    private func confirmFloatingAlert(
+        title: String,
+        message: String,
+        confirmTitle: String,
+        destructive: Bool = false
+    ) async -> Bool {
         isPresentingModal = true
         defer { isPresentingModal = false }
         return await withCheckedContinuation { continuation in
@@ -1354,6 +1484,10 @@ final class SboxViewModel: ObservableObject {
                     alert.alertStyle = .warning
                     alert.addButton(withTitle: confirmTitle)
                     alert.addButton(withTitle: "Cancel")
+                    // Cancel is the default (Return) button; the confirm action must be clicked deliberately.
+                    alert.buttons[0].keyEquivalent = ""
+                    alert.buttons[1].keyEquivalent = "\r"
+                    alert.buttons[0].hasDestructiveAction = destructive
                     alert.window.level = .floating
                     let response = alert.runModal()
                     continuation.resume(returning: response == .alertFirstButtonReturn)
@@ -1467,13 +1601,15 @@ private struct SboxMainView: View {
         if viewModel.transitionLabel != nil || viewModel.isTransientBroken {
             return .accentColor
         }
+        if viewModel.isStatusDegraded { return .orange }
         guard let status else { return .secondary }
-        if !status.enabled { return .red }
+        if !status.enabled { return .secondary }
         if viewModel.isBrokenConfirmed { return .orange }
         return .green
     }
 
     private var headerCircleIcon: String {
+        if viewModel.isStatusDegraded && viewModel.transitionLabel == nil { return "exclamationmark.triangle.fill" }
         guard let status else { return "lock.fill" }
         if !status.enabled { return "lock.open.fill" }
         if viewModel.isBrokenConfirmed { return "exclamationmark.triangle.fill" }
@@ -1487,13 +1623,11 @@ private struct SboxMainView: View {
         if viewModel.isTransientBroken {
             return "Updating sandbox…"
         }
-        guard let status else { return "Checking sandbox…" }
-        let agentsText = viewModel.formattedEnabledAgents
-        if status.enabled {
-            return agentsText.isEmpty ? "Sandbox active" : "\(agentsText) sandboxed"
-        } else {
-            return agentsText.isEmpty ? "Sandbox Off" : "\(agentsText) running on Mac"
+        if viewModel.isStatusDegraded {
+            return "Status unavailable"
         }
+        guard let status else { return "Checking sandbox…" }
+        return status.enabled ? "New agent sessions: sandboxed" : "Agents run directly on your Mac"
     }
 
     private var headerSubtitle: String {
@@ -1501,11 +1635,14 @@ private struct SboxMainView: View {
             return "Please wait…"
         }
         if viewModel.isTransientBroken {
-            return "Protected · VM updating…"
+            return "VM updating…"
+        }
+        if viewModel.isStatusDegraded {
+            return "Last checked \(viewModel.lastCheckedText)"
         }
         guard let status else { return "Connecting…" }
         if !status.enabled {
-            return "Unprotected · Direct host access"
+            return "Sandbox off · VM \(status.vmStatus.lowercased())"
         }
         if viewModel.isBrokenConfirmed {
             return "VM needs attention"
@@ -1513,21 +1650,20 @@ private struct SboxMainView: View {
         if status.vmStatus == "Running" {
             let count = status.totalActiveSessions
             return count > 0
-                ? "Protected · VM active · \(count) session\(count == 1 ? "" : "s")"
-                : "Protected · VM active"
+                ? "VM active · \(count) session\(count == 1 ? "" : "s")"
+                : "VM active"
         }
         if status.vmStatus == "Stopped" || status.vmStatus == "Absent" || status.vmStatus == "NotCreated" {
-            return "Protected · VM sleeping (auto-wakes)"
+            return "VM sleeping (auto-wakes)"
         }
-        return "Protected · \(status.vmStatus)"
+        return "VM \(status.vmStatus.lowercased())"
     }
 
     private var headerSubtitleColor: Color {
-        guard let status else { return .secondary }
         if viewModel.transitionLabel != nil || viewModel.isTransientBroken {
             return .secondary
         }
-        if !status.enabled || viewModel.isBrokenConfirmed {
+        if viewModel.isStatusDegraded || viewModel.isBrokenConfirmed {
             return .orange
         }
         return .secondary
@@ -1613,6 +1749,13 @@ private struct SboxMainView: View {
                     .help(viewModel.busyLabel ?? "Working…")
             }
 
+            if viewModel.isStatusDegraded && viewModel.transitionLabel == nil {
+                Button("Retry") {
+                    Task { await viewModel.refresh(silent: false) }
+                }
+                .controlSize(.small)
+            }
+
             Toggle("", isOn: Binding(
                 get: { viewModel.enabled },
                 set: { newValue in
@@ -1630,13 +1773,22 @@ private struct SboxMainView: View {
         VStack(alignment: .leading, spacing: 2) {
             PopoverSectionTitle("Quick Actions")
 
-            HoverMenuRow(title: "Open Antigravity Desktop", icon: "macwindow.badge.plus") {
-                viewModel.openAntigravity()
+            ForEach(viewModel.orderedEnabledAgents, id: \.self) { agent in
+                HoverMenuRow(title: "Open \(SboxViewModel.agentDisplayName(agent)) in Terminal", icon: "terminal") {
+                    viewModel.openInTerminal(.agent(name: agent, directory: status?.defaultWorkspace))
+                }
+                .disabled(!viewModel.enabled)
             }
-            .disabled(!viewModel.enabled)
+
+            if viewModel.antigravityDesktopAvailable {
+                HoverMenuRow(title: "Open Antigravity Desktop", icon: "macwindow.badge.plus") {
+                    viewModel.openAntigravity()
+                }
+                .disabled(!viewModel.enabled)
+            }
 
             HoverMenuRow(title: "Open Sandbox Shell", icon: "terminal") {
-                viewModel.openInTerminal(.shell)
+                viewModel.openInTerminal(.shell(directory: status?.defaultWorkspace))
             }
             .disabled(!viewModel.enabled)
 
@@ -1652,15 +1804,15 @@ private struct SboxMainView: View {
             PopoverSectionTitle("Agent Harnesses")
 
             VStack(alignment: .leading, spacing: 6) {
-                Toggle("Antigravity (agy)", isOn: viewModel.agentBinding("agy"))
-                    .toggleStyle(.checkbox)
-                    .disabled(viewModel.isBusy || status == nil)
-
                 Toggle("Claude Code (claude)", isOn: viewModel.agentBinding("claude"))
                     .toggleStyle(.checkbox)
                     .disabled(viewModel.isBusy || status == nil)
 
                 Toggle("Codex CLI (codex)", isOn: viewModel.agentBinding("codex"))
+                    .toggleStyle(.checkbox)
+                    .disabled(viewModel.isBusy || status == nil)
+
+                Toggle("Antigravity (agy)", isOn: viewModel.agentBinding("agy"))
                     .toggleStyle(.checkbox)
                     .disabled(viewModel.isBusy || status == nil)
             }
@@ -1823,10 +1975,10 @@ private struct SboxMainView: View {
                 .foregroundColor(.secondary)
             Spacer()
             HoverTextButton(
-                title: "Quit sbox",
+                title: "Quit sbox (stops SSH host)",
                 helpText: "Quits Menu Bar and background SSH broker"
             ) {
-                NSApp.terminate(nil)
+                Task { await viewModel.quitFlow() }
             }
         }
     }
