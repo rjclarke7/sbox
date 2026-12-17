@@ -523,7 +523,11 @@ _ACTIVE_LOCKS_GUARD = threading.Lock()
 
 @contextmanager
 def sbox_lock(name: str) -> Iterator[None]:
-    """Reentrant-per-thread, cross-process exclusive advisory flock on ${STATE_ROOT}/<name>.lock."""
+    """Reentrant-per-thread, cross-process exclusive advisory flock on ${STATE_ROOT}/<name>.lock.
+
+    Rule: never call broker_rpc() while holding the "sbox-dev" lock. The broker's disable, sleep,
+    wake and forward_add handlers take the same lock, so the RPC would block until it times out.
+    """
     if name not in ALLOWED_LOCK_NAMES:
         die(f"Invalid lock name: {name}")
     key = (threading.get_ident(), name)
@@ -2490,7 +2494,21 @@ def resolve_existing_project_vm(project_root: str, mode_flag: str) -> Tuple[str,
     raise AssertionError("unreachable")
 
 
+def broker_touch() -> None:
+    """Tell the broker the dev VM was just used so its idle timer restarts. Never call under the sbox-dev lock."""
+    try:
+        broker_rpc("touch", timeout=2.0)
+    except Exception:
+        pass
+
+
 def ensure_dev_vm(cfg: Optional[Dict[str, object]] = None) -> str:
+    inst = _ensure_dev_vm_locked(cfg)
+    broker_touch()
+    return inst
+
+
+def _ensure_dev_vm_locked(cfg: Optional[Dict[str, object]] = None) -> str:
     with sbox_lock("sbox-dev"):
         if cfg is None:
             cfg = load_config(fail_closed_on_corrupt=True)
@@ -2725,19 +2743,20 @@ def cmd_shell(args: List[str], mode_flag: str) -> int:
         return _run_interactive_subprocess(["limactl", "shell", "--workdir", target_dir, instance])
 
     cfg = load_config(fail_closed_on_corrupt=True)
-    ensure_dev_vm(cfg)
-    home_real = canonicalize_dir(os.path.expanduser("~"))
-    pwd_canon = canonicalize_dir(os.getcwd())
-    mounts: List[str] = [str(m) for m in cfg["mounts"]]  # type: ignore[attr-defined]
-    if is_path_mounted(pwd_canon, mounts) is not None:
-        host_dir = pwd_canon
-    else:
-        host_dir = canonicalize_dir(str(cfg["default_workspace"]))
-        sys.stderr.write(f"  Note: '{pwd_canon}' is not mounted in sbox-dev; entering default workspace ({host_dir}).\n")
-    guest_home = _get_guest_home(DEV_INSTANCE)
-    target_dir = _host_to_guest_dir(host_dir, home_real, guest_home)
-    print_tty_banner(target_dir)
+    # Register the session before booting so the broker idle loop cannot stop the VM under us.
     with cli_session_lock():
+        ensure_dev_vm(cfg)
+        home_real = canonicalize_dir(os.path.expanduser("~"))
+        pwd_canon = canonicalize_dir(os.getcwd())
+        mounts: List[str] = [str(m) for m in cfg["mounts"]]  # type: ignore[attr-defined]
+        if is_path_mounted(pwd_canon, mounts) is not None:
+            host_dir = pwd_canon
+        else:
+            host_dir = canonicalize_dir(str(cfg["default_workspace"]))
+            sys.stderr.write(f"  Note: '{pwd_canon}' is not mounted in sbox-dev; entering default workspace ({host_dir}).\n")
+        guest_home = _get_guest_home(DEV_INSTANCE)
+        target_dir = _host_to_guest_dir(host_dir, home_real, guest_home)
+        print_tty_banner(target_dir)
         return _run_interactive_subprocess(["limactl", "shell", "--workdir", target_dir, DEV_INSTANCE])
 
 
@@ -2772,25 +2791,26 @@ def cmd_agent(agent: str, args: List[str], mode_flag: str) -> int:
     mounts: List[str] = [str(m) for m in cfg["mounts"]]  # type: ignore[attr-defined]
     if is_path_mounted(pwd_canon, mounts) is None:
         die(f"Directory '{pwd_canon}' is not mounted in {DEV_INSTANCE}. Run 'sbox mount' or 'sbox --host {agent}'.")
-    ensure_dev_vm(cfg)
-    home_real = canonicalize_dir(os.path.expanduser("~"))
-    guest_home = _get_guest_home(DEV_INSTANCE)
-    target_dir = _host_to_guest_dir(pwd_canon, home_real, guest_home)
-
-    chk = subprocess.run(
-        ["limactl", "shell", "--tty=false", DEV_INSTANCE, "--", "command", "-v", agent],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    if chk.returncode != 0:
-        die(
-            f"Agent '{agent}' is not installed in '{DEV_INSTANCE}'. "
-            "Run 'sbox update --agents claude,codex,agy' and 'sbox refresh'."
-        )
-    print_tty_banner(target_dir, agent)
-    tty_args = ["--tty=false"] if not (sys.stdin.isatty() and sys.stdout.isatty()) else []
+    # Register the session before booting so the broker idle loop cannot stop the VM under us.
     with cli_session_lock():
+        ensure_dev_vm(cfg)
+        home_real = canonicalize_dir(os.path.expanduser("~"))
+        guest_home = _get_guest_home(DEV_INSTANCE)
+        target_dir = _host_to_guest_dir(pwd_canon, home_real, guest_home)
+
+        chk = subprocess.run(
+            ["limactl", "shell", "--tty=false", DEV_INSTANCE, "--", "command", "-v", agent],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if chk.returncode != 0:
+            die(
+                f"Agent '{agent}' is not installed in '{DEV_INSTANCE}'. "
+                "Run 'sbox update --agents claude,codex,agy' and 'sbox refresh'."
+            )
+        print_tty_banner(target_dir, agent)
+        tty_args = ["--tty=false"] if not (sys.stdin.isatty() and sys.stdout.isatty()) else []
         return _run_interactive_subprocess([
             "limactl", "shell", *tty_args, DEV_INSTANCE, "--",
             "bash", "-c", 'cd "$1" && shift && exec "$@"', "_", target_dir, agent, *args,
@@ -2818,12 +2838,13 @@ def cmd_exec(args: List[str], mode_flag: str) -> int:
     mounts: List[str] = [str(m) for m in cfg["mounts"]]  # type: ignore[attr-defined]
     if is_path_mounted(pwd_canon, mounts) is None:
         die(f"Directory '{pwd_canon}' is not mounted in {DEV_INSTANCE}. Run 'sbox mount' first.")
-    ensure_dev_vm(cfg)
-    home_real = canonicalize_dir(os.path.expanduser("~"))
-    guest_home = _get_guest_home(DEV_INSTANCE)
-    target_dir = _host_to_guest_dir(pwd_canon, home_real, guest_home)
-    tty_args = ["--tty=false"] if not (sys.stdin.isatty() and sys.stdout.isatty()) else []
+    # Register the session before booting so the broker idle loop cannot stop the VM under us.
     with cli_session_lock():
+        ensure_dev_vm(cfg)
+        home_real = canonicalize_dir(os.path.expanduser("~"))
+        guest_home = _get_guest_home(DEV_INSTANCE)
+        target_dir = _host_to_guest_dir(pwd_canon, home_real, guest_home)
+        tty_args = ["--tty=false"] if not (sys.stdin.isatty() and sys.stdout.isatty()) else []
         return _run_interactive_subprocess([
             "limactl", "shell", *tty_args, DEV_INSTANCE, "--",
             "bash", "-c", 'cd "$1" && shift && exec "$@"', "_", target_dir, *args,
@@ -3177,6 +3198,8 @@ def cmd_mount(args: List[str]) -> int:
                 ensure_dev_vm(cfg)
                 restarted = True
 
+    if restarted:
+        broker_touch()
     if json_out:
         sys.stdout.write(json.dumps({
             "status": "mounted",
@@ -3264,6 +3287,8 @@ def cmd_unmount(args: List[str]) -> int:
             save_config(cfg)
             restarted = False
 
+    if restarted:
+        broker_touch()
     if json_out:
         sys.stdout.write(json.dumps({
             "status": "unmounted",
@@ -3328,8 +3353,10 @@ def cmd_off(args: List[str]) -> None:
         cfg = load_config(fail_closed_on_corrupt=True)
         cfg["enabled"] = False
         save_config(cfg)
-        resp = broker_rpc("disable", timeout=15.0)
-        if resp is None or not resp.get("ok"):
+    # The broker's disable handler takes the sbox-dev lock itself, so send it after releasing ours.
+    resp = broker_rpc("disable", timeout=15.0)
+    if resp is None or not resp.get("ok"):
+        with sbox_lock("sbox-dev"):
             if lima_instance_status(DEV_INSTANCE) == "Running":
                 subprocess.run(["limactl", "stop", DEV_INSTANCE], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     sys.stdout.write("sbox is now OFF.\n")
@@ -3658,6 +3685,8 @@ def cmd_config(args: List[str]) -> int:
                 sync_ssh_config("install", updated)
         if new_idle is not None or port_changed or mounts_changed or restarted:
             broker_rpc("reload")
+    if restarted:
+        broker_touch()
 
     if json_out:
         sys.stdout.write(json.dumps({"status": "updated", "config": updated}, indent=2) + "\n")
@@ -3950,12 +3979,16 @@ class _SboxBroker:
             return "NotCreated"
         return lima_instance_status(DEV_INSTANCE) or "NotCreated"
 
-    def _stop_dev_vm_sync(self) -> None:
+    def _stop_dev_vm_sync(self, idle: bool = False) -> None:
         if self._test_upstream_port() is not None:
             return
         if not shutil.which("limactl"):
             return
         with sbox_lock("sbox-dev"):
+            # A CLI session may have registered while we waited for the lock (it holds its session
+            # lock across ensure_dev_vm). Idle-triggered stops must not kill a VM it just booted.
+            if idle and count_active_cli_sessions() > 0:
+                return
             if lima_instance_status(DEV_INSTANCE) == "Running":
                 subprocess.run(
                     ["limactl", "stop", DEV_INSTANCE],
@@ -4241,6 +4274,10 @@ class _SboxBroker:
             self.last_active_ts = time.monotonic()
             return {"ok": True, "vm_status": "Running"}
 
+        if method == "touch":
+            self.last_active_ts = time.monotonic()
+            return {"ok": True}
+
         if method == "sleep":
             await self._stop_all_forwards()
             async with self.wake_lock:
@@ -4414,6 +4451,7 @@ class _SboxBroker:
             _close_writer_graceful(writer)
 
     async def _idle_loop(self) -> None:
+        prev_vm_status = ""
         while not self.stop_event.is_set():
             try:
                 await asyncio.wait_for(self.stop_event.wait(), timeout=60.0)
@@ -4422,6 +4460,12 @@ class _SboxBroker:
                 pass
             try:
                 self._prune_forwards()
+                # A Stopped to Running transition seen here means something started the VM outside
+                # the broker; restart the idle timer so a long-stopped VM is not reaped immediately.
+                vm_now = await asyncio.to_thread(self._get_vm_status_sync)
+                if vm_now == "Running" and prev_vm_status != "Running":
+                    self.last_active_ts = time.monotonic()
+                prev_vm_status = vm_now
                 cli_sessions = await asyncio.to_thread(count_active_cli_sessions)
                 if self.active_connections or cli_sessions > 0 or self.forwards:
                     self.last_active_ts = time.monotonic()
@@ -4442,7 +4486,7 @@ class _SboxBroker:
                         continue
                     vm_st = await asyncio.to_thread(self._get_vm_status_sync)
                     if vm_st == "Running" and self._test_upstream_port() is None:
-                        await asyncio.to_thread(self._stop_dev_vm_sync)
+                        await asyncio.to_thread(self._stop_dev_vm_sync, True)
                         self.last_active_ts = time.monotonic()
             except Exception as exc:
                 sys.stderr.write(f"broker: idle check error: {exc}\n")
@@ -4634,6 +4678,45 @@ def cmd_ui(args: List[str]) -> int:
     else:
         sys.stdout.write(f"SboxMenu.app {'rebuilt' if rebuild else 'built'} (launchd load skipped or unavailable).\n")
     return 0
+
+
+def _replace_base_instance(src: str, final: str, seal_path: str) -> None:
+    """Replace Lima instance 'final' with a clone of 'src' without losing 'final' if the clone fails.
+
+    The replacement is cloned and checked under '<final>-stage' first. Only then is the old instance
+    (and its seal, which would no longer match) removed and the final name re-cloned from the stage.
+    The caller writes the new seal last. A failure before the old instance is deleted leaves it and
+    its seal untouched.
+    """
+    stage = f"{final}-stage"
+
+    def _drop(name: str) -> None:
+        subprocess.run(["limactl", "stop", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["limactl", "delete", "--force", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    _drop(stage)
+    try:
+        _run_checked(["limactl", "clone", "--tty=false", src, stage], capture=True)
+        if lima_instance_status(stage) != "Stopped":
+            raise StepFailedError(f"Staged image '{stage}' is not in a clean Stopped state; keeping existing '{final}'.")
+    except BaseException:
+        _drop(stage)
+        raise
+    # Staged image verified: now swap it in.
+    try:
+        os.unlink(seal_path)
+    except OSError:
+        pass
+    _drop(final)
+    try:
+        _run_checked(["limactl", "clone", "--tty=false", stage, final], capture=True)
+    except StepFailedError as exc:
+        raise StepFailedError(
+            f"Failed to place new '{final}' (old image already removed). The verified replacement is kept as "
+            f"'{stage}'; re-run 'sbox update'.",
+            exc.output,
+        )
+    _drop(stage)
 
 
 def _cleanup_base_new() -> None:
@@ -4946,13 +5029,7 @@ def cmd_update(args: List[str]) -> Set[str]:
             clean_seal = os.path.join(state_root, "sbox-base-clean.seal")
 
             def _seal_clean() -> None:
-                try:
-                    os.unlink(clean_seal)
-                except OSError:
-                    pass
-                subprocess.run(["limactl", "stop", "sbox-base-clean"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                subprocess.run(["limactl", "delete", "--force", "sbox-base-clean"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                _run_checked(["limactl", "clone", "--tty=false", "sbox-base-new", "sbox-base-clean"], capture=True)
+                _replace_base_instance("sbox-base-new", "sbox-base-clean", clean_seal)
                 write_seal(
                     clean_seal, "sbox-base-clean", agents_clean, agent_versions, lima_yaml, contract_md, lima_version,
                     image_id=new_image_id, auth_id="",
@@ -5008,13 +5085,7 @@ def cmd_update(args: List[str]) -> Set[str]:
             carried_auth_id = (prev_auth_id or uuid.uuid4().hex[:16]) if auth_payload else ""
 
             def _seal_base() -> None:
-                try:
-                    os.unlink(base_seal)
-                except OSError:
-                    pass
-                subprocess.run(["limactl", "stop", "sbox-base"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                subprocess.run(["limactl", "delete", "--force", "sbox-base"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                _run_checked(["limactl", "clone", "--tty=false", clone_src, "sbox-base"], capture=True)
+                _replace_base_instance(clone_src, "sbox-base", base_seal)
                 if clone_src == "sbox-base-next":
                     subprocess.run(["limactl", "stop", "sbox-base-next"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     subprocess.run(["limactl", "delete", "--force", "sbox-base-next"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -6117,10 +6188,25 @@ def cmd_setup(args: List[str]) -> None:
             str(m) for m in cfg["mounts"]  # type: ignore[attr-defined]
             if not (str(m) == old_dw and not os.path.exists(str(m)))
         ]
+        old_mounts = [str(m) for m in cfg["mounts"]]  # type: ignore[attr-defined]
         cfg["default_workspace"] = dw_real
         cfg["mounts"] = normalize_mounts(existing_mounts, dw_real)
         if no_menubar:
             cfg["menubar_enabled"] = False
+        dev_st = lima_instance_status(DEV_INSTANCE) if shutil.which("limactl") else None
+        if dev_st is not None and [str(m) for m in cfg["mounts"]] != old_mounts:  # type: ignore[attr-defined]
+            # Apply the new mount set to the existing sbox-dev the same way cmd_config does, so
+            # validate_dev_vm_prestart does not fail on a config/lima mismatch. config.json is only
+            # saved once the Lima edit has succeeded. ensure_dev_vm (below) starts the VM again.
+            try:
+                if dev_st == "Running":
+                    abort_rc = _confirm_restart_if_needed(restart_opt="", json_out=False, target=dw_real)
+                    if abort_rc is not None:
+                        die("Setup aborted: sbox-dev must restart to apply the new workspace mounts (config.json unchanged).", code=abort_rc)
+                    _run_checked(["limactl", "stop", DEV_INSTANCE], capture=True)
+                _apply_lima_mounts(DEV_INSTANCE, [str(m) for m in cfg["mounts"]])  # type: ignore[attr-defined]
+            except StepFailedError as exc:
+                die(f"Could not apply the new workspace mounts to '{DEV_INSTANCE}': {exc.message}. config.json unchanged.")
         save_config(cfg)
 
     step_num += 1
