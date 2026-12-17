@@ -71,7 +71,7 @@ fi
 
 if [[ "$(uname -s)" == "Darwin" ]]; then
   if command -v xcrun >/dev/null 2>&1 && xcrun --find swiftc >/dev/null 2>&1; then
-    SWIFT_MOD_CACHE="$(mktemp -d /tmp/sbox-swift-cache.XXXXXX)"
+    SWIFT_MOD_CACHE="$(mktemp -d "${TMPDIR:-/tmp}/sbox-swift-cache.XXXXXX")"
     if xcrun swiftc -typecheck -target arm64-apple-macos13.0 -parse-as-library \
          -module-cache-path "$SWIFT_MOD_CACHE" \
          -framework SwiftUI -framework AppKit "$SBOX_SWIFT"; then

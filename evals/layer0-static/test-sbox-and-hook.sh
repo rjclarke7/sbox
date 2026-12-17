@@ -1431,7 +1431,10 @@ assert_contains "$SBOX_LAST_OUT" "strict" "sbox list labels --strict VM as stric
 rm -rf "$SBOX_LIMA/sbox-legacy-12345678" "$SBOX_STATE/instances/sbox-legacy-12345678.meta"
 
 # 10. sbox _broker --foreground unit test (short /tmp/sbox-b0-XXXX STATE_ROOT + TCP echo upstream)
-BRK_STATE="$(mktemp -d /tmp/sbox-b0-XXXXXX)"
+# Unix socket paths are limited to ~104 bytes on macOS: prefer $TMPDIR, fall back to /tmp when it is too long.
+_brk_base="${TMPDIR:-/tmp}"; _brk_base="${_brk_base%/}"
+if [ "${#_brk_base}" -gt 60 ]; then _brk_base="/tmp"; fi
+BRK_STATE="$(mktemp -d "$_brk_base/sbox-b0-XXXXXX")"
 chmod 0700 "$BRK_STATE"
 BRK_WS="$TMP_ROOT/brk-ws"
 mkdir -p "$BRK_WS"
