@@ -2,6 +2,14 @@
 
 Date: 17/12/2026. Version reviewed: v0.3.1 (`3da986c`). Read-only review; no code was changed.
 
+## Status on `fix/review-2026-12`
+
+Scope was deliberately limited to high-value fixes (decided 17/12/2026).
+
+- **Fixed:** C1, C2, C3, C4, C6; S1, S2, S3, S4, S5, S6, S8; T5, T8 (patch and mount rejections); M1, M2, M3, M4, M7; D1, D2, D3, D4, D7, README menu text; KNOWN-GAPS 3; KNOWN-GAPS 1 mitigated.
+- **Added during review of the fixes:** two further S3 bypasses closed (header-less diffs, trailing `index` lines); `.yarnrc`, `.yarn/`, `mise-tasks/`, `pip.conf`, `bunfig.toml` blocked; CLI session registration race closed.
+- **Deferred:** C5, C7 to C13; S7, S9, S10; T1 to T4, T6, T7, T9, T10; M5, M6, M8 to M11 and the Settings window redesign; D5, D6, D8 to D13; the CLI package split; KNOWN-GAPS 2.
+
 ## Scope and method
 
 Five reviewers worked in parallel, each with one lens: security and isolation, correctness and code quality, tests/evals/CI, docs versus behaviour, and menu bar design and usability. The highest-severity claims from each were then re-checked by hand against the code. Each finding is marked:
