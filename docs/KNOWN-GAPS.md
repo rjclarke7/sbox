@@ -8,17 +8,23 @@ Found 17/12/2026. A Claude Code session started in `~/sbox-workspace/sbox` (moun
 
 ### 1. `sbox setup` cannot re-route shells that are already open
 
+**Status: mitigated on `fix/review-2026-12`.** `setup` (summary), `sbox on` and `sbox agents set` now say plainly that already-open terminals and agent sessions are not sandboxed, and SKILL.md tells the agent to say so. The underlying limit (an rc file only affects new shells) remains.
+
 The hook is only loaded when an interactive shell reads its rc file. Any terminal open during `sbox setup` (including the one setup ran in, and any agent harness session that ran setup through the skill) keeps calling the host binaries until it is restarted. Setup prints a single "Open a new terminal tab for the shell hook" line (`scripts/sbox` around line 6172), which is easy to miss and does not say that existing sessions are unprotected.
 
 Fix ideas: end `sbox setup` (and `sbox on`) with a prominent "open a new terminal or run `exec $SHELL`" message; optionally detect that the current shell lacks the hook (for example, `type claude` is not a function) and say so.
 
 ### 2. No warning when an agent starts on the host while sbox is ON
 
+**Status: open.** Decided 17/12/2026 not to add agent hooks or binary shims for now; the shell-level warning in item 3 and the notices in item 1 are the chosen mitigation.
+
 If the hook is bypassed for any reason (old shell, `command claude`, full binary path, IDE-launched terminal, a non-interactive launcher), the agent runs unsandboxed with no signal to the user.
 
 Fix ideas: a host-side check at agent start (for example a Claude Code `SessionStart` hook, or equivalent for `agy` and `codex`) that warns when the OS is macOS, the global switch is ON and the working directory is under a mounted folder. Deliberate host runs (`sbox --host`, gate choice `h`) could set an environment marker to suppress the warning.
 
 ### 3. rc block silently skips when `shell-hook.sh` is missing
+
+**Status: fixed on `fix/review-2026-12`.** The rc block now prints a warning to stderr in interactive shells when the hook file is missing or fails its checks; `sbox update` rewrites existing rc blocks so upgrades pick this up. Covered by Layer 0.
 
 The rc block checks `[ -f "$_asb_hook" ] && [ -O "$_asb_hook" ] && [ ! -L "$_asb_hook" ]` and does nothing if any check fails. If the hook file is deleted, replaced by a symlink or changes owner, every new shell runs agents on the host without any message.
 

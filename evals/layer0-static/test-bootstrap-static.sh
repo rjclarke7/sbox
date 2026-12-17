@@ -836,6 +836,36 @@ else
   fail "M2: validate-patch failed warn-and-list check"
 fi
 
+# KNOWN-GAPS 3: the installed rc block must warn (not skip silently) when shell-hook.sh is missing.
+RC_HOME="$TMP_ROOT/rc-home"
+mkdir -p "$RC_HOME/state"
+if HOME="$RC_HOME" SBOX_PATH="$SBOX" python3 - <<'PY'
+import importlib.machinery, importlib.util, os
+loader = importlib.machinery.SourceFileLoader("sbox_mod", os.environ["SBOX_PATH"])
+spec = importlib.util.spec_from_loader("sbox_mod", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+mod.edit_rc_file_for_hook("install", os.path.expanduser("~/.zshrc"))
+mod.edit_rc_file_for_hook("install", os.path.expanduser("~/.bashrc"))
+PY
+then
+  for rc_shell in zsh bash; do
+    if ! command -v "$rc_shell" >/dev/null 2>&1; then continue; fi
+    if [[ "$rc_shell" == "zsh" ]]; then
+      rc_err="$(HOME="$RC_HOME" AGENT_SANDBOX_STATE_ROOT="$RC_HOME/state" zsh -i -c 'true' 2>&1 >/dev/null || true)"
+    else
+      rc_err="$(HOME="$RC_HOME" AGENT_SANDBOX_STATE_ROOT="$RC_HOME/state" bash --rcfile "$RC_HOME/.bashrc" -i -c 'true' 2>&1 >/dev/null || true)"
+    fi
+    if grep -Fq "shell hook not loaded" <<<"$rc_err"; then
+      pass "rc block ($rc_shell) warns when shell-hook.sh is missing"
+    else
+      fail "rc block ($rc_shell) did not warn when shell-hook.sh is missing"
+    fi
+  done
+else
+  fail "edit_rc_file_for_hook install into fake HOME failed"
+fi
+
 echo ""
 echo "Layer 0 Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed."
 [[ "$FAIL_COUNT" -eq 0 ]]

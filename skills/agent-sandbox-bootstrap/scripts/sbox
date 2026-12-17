@@ -1907,9 +1907,9 @@ def compute_target_dir(mode: str, pwd_canon: str, project_root: str, rel_path: s
 def print_tty_banner(target_dir: str, extra: str = "") -> None:
     if is_ui_tty():
         if extra:
-            sys.stderr.write(f"  ✓ Starting {extra} inside {target_dir}\n\n")
+            sys.stderr.write(f"  ✓ [sandboxed] Starting {extra} in the sbox VM at {target_dir}\n\n")
         else:
-            sys.stderr.write(f"  ✓ Entering shell inside {target_dir}\n\n")
+            sys.stderr.write(f"  ✓ [sandboxed] Entering a shell in the sbox VM at {target_dir}\n\n")
 
 
 def _unescape_findmnt(s: str) -> str:
@@ -3374,6 +3374,7 @@ def cmd_on(args: List[str]) -> None:
             if ensure_broker_hook():
                 broker_rpc("enable")
     sys.stdout.write("sbox is now ON.\n")
+    print_restart_sessions_notice()
 
 
 def cmd_off(args: List[str]) -> None:
@@ -3829,6 +3830,8 @@ def cmd_agents(args: List[str]) -> int:
                 "Shell hooks updated immediately for new terminals. "
                 "Run 'sbox update' anytime if you also want to slim the base image.\n"
             )
+    if prev_agents != new_agents:
+        print_restart_sessions_notice()
     return 0
 
 
@@ -5140,6 +5143,7 @@ def cmd_update(args: List[str]) -> Set[str]:
     hook_dst = os.path.join(state_root, "shell-hook.sh")
     if hook_src.is_file() and is_owned_regular_file(hook_dst):
         _install_file_atomic(str(hook_src), hook_dst, 0o600)
+        _refresh_existing_rc_hook_blocks()
 
     # Auto-rebuild SboxMenu.app if already installed and its sources changed, and sync broker version.
     app_dir = os.path.join(state_root, "SboxMenu.app")
@@ -5732,6 +5736,28 @@ def cmd_login(args: List[str], only_agents: Optional[Sequence[str]] = None) -> N
             sys.stdout.write(f"Sign-in propagation: {'; '.join(parts)}.\n")
 
 
+def _refresh_existing_rc_hook_blocks() -> None:
+    """Rewrite rc hook blocks that are already installed, so upgrades pick up block changes."""
+    for rc in (os.path.expanduser("~/.zshrc"), os.path.expanduser("~/.bashrc")):
+        try:
+            if not os.path.isfile(rc):
+                continue
+            with open(rc, "r", encoding="utf-8", errors="surrogateescape") as f:
+                if not any(line.rstrip("\r\n") == HOOK_START for line in f):
+                    continue
+        except OSError:
+            continue
+        edit_rc_file_for_hook("install", rc)
+
+
+def print_restart_sessions_notice() -> None:
+    """Tell the user that shells and agent sessions opened earlier keep their old routing."""
+    sys.stderr.write(
+        "Note: terminals and agent sessions that were already open keep their old routing and may still run "
+        "agents on this Mac. Close and reopen them (check with 'type claude': it should be a shell function).\n"
+    )
+
+
 def edit_rc_file_for_hook(mode: str, rc: str) -> None:
     if os.path.islink(rc) and not os.path.exists(rc):
         sys.stderr.write(f"WARNING: skipping broken symlink: {rc}\n")
@@ -5758,6 +5784,8 @@ def edit_rc_file_for_hook(mode: str, rc: str) -> None:
         '  _asb_hook="${AGENT_SANDBOX_STATE_ROOT:-$HOME/.local/state/agent-sandbox}/shell-hook.sh"',
         '  if [ -f "$_asb_hook" ] && [ -O "$_asb_hook" ] && [ ! -L "$_asb_hook" ]; then',
         '    . "$_asb_hook"',
+        "  else",
+        "    printf '%s\\n' \"agent-sandbox: shell hook not loaded ($_asb_hook missing or unsafe); claude/codex/agy will run on the host. Run 'sbox install' to repair.\" >&2",
         "  fi",
         "  unset _asb_hook",
         ";; esac",
@@ -6290,6 +6318,8 @@ def cmd_setup(args: List[str]) -> None:
         sys.stderr.write(
             f"  Terminal:          Open a new terminal tab for the shell hook, then run '{first_agent}' in any project\n"
             f"                     (or run 'sbox {first_agent}' / 'sbox').\n"
+            "  IMPORTANT:         Terminals and agent sessions that were already open (including the one that ran\n"
+            "                     setup) are NOT sandboxed. Close them and open new ones.\n"
         )
     else:
         sys.stderr.write(f"  Terminal:          Run 'sbox {first_agent}' (or 'sbox') inside any mounted project folder.\n")
