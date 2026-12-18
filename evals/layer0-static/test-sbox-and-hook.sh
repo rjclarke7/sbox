@@ -13,7 +13,13 @@ SHELL_HOOK_SRC="$SKILL_DIR/scripts/shell-hook.sh"
 
 export SBOX_NO_LAUNCHD=1
 
-TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/agent-sandbox-sbox-hook.XXXXXX")"
+# sbox refuses to mount anything under /private/var outside HOME (REVIEW.md S4), and the
+# default macOS TMPDIR is /var/folders/..., so test workspaces must live elsewhere.
+_tmp_base="${TMPDIR:-/tmp}"
+case "$(cd "$_tmp_base" && pwd -P)" in
+  /private/var/*|/var/*) _tmp_base="/tmp" ;;
+esac
+TMP_ROOT="$(mktemp -d "$_tmp_base/agent-sandbox-sbox-hook.XXXXXX")"
 BRK_STATE=""
 BRK_PID=""
 ECHO_PID=""
