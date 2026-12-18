@@ -29,7 +29,7 @@ cpus: 4
 memory: "8GiB"
 disk: "60GiB"
 
-# Use rootful Docker Engine inside the VM instead of containerd.
+# Docker Engine runs rootless as the guest user (no containerd/nerdctl from Lima).
 containerd:
   system: false
   user: false
@@ -60,6 +60,21 @@ portForwards:
     proto: "any"
     ignore: true
 
+# Template params, passed by sbox with `limactl clone/edit --param KEY=VALUE` and
+# exported to provisioning as PARAM_KEY. cidata is readable by the guest user, so
+# never put a secret here. Every value is validated again in the guest.
+#   SBOX_SUDO_MODE        open | deny | approve (approve with no pubkey denies all)
+#   SBOX_APPROVAL_PUBKEY  the Mac's approval key, "ssh-ed25519 <base64>"
+#   SBOX_VM_ID            random id bound into every signed decision
+#   SBOX_HOST_HOME        host HOME for sbox-dev's mirrored mounts (absolute)
+#   SBOX_SUDO_TIMEOUT     seconds to wait for a decision (5 to 600)
+param:
+  SBOX_SUDO_MODE: "approve"
+  SBOX_APPROVAL_PUBKEY: ""
+  SBOX_VM_ID: ""
+  SBOX_HOST_HOME: ""
+  SBOX_SUDO_TIMEOUT: "120"
+
 provision:
   - mode: system
     script: |
@@ -86,6 +101,8 @@ provision:
           zip \
           bubblewrap \
           socat \
+          uidmap \
+          slirp4netns \
           dbus-user-session \
           libsecret-1-0 \
           build-essential \
@@ -123,7 +140,7 @@ provision:
             apt-get install -y -qq --no-install-recommends "${pkg%t64}" || true
         done
 
-        # Install rootful Docker Engine from official signed Debian apt repository (no curl | sh)
+        # Install Docker Engine (run rootless below) from the official signed Debian apt repository (no curl | sh)
         if ! command -v docker >/dev/null 2>&1; then
           install -m 0755 -d /etc/apt/keyrings
           curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
@@ -138,33 +155,37 @@ provision:
             docker-ce-cli \
             containerd.io \
             docker-buildx-plugin \
-            docker-compose-plugin
+            docker-compose-plugin \
+            docker-ce-rootless-extras
         fi
 
-        # Configure Docker log rotation and container safety limits
-        mkdir -p /etc/docker
-        cat <<'EOF' > /etc/docker/daemon.json
-      {
-        "log-driver": "json-file",
-        "log-opts": {
-          "max-size": "10m",
-          "max-file": "3"
-        },
-        "default-ulimits": {
-          "nofile": {
-            "Name": "nofile",
-            "Hard": 65536,
-            "Soft": 65536
-          }
-        }
-      }
+        # Rootless Docker only: the guest user is never in the `docker` group and the
+        # rootful daemon never runs (a root daemon would let the user bypass sudo approval).
+        systemctl disable --now docker.service docker.socket containerd.service >/dev/null 2>&1 || true
+        systemctl mask docker.service docker.socket containerd.service
+        rm -f /etc/docker/daemon.json
+        guest_user="$(awk -F: '$3 >= 500 && $3 < 65000 && $1 != "nobody" {print $3 ":" $1}' /etc/passwd | sort -t: -k1,1n | head -n1 | cut -d: -f2)"
+        if [[ -n "$guest_user" ]]; then
+          gpasswd -d "$guest_user" docker >/dev/null 2>&1 || true
+          touch /etc/subuid /etc/subgid
+          for idmap in /etc/subuid /etc/subgid; do
+            if ! grep -q "^${guest_user}:" "$idmap"; then
+              next_id="$(awk -F: 'BEGIN{m=100000} {e=$2+$3; if (e>m) m=e} END{print m}' "$idmap")"
+              printf '%s:%s:65536\n' "$guest_user" "$next_id" >> "$idmap"
+            fi
+          done
+          loginctl enable-linger "$guest_user"
+        fi
+        mkdir -p /etc/systemd/system/user@.service.d /etc/systemd/user.conf.d
+        cat <<'EOF' > /etc/systemd/system/user@.service.d/sbox-delegate.conf
+      [Service]
+      Delegate=cpu cpuset io memory pids
+      LimitNOFILE=65536
       EOF
-        systemctl enable --now docker
-
-        # Add Lima guest user(s) to docker group for unencumbered Testcontainers / Compose
-        for u in $(awk -F: '$3 >= 500 && $3 < 65000 && $1 != "nobody" {print $1}' /etc/passwd); do
-          usermod -aG docker "$u" || true
-        done
+        cat <<'EOF' > /etc/systemd/user.conf.d/99-nofile.conf
+      [Manager]
+      DefaultLimitNOFILE=65536
+      EOF
 
         # Install mise via official signed apt repository for language runtimes
         if ! command -v mise >/dev/null 2>&1; then
@@ -178,9 +199,9 @@ provision:
         fi
 
         # Configure interface-agnostic nftables egress guard (soft defense-in-depth with named drop counters).
-        # IMPORTANT: Never run `flush ruleset` because Docker manages its own iptables-nft chains.
-        # Only create/replace our dedicated `inet agent_sandbox` table, excluding loopback and
-        # Docker bridges so all other egress interfaces (eth0, tun/wg/tailscale, etc.) are filtered.
+        # Only create/replace our dedicated `inet agent_sandbox` table (never `flush ruleset`). Rootless
+        # Docker has no bridges in the guest network namespace: container traffic leaves through
+        # slirp4netns as the guest user, so every interface except loopback is filtered.
         cat <<'EOF' > /usr/local/sbin/agent-sandbox-nft-apply.sh
       #!/usr/bin/env bash
       set -euo pipefail
@@ -207,7 +228,7 @@ provision:
           ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } counter name blocked_lan_ipv4 drop
           ip daddr 100.64.0.0/10 counter name blocked_cgnat_ipv4 drop
           ip daddr 169.254.0.0/16 counter name blocked_link_local_ipv4 drop
-          ip daddr { 0.0.0.0/8, 127.0.0.0/8, 224.0.0.0/4, 255.255.255.255/32 } counter name blocked_lan_ipv4 drop
+          ip daddr { 0.0.0.0/8, 127.0.0.0/8, 192.0.0.0/24, 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4 } counter name blocked_lan_ipv4 drop
 
           # Drop IPv6 ULA, link-local, site-local, multicast, IPv4-mapped, and NAT64
           ip6 daddr { fc00::/7, fe80::/10, fec0::/10, ff00::/8, ::ffff:0:0/96, 64:ff9b::/96 } counter name blocked_private_ipv6 drop
@@ -216,18 +237,12 @@ provision:
         chain output {
           type filter hook output priority 0; policy accept;
           oifname "lo" return
-          oifname "docker0" return
-          oifname "br-*" return
-          oifname "veth*" return
           jump egress_guard
         }
 
         chain forward {
           type filter hook forward priority 0; policy accept;
           oifname "lo" return
-          oifname "docker0" return
-          oifname "br-*" return
-          oifname "veth*" return
           jump egress_guard
         }
       }
@@ -240,9 +255,11 @@ provision:
         cat <<'EOF' > /etc/systemd/system/agent-sandbox-nft.service
       [Unit]
       Description=Agent Sandbox uplink nftables guard
-      After=network-online.target
-      Wants=network-online.target
-      Before=docker.service
+      DefaultDependencies=no
+      After=local-fs.target
+      Wants=network-pre.target
+      Before=network-pre.target systemd-user-sessions.service ssh.service shutdown.target
+      Conflicts=shutdown.target
 
       [Service]
       Type=oneshot
@@ -274,6 +291,10 @@ provision:
       fs.inotify.max_user_watches = 524288
       fs.inotify.max_user_instances = 1024
       fs.inotify.max_queued_events = 32768
+      kernel.unprivileged_bpf_disabled = 1
+      kernel.dmesg_restrict = 1
+      net.ipv4.ip_unprivileged_port_start = 0
+      net.ipv4.ping_group_range = 0 2147483647
       EOF
         sysctl -p /etc/sysctl.d/99-agent-sandbox.conf >/dev/null 2>&1 || true
 
@@ -435,6 +456,25 @@ provision:
           return ancestors
 
 
+      DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+      def open_dir_nofollow(path):
+          try:
+              return os.open(path, DIR_FLAGS)
+          except OSError:
+              return None
+
+
+      def is_mountpoint_fd(fd):
+          try:
+              here = os.stat(fd)
+              parent = os.stat("..", dir_fd=fd, follow_symlinks=False)
+          except OSError:
+              return False
+          return here.st_dev != parent.st_dev or here.st_ino == parent.st_ino
+
+
       def main():
           if not os.path.exists(HOST_HOME_FILE):
               return 0
@@ -489,51 +529,58 @@ provision:
                       break
                   cur = os.path.dirname(cur)
 
-          # Create non-symlink mirror directories and bind-mount desired host paths.
+          # Create mirror directories and bind-mount desired host paths without following any
+          # symlink: every component is opened with O_NOFOLLOW relative to its parent's fd, new
+          # directories are made with mkdir(dir_fd) and the bind targets /proc/self/fd/<fd>, so a
+          # symlink swapped in by the guest user can never redirect a mount or chown.
           active_managed = []
           for dst, src in sorted(desired.items(), key=lambda kv: (kv[0].count("/"), kv[0])):
               rel_parts = dst[len(guest_home) + 1 :].split("/")
-              cur = guest_home
-              path_ok = True
-              for part in rel_parts[:-1]:
-                  cur = cur + "/" + part
-                  if os.path.islink(cur):
-                      print(f"WARNING: skipping mirror {dst}: symlink at {cur}", file=sys.stderr)
-                      path_ok = False
-                      break
-                  if os.path.lexists(cur):
-                      if not os.path.isdir(cur):
-                          print(f"WARNING: skipping mirror {dst}: non-directory at {cur}", file=sys.stderr)
-                          path_ok = False
+              fd = open_dir_nofollow(guest_home)
+              if fd is None:
+                  print(f"WARNING: skipping mirror {dst}: guest home is not a plain directory", file=sys.stderr)
+                  continue
+              try:
+                  ok = True
+                  for idx, part in enumerate(rel_parts):
+                      is_last = idx == len(rel_parts) - 1
+                      created = False
+                      try:
+                          os.mkdir(part, 0o755, dir_fd=fd)
+                          created = True
+                      except FileExistsError:
+                          pass
+                      if created:
+                          os.chown(part, uid, gid, dir_fd=fd, follow_symlinks=False)
+                      try:
+                          nfd = os.open(part, DIR_FLAGS, dir_fd=fd)
+                      except OSError:
+                          print(f"WARNING: skipping mirror {dst}: '{part}' is a symlink or not a directory", file=sys.stderr)
+                          ok = False
                           break
-                  else:
-                      os.mkdir(cur, 0o755)
-                      os.chown(cur, uid, gid)
-              if not path_ok:
-                  continue
-
-              if os.path.islink(dst):
-                  print(f"WARNING: skipping mirror {dst}: target is a symlink", file=sys.stderr)
-                  continue
-              if os.path.ismount(dst):
-                  active_managed.append(dst)
-                  continue
-              if os.path.lexists(dst):
-                  if not os.path.isdir(dst) or os.listdir(dst):
-                      print(
-                          f"WARNING: skipping mirror {dst}: target exists and is non-directory or non-empty",
-                          file=sys.stderr,
-                      )
+                      os.close(fd)
+                      fd = nfd
+                      if is_last and not created:
+                          if is_mountpoint_fd(fd):
+                              active_managed.append(dst)
+                              ok = False
+                              break
+                          if os.listdir(fd):
+                              print(f"WARNING: skipping mirror {dst}: target exists and is not empty", file=sys.stderr)
+                              ok = False
+                              break
+                  if not ok:
                       continue
-              else:
-                  os.mkdir(dst, 0o755)
-                  os.chown(dst, uid, gid)
-
-              res = subprocess.run(["mount", "--bind", "--", src, dst], capture_output=True, text=True, check=False)
-              if res.returncode != 0:
-                  print(f"WARNING: failed to bind-mount {src} -> {dst}: {res.stderr.strip()}", file=sys.stderr)
-                  continue
-              active_managed.append(dst)
+                  res = subprocess.run(
+                      ["mount", "--no-canonicalize", "--bind", "--", src, f"/proc/self/fd/{fd}"],
+                      capture_output=True, text=True, check=False, pass_fds=(fd,),
+                  )
+                  if res.returncode != 0:
+                      print(f"WARNING: failed to bind-mount {src} -> {dst}: {res.stderr.strip()}", file=sys.stderr)
+                      continue
+                  active_managed.append(dst)
+              finally:
+                  os.close(fd)
 
           save_managed_mirrors(active_managed + still_mounted)
           return 0
@@ -548,8 +595,8 @@ provision:
       [Unit]
       Description=sbox host-mirrored bind mounts
       ConditionPathExists=/etc/sbox/host-home
-      After=lima-init.service
-      Before=ssh.service multi-user.target
+      After=lima-init.service local-fs.target remote-fs.target
+      Before=systemd-user-sessions.service ssh.service multi-user.target
 
       [Service]
       Type=oneshot
@@ -573,6 +620,8 @@ provision:
       export npm_config_store_dir="$HOME/.local/share/pnpm/store"
       export npm_config_package_import_method=copy
       export PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:$HOME/go/bin:$HOME/.cargo/bin:$PATH"
+      export DOCKER_HOST="unix:///run/user/$(id -u)/docker.sock"
+      export TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE="/run/user/$(id -u)/docker.sock"
       unset VSCODE_GIT_ASKPASS_NODE VSCODE_GIT_ASKPASS_MAIN VSCODE_GIT_ASKPASS_EXTRA_ARGS GIT_ASKPASS
       EOF
         chmod 0644 /etc/profile.d/99-agent-sandbox.sh
@@ -588,6 +637,11 @@ provision:
       PATH DEFAULT=@{HOME}/.local/bin:@{HOME}/.local/share/mise/shims:@{HOME}/go/bin:@{HOME}/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
       EOF
         fi
+        if [[ -n "${guest_user:-}" ]] && ! grep -q 'SBOX_DOCKER_ENV' /etc/security/pam_env.conf 2>/dev/null; then
+          guest_uid="$(id -u "$guest_user")"
+          printf '\n# SBOX_DOCKER_ENV\nDOCKER_HOST DEFAULT=unix:///run/user/%s/docker.sock\nTESTCONTAINERS_DOCKER_SOCKET_OVERRIDE DEFAULT=/run/user/%s/docker.sock\n' \
+            "$guest_uid" "$guest_uid" >> /etc/security/pam_env.conf
+        fi
 
         # Default git committer identity (overridable per repo) so local commits work out of the box
         git config --system user.name "Sandbox Agent"
@@ -602,7 +656,1300 @@ provision:
           grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
         fi
 
+        # Leave no apt indexes in the image (moved here from the host-side base prep, which needed sudo)
+        apt-get clean
+        rm -rf /var/lib/apt/lists/*
+
         touch /etc/agent-sandbox-provisioned
+      fi
+
+  - mode: system
+    script: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      # sbox per-boot reassertion. Runs as root on EVERY boot, outside the first-boot
+      # sentinel, because cloud-init re-grants NOPASSWD sudo on every boot and params
+      # can change between boots (limactl edit --param). It reasserts: the sudo
+      # approval plugin (rebuilt when its source changes), /etc/sudo.conf, the sudo
+      # mode, the approval signer, 99-sbox sudoers defaults, the approvald and
+      # status units, /workspace-rw and the host-home mirror param.
+      export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+      log() {
+        logger -t sbox-boot -- "$*" 2>/dev/null || true
+        echo "sbox-boot: $*" >&2
+      }
+
+      # write_file <path> <mode>: atomically replace <path> with stdin (root:root).
+      write_file() {
+        local dst="$1" mode="$2" tmp
+        tmp="$(mktemp "$(dirname "$dst")/.sbox-tmp.XXXXXX")"
+        cat > "$tmp"
+        chown root:root "$tmp"
+        chmod "$mode" "$tmp"
+        mv -f "$tmp" "$dst"
+      }
+
+      [[ -f /etc/agent-sandbox-provisioned ]] || { log "first-boot provisioning has not completed"; exit 1; }
+
+      guest_user="$(awk -F: '$3 >= 500 && $3 < 65000 && $1 != "nobody" {print $3 ":" $1}' /etc/passwd | sort -t: -k1,1n | head -n1 | cut -d: -f2)"
+      [[ -n "$guest_user" ]] || { log "could not identify the Lima guest user"; exit 1; }
+      guest_uid="$(id -u "$guest_user")"
+      guest_gid="$(id -g "$guest_user")"
+
+      install -d -o root -g root -m 0755 /etc/sbox /usr/libexec/sbox /usr/local/src/sbox
+
+      # --- Params (cidata is readable by the guest user: never put secrets here) ---
+      mode="${PARAM_SBOX_SUDO_MODE:-approve}"
+      case "$mode" in
+        open|deny|approve) ;;
+        *) log "invalid SBOX_SUDO_MODE '${mode}'; using deny"; mode=deny ;;
+      esac
+      pubkey="${PARAM_SBOX_APPROVAL_PUBKEY:-}"
+      if [[ -n "$pubkey" ]] && [[ ! "$pubkey" =~ ^ssh-ed25519\ [A-Za-z0-9+/=]+$ ]]; then
+        log "invalid SBOX_APPROVAL_PUBKEY ignored"
+        pubkey=""
+      fi
+      vm_id="${PARAM_SBOX_VM_ID:-}"
+      if [[ ! "$vm_id" =~ ^[A-Za-z0-9._-]{1,64}$ ]]; then
+        vm_id="boot-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+      fi
+      timeout_s="${PARAM_SBOX_SUDO_TIMEOUT:-120}"
+      if [[ ! "$timeout_s" =~ ^[0-9]{1,3}$ ]] || (( 10#$timeout_s < 5 || 10#$timeout_s > 600 )); then
+        timeout_s=120
+      fi
+      host_home="${PARAM_SBOX_HOST_HOME:-}"
+      if [[ -n "$host_home" ]] && { [[ "$host_home" != /* ]] || [[ "$host_home" == *$'\n'* ]] || [[ "$host_home" =~ (^|/)\.\.?(/|$) ]] || (( ${#host_home} > 1024 )); }; then
+        log "invalid SBOX_HOST_HOME ignored"
+        host_home=""
+      fi
+
+      printf '%s\n' "$mode" | write_file /etc/sbox/sudo-mode 0644
+      printf '%s\n' "$vm_id" | write_file /etc/sbox/vm-id 0644
+      printf '%s\n' "$((10#$timeout_s))" | write_file /etc/sbox/sudo-timeout 0644
+      if [[ -n "$pubkey" ]]; then
+        printf 'sbox-host namespaces="sbox-sudo-decision@v1" %s\n' "$pubkey" | write_file /etc/sbox/approval_signers 0644
+      else
+        rm -f /etc/sbox/approval_signers
+      fi
+
+      # --- sudoers defaults (keep cloud-init's NOPASSWD:ALL; the plugin gates it) ---
+      sudoers_tmp="$(mktemp /etc/sudoers.d/.99-sbox.XXXXXX)"
+      printf 'Defaults timestamp_timeout=0\nDefaults use_pty\n' > "$sudoers_tmp"
+      chmod 0440 "$sudoers_tmp"
+      if visudo -cqf "$sudoers_tmp"; then
+        mv -f "$sudoers_tmp" /etc/sudoers.d/99-sbox
+      else
+        rm -f "$sudoers_tmp"
+        log "99-sbox sudoers defaults failed visudo; left unchanged"
+      fi
+
+      # --- Embedded sources ---
+      write_file /usr/local/src/sbox/sbox_approval.c 0644 <<'SBOX_C_EOF'
+      /*
+       * sbox_approval.c: sudo approval plugin for sbox guests (sudo >= 1.9).
+       *
+       * Rules, checked in order for every command sudo is about to run:
+       *   1. Real uid 0 is always allowed (Lima boot scripts run `sudo -iu` as root).
+       *   2. /etc/sbox/sudo-mode: "open" allows, "deny" refuses, "approve" asks
+       *      sbox-approvald and blocks until it answers. A missing, unsafe or
+       *      unknown mode file refuses.
+       *
+       * Wire protocol with sbox-approvald (/run/sbox/approvald.sock, root only):
+       *   plugin -> daemon: one JSON object on one line, at most 64 KiB:
+       *     {"v":1,"user":S,"uid":N,"runas_uid":N,"command":S,"argv":[S...],
+       *      "cwd":S,"tty":S,"noninteractive":B}
+       *     Every byte outside printable ASCII (and '"', '\') is sent as \u00XX,
+       *     so the daemon can recover the exact bytes (latin-1 round trip).
+       *   daemon -> plugin: one line, at most 64 bytes:
+       *     "ALLOW" | "DENY denied" | "DENY timeout" | "DENY unavailable" |
+       *     "DENY busy" | "DENY invalid"
+       *   Anything else, a closed socket or no answer before the deadline denies.
+       *
+       * open() always returns 1: returning 0 would disable the plugin (allow all)
+       * and -1 would make sudo fail for root too.
+       */
+      #include <errno.h>
+      #include <fcntl.h>
+      #include <poll.h>
+      #include <stdio.h>
+      #include <stdlib.h>
+      #include <string.h>
+      #include <sys/socket.h>
+      #include <sys/stat.h>
+      #include <sys/types.h>
+      #include <sys/un.h>
+      #include <time.h>
+      #include <unistd.h>
+
+      #include <sudo_plugin.h>
+
+      #ifndef SBOX_MODE_FILE
+      #define SBOX_MODE_FILE "/etc/sbox/sudo-mode"
+      #endif
+      #ifndef SBOX_MODE_OWNER
+      #define SBOX_MODE_OWNER 0
+      #endif
+      #ifndef SBOX_SOCK_PATH
+      #define SBOX_SOCK_PATH "/run/sbox/approvald.sock"
+      #endif
+      #define SBOX_MAX_REQ 65536
+      #define SBOX_MAX_FIELD 4096
+      #define SBOX_WAIT_MS (660 * 1000)
+      #define SBOX_CONNECT_MS 5000
+
+      static sudo_printf_t sbox_printf;
+      static long sbox_real_uid = -1;
+      static int sbox_noninteractive;
+      static char sbox_user[256];
+      static char sbox_cwd[SBOX_MAX_FIELD];
+      static char sbox_tty[256];
+
+      static void copy_value(char *dst, size_t dstlen, const char *src)
+      {
+          size_t n = strnlen(src, dstlen - 1);
+          memcpy(dst, src, n);
+          dst[n] = '\0';
+      }
+
+      static void say(const char *msg)
+      {
+          if (sbox_printf != NULL)
+              sbox_printf(SUDO_CONV_ERROR_MSG, "%s\n", msg);
+      }
+
+      static int sbox_open(unsigned int version, sudo_conv_t conversation,
+          sudo_printf_t plugin_printf, char * const settings[],
+          char * const user_info[], int submit_optind, char * const submit_argv[],
+          char * const submit_envp[], char * const plugin_options[],
+          const char **errstr)
+      {
+          (void)version; (void)conversation; (void)submit_optind;
+          (void)submit_argv; (void)submit_envp; (void)plugin_options; (void)errstr;
+
+          sbox_printf = plugin_printf;
+          sbox_real_uid = -1;
+          sbox_noninteractive = 0;
+          sbox_user[0] = sbox_cwd[0] = sbox_tty[0] = '\0';
+
+          for (int i = 0; settings != NULL && settings[i] != NULL; i++) {
+              if (strcmp(settings[i], "noninteractive=true") == 0)
+                  sbox_noninteractive = 1;
+          }
+          for (int i = 0; user_info != NULL && user_info[i] != NULL; i++) {
+              const char *kv = user_info[i];
+              if (strncmp(kv, "uid=", 4) == 0) {
+                  char *end = NULL;
+                  errno = 0;
+                  long v = strtol(kv + 4, &end, 10);
+                  if (errno == 0 && end != kv + 4 && *end == '\0' && v >= 0)
+                      sbox_real_uid = v;
+              } else if (strncmp(kv, "user=", 5) == 0) {
+                  copy_value(sbox_user, sizeof(sbox_user), kv + 5);
+              } else if (strncmp(kv, "cwd=", 4) == 0) {
+                  copy_value(sbox_cwd, sizeof(sbox_cwd), kv + 4);
+              } else if (strncmp(kv, "tty=", 4) == 0) {
+                  copy_value(sbox_tty, sizeof(sbox_tty), kv + 4);
+              }
+          }
+          return 1;
+      }
+
+      static void sbox_close(void)
+      {
+      }
+
+      static int sbox_show_version(int verbose)
+      {
+          (void)verbose;
+          if (sbox_printf != NULL)
+              sbox_printf(SUDO_CONV_INFO_MSG, "sbox approval plugin version 1\n");
+          return 1;
+      }
+
+      /* Returns 'o' (open), 'd' (deny) or 'a' (approve). Anything unsafe is 'd'. */
+      static char read_mode(void)
+      {
+          char buf[33];
+          struct stat st;
+          int fd = open(SBOX_MODE_FILE, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY);
+          if (fd < 0)
+              return 'd';
+          if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != SBOX_MODE_OWNER ||
+              (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+              close(fd);
+              return 'd';
+          }
+          ssize_t n = read(fd, buf, sizeof(buf) - 1);
+          close(fd);
+          if (n <= 0)
+              return 'd';
+          buf[n] = '\0';
+          while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == ' ' || buf[n - 1] == '\r'))
+              buf[--n] = '\0';
+          if (strcmp(buf, "open") == 0)
+              return 'o';
+          if (strcmp(buf, "approve") == 0)
+              return 'a';
+          return 'd';
+      }
+
+      struct sbuf {
+          char *p;
+          size_t len;
+          size_t cap;
+          int overflow;
+      };
+
+      static void sb_raw(struct sbuf *b, const char *s, size_t n)
+      {
+          if (b->overflow || n > b->cap - b->len - 1) {
+              b->overflow = 1;
+              return;
+          }
+          memcpy(b->p + b->len, s, n);
+          b->len += n;
+          b->p[b->len] = '\0';
+      }
+
+      #define SB_LIT(b, lit) sb_raw((b), (lit), sizeof(lit) - 1)
+
+      static void sb_str(struct sbuf *b, const char *s)
+      {
+          static const char hex[] = "0123456789abcdef";
+          sb_raw(b, "\"", 1);
+          for (const unsigned char *c = (const unsigned char *)s; *c != '\0' && !b->overflow; c++) {
+              if (*c >= 0x20 && *c < 0x7f && *c != '"' && *c != '\\') {
+                  sb_raw(b, (const char *)c, 1);
+              } else {
+                  char esc[6] = { '\\', 'u', '0', '0', hex[*c >> 4], hex[*c & 0x0f] };
+                  sb_raw(b, esc, sizeof(esc));
+              }
+          }
+          sb_raw(b, "\"", 1);
+      }
+
+      static void sb_num(struct sbuf *b, long v)
+      {
+          char num[32];
+          int n = snprintf(num, sizeof(num), "%ld", v);
+          if (n > 0 && (size_t)n < sizeof(num))
+              sb_raw(b, num, (size_t)n);
+          else
+              b->overflow = 1;
+      }
+
+      static const char *info_value(char * const info[], const char *key)
+      {
+          size_t klen = strlen(key);
+          for (int i = 0; info != NULL && info[i] != NULL; i++) {
+              if (strncmp(info[i], key, klen) == 0 && info[i][klen] == '=')
+                  return info[i] + klen + 1;
+          }
+          return NULL;
+      }
+
+      static long remaining_ms(const struct timespec *deadline)
+      {
+          struct timespec now;
+          clock_gettime(CLOCK_MONOTONIC, &now);
+          long ms = (long)(deadline->tv_sec - now.tv_sec) * 1000L +
+              (deadline->tv_nsec - now.tv_nsec) / 1000000L;
+          return ms < 0 ? 0 : ms;
+      }
+
+      static int send_all(int fd, const char *p, size_t n, const struct timespec *deadline)
+      {
+          while (n > 0) {
+              struct pollfd pfd = { fd, POLLOUT, 0 };
+              long ms = remaining_ms(deadline);
+              if (ms == 0)
+                  return -1;
+              int pr = poll(&pfd, 1, (int)ms);
+              if (pr < 0 && errno == EINTR)
+                  continue;
+              if (pr <= 0)
+                  return -1;
+              ssize_t w = send(fd, p, n, MSG_NOSIGNAL);
+              if (w < 0 && (errno == EINTR || errno == EAGAIN))
+                  continue;
+              if (w <= 0)
+                  return -1;
+              p += w;
+              n -= (size_t)w;
+          }
+          return 0;
+      }
+
+      /* Reads one line (without the newline) into out. Returns 0 on success. */
+      static int read_line(int fd, char *out, size_t outlen, const struct timespec *deadline)
+      {
+          size_t len = 0;
+          for (;;) {
+              struct pollfd pfd = { fd, POLLIN, 0 };
+              long ms = remaining_ms(deadline);
+              if (ms == 0)
+                  return -1;
+              int pr = poll(&pfd, 1, ms > 60000 ? 60000 : (int)ms);
+              if (pr < 0 && errno == EINTR)
+                  continue;
+              if (pr < 0)
+                  return -1;
+              if (pr == 0)
+                  continue;
+              char c;
+              ssize_t r = recv(fd, &c, 1, 0);
+              if (r < 0 && (errno == EINTR || errno == EAGAIN))
+                  continue;
+              if (r <= 0)
+                  return -1;
+              if (c == '\n') {
+                  out[len] = '\0';
+                  return 0;
+              }
+              if (len + 1 >= outlen)
+                  return -1;
+              out[len++] = c;
+          }
+      }
+
+      static const char *ask_approvald(char * const command_info[], char * const run_argv[])
+      {
+          static char req[SBOX_MAX_REQ];
+          struct sbuf b = { req, 0, sizeof(req), 0 };
+          const char *command = info_value(command_info, "command");
+          const char *runas_uid = info_value(command_info, "runas_uid");
+          char *end = NULL;
+          long ruid = -1;
+
+          req[0] = '\0';
+          if (runas_uid != NULL) {
+              errno = 0;
+              ruid = strtol(runas_uid, &end, 10);
+              if (errno != 0 || end == runas_uid || *end != '\0')
+                  ruid = -1;
+          }
+
+          SB_LIT(&b, "{\"v\":1,\"user\":");
+          sb_str(&b, sbox_user);
+          SB_LIT(&b, ",\"uid\":");
+          sb_num(&b, sbox_real_uid);
+          SB_LIT(&b, ",\"runas_uid\":");
+          sb_num(&b, ruid);
+          SB_LIT(&b, ",\"command\":");
+          sb_str(&b, command != NULL ? command : "");
+          SB_LIT(&b, ",\"argv\":[");
+          for (int i = 0; run_argv != NULL && run_argv[i] != NULL; i++) {
+              if (i > 0)
+                  SB_LIT(&b, ",");
+              sb_str(&b, run_argv[i]);
+          }
+          SB_LIT(&b, "],\"cwd\":");
+          sb_str(&b, sbox_cwd);
+          SB_LIT(&b, ",\"tty\":");
+          sb_str(&b, sbox_tty);
+          SB_LIT(&b, ",\"noninteractive\":");
+          sb_raw(&b, sbox_noninteractive ? "true" : "false", sbox_noninteractive ? 4 : 5);
+          SB_LIT(&b, "}\n");
+          if (b.overflow)
+              return "sbox: command too long to show for approval";
+
+          int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+          if (fd < 0)
+              return "sbox: approver unavailable";
+          struct sockaddr_un addr;
+          memset(&addr, 0, sizeof(addr));
+          addr.sun_family = AF_UNIX;
+          copy_value(addr.sun_path, sizeof(addr.sun_path), SBOX_SOCK_PATH);
+
+          struct timespec deadline;
+          clock_gettime(CLOCK_MONOTONIC, &deadline);
+          deadline.tv_sec += SBOX_CONNECT_MS / 1000;
+          if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 && errno != EINPROGRESS) {
+              close(fd);
+              return "sbox: approver unavailable (sbox-approvald is not running)";
+          }
+          if (send_all(fd, req, b.len, &deadline) != 0) {
+              close(fd);
+              return "sbox: approver unavailable";
+          }
+
+          char reply[64];
+          clock_gettime(CLOCK_MONOTONIC, &deadline);
+          deadline.tv_sec += SBOX_WAIT_MS / 1000;
+          int rc = read_line(fd, reply, sizeof(reply), &deadline);
+          close(fd);
+          if (rc != 0)
+              return "sbox: approver unavailable";
+          if (strcmp(reply, "ALLOW") == 0)
+              return NULL;
+          if (strcmp(reply, "DENY denied") == 0)
+              return "sbox: denied by user";
+          if (strcmp(reply, "DENY timeout") == 0)
+              return "sbox: timed out waiting for approval on your Mac";
+          if (strcmp(reply, "DENY busy") == 0)
+              return "sbox: too many sudo requests waiting for approval; try again shortly";
+          if (strcmp(reply, "DENY invalid") == 0)
+              return "sbox: request refused by the approver";
+          return "sbox: approver unavailable";
+      }
+
+      static int sbox_check(char * const command_info[], char * const run_argv[],
+          char * const run_envp[], const char **errstr)
+      {
+          (void)run_envp;
+          if (sbox_real_uid == 0)
+              return 1;
+
+          switch (read_mode()) {
+          case 'o':
+              return 1;
+          case 'a': {
+              const char *why = ask_approvald(command_info, run_argv);
+              if (why == NULL)
+                  return 1;
+              say(why);
+              *errstr = why;
+              return 0;
+          }
+          default:
+              say("sbox: sudo is disabled in this sandbox");
+              *errstr = "sbox: sudo is disabled in this sandbox";
+              return 0;
+          }
+      }
+
+      __attribute__((visibility("default")))
+      struct approval_plugin sbox_approval = {
+          SUDO_APPROVAL_PLUGIN,
+          SUDO_API_VERSION,
+          sbox_open,
+          sbox_close,
+          sbox_check,
+          sbox_show_version
+      };
+      SBOX_C_EOF
+      write_file /usr/local/sbin/sbox-approvald 0755 <<'SBOX_APPROVALD_EOF'
+      #!/usr/bin/python3 -I
+      """sbox-approvald: guest half of the sbox sudo approval protocol, version 1.
+
+      Sockets (created by this daemon in /run/sbox, systemd RuntimeDirectory, 0755):
+        approvald.sock       0600 root. The sudo plugin only (SO_PEERCRED uid 0).
+        approval-host.sock   0666. Untrusted: anything in the guest may connect, read
+                             pending requests and send decisions. The Mac relay is
+                             `ssh ... socat - UNIX-CONNECT:/run/sbox/approval-host.sock`.
+
+      Host socket, daemon -> reader (one JSON object per line, UTF-8):
+        {"type":"hello","proto":"sbox-sudo/1","vm_id":S,"timeout":N,"signer":B}
+        {"type":"request","vm_id":S,"id":S,"nonce":S,"req_b64":S,"req_sha256":S,"expires_in":N}
+        {"type":"resolved","id":S,"outcome":"allow"|"deny"|"timeout"|"cancelled"}
+        {"type":"ack","id":S,"ok":B,"error":S}
+        A new reader gets "hello" and then every pending "request".
+      Reader -> daemon (one JSON object per line, at most 16 KiB):
+        {"type":"decision","id":S,"nonce":S,"decision":"allow"|"deny","sig":S}
+        sig is the armoured output of
+          ssh-keygen -Y sign -f <host key> -n sbox-sudo-decision@v1
+        over exactly these bytes (no trailing newline):
+          "sbox-sudo-decision v1\n" + vm_id + "\n" + nonce + "\n" + sha256(req_b64) + "\n" + decision
+        where sha256(req_b64) is the lowercase hex SHA-256 of the ASCII req_b64 text.
+        The daemon rebuilds that message from its own pending request (never from
+        the reader's copy) and checks it with
+          ssh-keygen -Y verify -f /etc/sbox/approval_signers -I sbox-host -n sbox-sudo-decision@v1
+        Each nonce is single use. Anything else gets an ack with ok=false.
+      req_b64 is base64 of canonical JSON (sort_keys, no spaces, ASCII only) with keys:
+        v (1), vm_id, id (8 hex), nonce (64 hex), created, expires (unix seconds),
+        user, uid, runas_user, runas_uid, command, argv, cwd, tty, noninteractive,
+        session_key (null when the caller has no ssh session: never covered by a
+        window), agent (label from process ancestry, as reported), pid.
+        Strings keep the exact bytes sudo saw: invalid UTF-8 shows as \\xNN.
+        Control characters are escaped by JSON; the Mac must render them inert.
+      Limits: 4 pending per session, 16 in total, one new prompt per session every
+      2 s, `sudo -n` waits at most 5 s (and is refused at once with no reader).
+      With no signer configured every request is refused ("DENY unavailable").
+      State is in memory only: a restart refuses every pending request.
+      """
+      import base64
+      import collections
+      import hashlib
+      import hmac
+      import json
+      import os
+      import pwd
+      import re
+      import secrets
+      import select
+      import socket
+      import struct
+      import subprocess
+      import sys
+      import tempfile
+      import threading
+      import time
+
+      RUN_DIR = "/run/sbox"
+      PLUGIN_SOCK = RUN_DIR + "/approvald.sock"
+      HOST_SOCK = RUN_DIR + "/approval-host.sock"
+      VERIFY_DIR = RUN_DIR + "/verify"
+      SIGNERS = "/etc/sbox/approval_signers"
+      VMID_FILE = "/etc/sbox/vm-id"
+      TIMEOUT_FILE = "/etc/sbox/sudo-timeout"
+      NAMESPACE = "sbox-sudo-decision@v1"
+      SIGNER_ID = "sbox-host"
+      MAX_PLUGIN_LINE = 65536
+      MAX_HOST_LINE = 16384
+      MAX_SIG = 8192
+      MAX_PENDING_SESSION = 4
+      MAX_PENDING_TOTAL = 16
+      PROMPT_INTERVAL = 2.0
+      NONINTERACTIVE_WAIT = 5
+      MAX_READERS = 8
+      MAX_PLUGIN_CONNS = 32
+      SSHD_COMMS = frozenset(("sshd", "sshd-session"))
+      AGENT_NAMES = {"claude": "claude", "codex": "codex", "agy": "agy", "antigravity": "agy",
+                     "gemini": "gemini", "cursor-agent": "cursor"}
+      ID_RE = re.compile(r"\A[0-9a-f]{8}\Z")
+      NONCE_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+
+
+      def log(msg):
+          sys.stderr.write("sbox-approvald: " + msg + "\n")
+          sys.stderr.flush()
+
+
+      def decision_message(vm_id, nonce, req_b64, decision):
+          req_hash = hashlib.sha256(req_b64.encode("ascii")).hexdigest()
+          return ("sbox-sudo-decision v1\n%s\n%s\n%s\n%s" % (vm_id, nonce, req_hash, decision)).encode("ascii")
+
+
+      def ssh_keygen_verify(signers, message, sig):
+          """True only when ssh-keygen accepts sig over message for SIGNER_ID."""
+          os.makedirs(VERIFY_DIR, mode=0o700, exist_ok=True)
+          fd, path = tempfile.mkstemp(prefix="sig.", dir=VERIFY_DIR)
+          try:
+              with os.fdopen(fd, "w", encoding="ascii") as fh:
+                  fh.write(sig)
+              r = subprocess.run(
+                  ["ssh-keygen", "-Y", "verify", "-f", signers, "-I", SIGNER_ID, "-n", NAMESPACE, "-s", path],
+                  input=message, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False,
+              )
+              return r.returncode == 0
+          except (OSError, subprocess.SubprocessError):
+              return False
+          finally:
+              try:
+                  os.unlink(path)
+              except OSError:
+                  pass
+
+
+      def signer_configured(signers=SIGNERS):
+          try:
+              st = os.lstat(signers)
+          except OSError:
+              return False
+          return os.path.isfile(signers) and not os.path.islink(signers) and st.st_uid == 0 and st.st_size > 0
+
+
+      def fix_bytes(s):
+          """Undo the plugin's \\u00XX transport encoding and show invalid UTF-8 as \\xNN."""
+          return s.encode("latin-1").decode("utf-8", "backslashreplace")
+
+
+      def _str(v, limit=4096):
+          if not isinstance(v, str) or len(v) > limit:
+              raise ValueError("bad string")
+          return fix_bytes(v)
+
+
+      def _int(v):
+          if not isinstance(v, int) or isinstance(v, bool):
+              raise ValueError("bad integer")
+          return v
+
+
+      def parse_plugin_request(line):
+          obj = json.loads(line.decode("ascii"))
+          if not isinstance(obj, dict) or obj.get("v") != 1:
+              raise ValueError("bad request")
+          argv = obj.get("argv")
+          if not isinstance(argv, list) or not argv or len(argv) > 4096:
+              raise ValueError("bad argv")
+          if not isinstance(obj.get("noninteractive"), bool):
+              raise ValueError("bad noninteractive")
+          runas_uid = _int(obj.get("runas_uid"))
+          try:
+              runas_user = pwd.getpwuid(runas_uid).pw_name if runas_uid >= 0 else ""
+          except KeyError:
+              runas_user = ""
+          return {
+              "user": _str(obj.get("user"), 256),
+              "uid": _int(obj.get("uid")),
+              "runas_uid": runas_uid,
+              "runas_user": runas_user,
+              "command": _str(obj.get("command")),
+              "argv": [_str(a, MAX_PLUGIN_LINE) for a in argv],
+              "cwd": _str(obj.get("cwd")),
+              "tty": _str(obj.get("tty"), 256),
+              "noninteractive": obj["noninteractive"],
+          }
+
+
+      class Pending(object):
+          __slots__ = ("rid", "nonce", "req_b64", "session_key", "deadline", "outcome", "event", "fields")
+
+          def __init__(self, rid, nonce, req_b64, session_key, deadline, fields):
+              self.rid = rid
+              self.nonce = nonce
+              self.req_b64 = req_b64
+              self.session_key = session_key
+              self.deadline = deadline
+              self.fields = fields
+              self.outcome = None
+              self.event = threading.Event()
+
+          def announcement(self, vm_id, now):
+              return {
+                  "type": "request", "vm_id": vm_id, "id": self.rid, "nonce": self.nonce, "req_b64": self.req_b64,
+                  "req_sha256": hashlib.sha256(self.req_b64.encode("ascii")).hexdigest(),
+                  "expires_in": max(0, int(self.deadline - now)),
+              }
+
+
+      class Core(object):
+          """Protocol state with no I/O of its own (clock and verifier are injectable for tests)."""
+
+          def __init__(self, vm_id, timeout, verify, clock=time.monotonic, wall=time.time):
+              self.vm_id = vm_id
+              self.timeout = timeout
+              self.verify = verify
+              self.clock = clock
+              self.wall = wall
+              self.lock = threading.Lock()
+              self.pending = {}
+              self.used = collections.OrderedDict()
+              self.last_prompt = {}
+
+          def new_request(self, fields, session_key, agent, pid):
+              """Returns (Pending, "") or (None, reason) where reason is a plugin DENY word."""
+              now = self.clock()
+              rate_key = session_key or "no-session"
+              wait = min(self.timeout, NONINTERACTIVE_WAIT) if fields["noninteractive"] else self.timeout
+              with self.lock:
+                  if len(self.pending) >= MAX_PENDING_TOTAL:
+                      return None, "busy"
+                  if sum(1 for p in self.pending.values() if p.session_key == session_key) >= MAX_PENDING_SESSION:
+                      return None, "busy"
+                  last = self.last_prompt.get(rate_key)
+                  if last is not None and now - last < PROMPT_INTERVAL:
+                      return None, "busy"
+                  self.last_prompt[rate_key] = now
+                  if len(self.last_prompt) > 1024:
+                      self.last_prompt.pop(next(iter(self.last_prompt)))
+                  rid = secrets.token_hex(4)
+                  while rid in self.pending:
+                      rid = secrets.token_hex(4)
+                  nonce = secrets.token_hex(32)
+                  created = int(self.wall())
+                  req = dict(fields)
+                  req.update({
+                      "v": 1, "vm_id": self.vm_id, "id": rid, "nonce": nonce, "created": created,
+                      "expires": created + wait, "session_key": session_key, "agent": agent, "pid": pid,
+                  })
+                  canonical = json.dumps(req, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+                  req_b64 = base64.b64encode(canonical.encode("ascii")).decode("ascii")
+                  p = Pending(rid, nonce, req_b64, session_key, now + wait, req)
+                  self.pending[rid] = p
+                  return p, ""
+
+          def snapshot(self):
+              now = self.clock()
+              with self.lock:
+                  return [p.announcement(self.vm_id, now) for p in self.pending.values() if p.outcome is None]
+
+          def finish(self, p, outcome):
+              """Resolve p if nobody has yet. Returns the outcome that stands."""
+              with self.lock:
+                  if p.outcome is None:
+                      p.outcome = outcome
+                      self._mark_used(p.nonce, p.rid)
+                  self.pending.pop(p.rid, None)
+                  p.event.set()
+                  return p.outcome
+
+          def _mark_used(self, nonce, rid):
+              self.used[nonce] = rid
+              while len(self.used) > 4096:
+                  self.used.popitem(last=False)
+
+          def decide(self, msg):
+              """Apply a reader's decision. Returns (ok, error, rid)."""
+              if not isinstance(msg, dict) or msg.get("type") != "decision":
+                  return False, "unknown message", ""
+              rid, nonce, decision, sig = msg.get("id"), msg.get("nonce"), msg.get("decision"), msg.get("sig")
+              if not isinstance(rid, str) or not ID_RE.match(rid):
+                  return False, "bad id", ""
+              if not isinstance(nonce, str) or not NONCE_RE.match(nonce):
+                  return False, "bad nonce", rid
+              if decision not in ("allow", "deny"):
+                  return False, "bad decision", rid
+              if (not isinstance(sig, str) or len(sig) > MAX_SIG or not sig.isascii()
+                      or not sig.lstrip().startswith("-----BEGIN SSH SIGNATURE-----")):
+                  return False, "bad signature format", rid
+              with self.lock:
+                  p = self.pending.get(rid)
+                  if p is None:
+                      return False, ("replayed decision" if nonce in self.used else "unknown request"), rid
+                  if p.outcome is not None:
+                      return False, "already decided", rid
+                  if not hmac.compare_digest(p.nonce, nonce):
+                      return False, "nonce does not match the pending request", rid
+                  message = decision_message(self.vm_id, p.nonce, p.req_b64, decision)
+              if not self.verify(message, sig):
+                  return False, "signature rejected", rid
+              with self.lock:
+                  if self.pending.get(rid) is not p or p.outcome is not None:
+                      return False, "already decided", rid
+                  p.outcome = decision
+                  self._mark_used(p.nonce, rid)
+                  p.event.set()
+              return True, "", rid
+
+
+      # --- process ancestry (Linux /proc) ---
+
+      def _stat(pid):
+          with open("/proc/%d/stat" % pid, "rb") as fh:
+              data = fh.read(4096)
+          lp, rp = data.index(b"("), data.rindex(b")")
+          rest = data[rp + 2:].split()
+          return data[lp + 1:rp].decode("utf-8", "replace"), int(rest[1]), int(rest[19])
+
+
+      def session_key_of(pid):
+          """pid:starttime of the ancestor whose parent is sshd (the channel child), else None."""
+          cur = pid
+          try:
+              for _ in range(64):
+                  _, ppid, start = _stat(cur)
+                  if ppid <= 1:
+                      return None
+                  pcomm, _, _ = _stat(ppid)
+                  if pcomm in SSHD_COMMS:
+                      return "%d:%d" % (cur, start)
+                  cur = ppid
+          except (OSError, ValueError, IndexError):
+              return None
+          return None
+
+
+      def agent_label_of(pid):
+          cur = pid
+          try:
+              for _ in range(64):
+                  with open("/proc/%d/cmdline" % cur, "rb") as fh:
+                      argv = fh.read(8192).split(b"\0")[:3]
+                  for a in argv:
+                      name = os.path.basename(a.decode("utf-8", "replace"))
+                      if name in AGENT_NAMES:
+                          return AGENT_NAMES[name]
+                  _, ppid, _ = _stat(cur)
+                  if ppid <= 1:
+                      break
+                  cur = ppid
+          except (OSError, ValueError, IndexError):
+              pass
+          return "unknown"
+
+
+      def peer_cred(conn):
+          data = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+          return struct.unpack("3i", data)
+
+
+      def recv_line(conn, limit, deadline):
+          buf = b""
+          while b"\n" not in buf:
+              left = deadline - time.monotonic()
+              if left <= 0 or len(buf) > limit:
+                  raise ValueError("no complete line")
+              conn.settimeout(left)
+              chunk = conn.recv(4096)
+              if not chunk:
+                  raise ValueError("closed")
+              buf += chunk
+          line, _, _ = buf.partition(b"\n")
+          if len(line) > limit:
+              raise ValueError("line too long")
+          return line
+
+
+      class Reader(object):
+          def __init__(self, conn):
+              self.conn = conn
+              self.send_lock = threading.Lock()
+              self.alive = True
+
+          def send(self, obj):
+              data = (json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8")
+              with self.send_lock:
+                  if not self.alive:
+                      return
+                  try:
+                      self.conn.settimeout(2)
+                      self.conn.sendall(data)
+                  except OSError:
+                      self.close()
+
+          def close(self):
+              self.alive = False
+              try:
+                  self.conn.shutdown(socket.SHUT_RDWR)
+              except OSError:
+                  pass
+              try:
+                  self.conn.close()
+              except OSError:
+                  pass
+
+
+      class Daemon(object):
+          def __init__(self, core):
+              self.core = core
+              self.readers = []
+              self.readers_lock = threading.Lock()
+              self.plugin_slots = threading.BoundedSemaphore(MAX_PLUGIN_CONNS)
+              self.verify_slots = threading.BoundedSemaphore(2)
+
+          def broadcast(self, obj):
+              with self.readers_lock:
+                  targets = [r for r in self.readers if r.alive]
+              for r in targets:
+                  r.send(obj)
+
+          def have_readers(self):
+              with self.readers_lock:
+                  return any(r.alive for r in self.readers)
+
+          # plugin side
+          def handle_plugin(self, conn):
+              p = None
+              reply = "DENY unavailable"
+              try:
+                  pid, uid, _ = peer_cred(conn)
+                  if uid != 0:
+                      return
+                  fields = parse_plugin_request(recv_line(conn, MAX_PLUGIN_LINE, time.monotonic() + 5))
+                  if not signer_configured():
+                      reply = "DENY unavailable"
+                  elif fields["noninteractive"] and not self.have_readers():
+                      reply = "DENY unavailable"
+                  else:
+                      session_key = session_key_of(pid)
+                      p, why = self.core.new_request(fields, session_key, agent_label_of(pid), pid)
+                      if p is None:
+                          reply = "DENY " + why
+                      else:
+                          log("request %s from %s (uid %d) session=%s: %s" % (
+                              p.rid, fields["user"], fields["uid"], session_key, " ".join(fields["argv"])[:512]))
+                          self.broadcast(p.announcement(self.core.vm_id, self.core.clock()))
+                          outcome = self._wait(conn, p)
+                          reply = {"allow": "ALLOW", "deny": "DENY denied", "timeout": "DENY timeout"}.get(
+                              outcome, "DENY unavailable")
+                          log("request %s: %s" % (p.rid, outcome))
+                          self.broadcast({"type": "resolved", "id": p.rid, "outcome": outcome})
+                  try:
+                      conn.settimeout(2)
+                      conn.sendall((reply + "\n").encode("ascii"))
+                  except OSError:
+                      pass
+              except (OSError, ValueError, UnicodeError) as exc:
+                  log("plugin connection refused: %s" % exc)
+                  try:
+                      conn.sendall(b"DENY invalid\n")
+                  except OSError:
+                      pass
+              finally:
+                  if p is not None and p.outcome is None:
+                      self.core.finish(p, "cancelled")
+                      self.broadcast({"type": "resolved", "id": p.rid, "outcome": "cancelled"})
+                  conn.close()
+                  self.plugin_slots.release()
+
+          def _wait(self, conn, p):
+              while True:
+                  if p.event.wait(0.5):
+                      return self.core.finish(p, p.outcome or "cancelled")
+                  if self.core.clock() >= p.deadline:
+                      return self.core.finish(p, "timeout")
+                  r, _, _ = select.select([conn], [], [], 0)
+                  if r:
+                      try:
+                          gone = conn.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+                      except BlockingIOError:
+                          gone = False
+                      except OSError:
+                          gone = True
+                      if gone:
+                          return self.core.finish(p, "cancelled")
+
+          # host side
+          def handle_reader(self, conn):
+              reader = Reader(conn)
+              with self.readers_lock:
+                  self.readers = [r for r in self.readers if r.alive]
+                  if len(self.readers) >= MAX_READERS:
+                      self.readers.pop(0).close()
+                  self.readers.append(reader)
+              reader.send({"type": "hello", "proto": "sbox-sudo/1", "vm_id": self.core.vm_id,
+                           "timeout": self.core.timeout, "signer": signer_configured()})
+              for ann in self.core.snapshot():
+                  reader.send(ann)
+              buf = b""
+              window = collections.deque()
+              try:
+                  conn.settimeout(None)
+                  while reader.alive:
+                      chunk = conn.recv(4096)
+                      if not chunk:
+                          break
+                      buf += chunk
+                      while b"\n" in buf:
+                          line, _, buf = buf.partition(b"\n")
+                          now = time.monotonic()
+                          while window and now - window[0] > 10:
+                              window.popleft()
+                          if len(window) >= 20:
+                              reader.send({"type": "ack", "id": "", "ok": False, "error": "rate limited"})
+                              continue
+                          window.append(now)
+                          self._apply_decision(reader, line)
+                      if len(buf) > MAX_HOST_LINE:
+                          break
+              except OSError:
+                  pass
+              finally:
+                  reader.close()
+
+          def _apply_decision(self, reader, line):
+              try:
+                  msg = json.loads(line.decode("utf-8"))
+              except (ValueError, UnicodeError):
+                  reader.send({"type": "ack", "id": "", "ok": False, "error": "bad json"})
+                  return
+              with self.verify_slots:
+                  ok, err, rid = self.core.decide(msg)
+              if not ok:
+                  log("decision for %s refused: %s" % (rid or "?", err))
+              reader.send({"type": "ack", "id": rid, "ok": ok, "error": err})
+
+
+      def listen(path, mode):
+          try:
+              os.unlink(path)
+          except FileNotFoundError:
+              pass
+          s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+          old = os.umask(0o077)
+          try:
+              s.bind(path)
+          finally:
+              os.umask(old)
+          os.chmod(path, mode)
+          s.listen(32)
+          return s
+
+
+      def read_small(path, pattern, default):
+          try:
+              with open(path, "r", encoding="ascii") as fh:
+                  val = fh.read(128).strip()
+          except (OSError, UnicodeError):
+              return default
+          return val if re.match(pattern, val) else default
+
+
+      def main():
+          vm_id = read_small(VMID_FILE, r"\A[A-Za-z0-9._-]{1,64}\Z", "") or "unset-" + secrets.token_hex(8)
+          timeout = int(read_small(TIMEOUT_FILE, r"\A[0-9]{1,3}\Z", "120"))
+          timeout = min(600, max(5, timeout))
+          core = Core(vm_id, timeout, lambda m, s: ssh_keygen_verify(SIGNERS, m, s))
+          daemon = Daemon(core)
+          os.makedirs(VERIFY_DIR, mode=0o700, exist_ok=True)
+          plugin_srv = listen(PLUGIN_SOCK, 0o600)
+          host_srv = listen(HOST_SOCK, 0o666)
+          log("ready (vm_id=%s timeout=%ds signer=%s)" % (vm_id, timeout, "yes" if signer_configured() else "no"))
+
+          def accept_loop(srv, handler, limited):
+              while True:
+                  conn, _ = srv.accept()
+                  if limited and not daemon.plugin_slots.acquire(blocking=False):
+                      try:
+                          conn.sendall(b"DENY busy\n")
+                      finally:
+                          conn.close()
+                      continue
+                  threading.Thread(target=handler, args=(conn,), daemon=True).start()
+
+          threading.Thread(target=accept_loop, args=(host_srv, daemon.handle_reader, False), daemon=True).start()
+          accept_loop(plugin_srv, daemon.handle_plugin, True)
+
+
+      if __name__ == "__main__":
+          main()
+      SBOX_APPROVALD_EOF
+      write_file /usr/local/sbin/sbox-status 0755 <<'SBOX_STATUS_EOF'
+      #!/bin/bash
+      # sbox-status: fixed, read-only guest report served on /run/sbox-status.sock
+      # (systemd Accept=yes). Never reads its input. Format, one item per line:
+      #   sbox-status v1
+      #   key=value lines: sudo_model, sudo_mode, plugin_loaded, failsafe,
+      #                    approvald, signer_fingerprint, vm_id
+      #   --- nft      then `nft list table inet agent_sandbox`
+      #   --- sshd     then the security-relevant lines of `sshd -T`
+      #   --- end
+      set -uo pipefail
+      export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+      exec 2>/dev/null
+
+      mode="$(head -c 32 /etc/sbox/sudo-mode | tr -cd 'a-z')"
+      plugin=no
+      if timeout 5 sudo -V | grep -qx 'sbox approval plugin version 1'; then
+        plugin=yes
+      fi
+      failsafe=no
+      [[ -e /etc/sudoers.d/99-sbox-failsafe ]] && failsafe=yes
+      approvald="$(systemctl is-active sbox-approvald.service | head -n1 | tr -cd 'a-z-')"
+      fp="$(python3 -I -c '
+      import base64, hashlib
+      try:
+          with open("/etc/sbox/approval_signers", "r", encoding="ascii") as fh:
+              blob = base64.b64decode(fh.read(4096).split()[-1], validate=True)
+          print("SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("="))
+      except Exception:
+          print("none")
+      ')"
+      vm_id="$(head -c 64 /etc/sbox/vm-id | tr -cd 'A-Za-z0-9._-')"
+
+      printf 'sbox-status v1\n'
+      printf 'sudo_model=approve-v1\n'
+      printf 'sudo_mode=%s\n' "${mode:-unset}"
+      printf 'plugin_loaded=%s\n' "$plugin"
+      printf 'failsafe=%s\n' "$failsafe"
+      printf 'approvald=%s\n' "${approvald:-unknown}"
+      printf 'signer_fingerprint=%s\n' "${fp:-none}"
+      printf 'vm_id=%s\n' "${vm_id:-unset}"
+      printf -- '--- nft\n'
+      timeout 5 nft list table inet agent_sandbox | head -n 200
+      printf -- '--- sshd\n'
+      timeout 5 sshd -T | grep -iE '^(allowtcpforwarding|allowstreamlocalforwarding|allowagentforwarding|x11forwarding|permittunnel|gatewayports|permituserenvironment|maxsessions|subsystem) '
+      printf -- '--- end\n'
+      SBOX_STATUS_EOF
+      write_file /usr/local/sbin/sbox-sudo-failsafe 0755 <<'SBOX_FAILSAFE_EOF'
+      #!/bin/bash
+      # sbox-sudo-failsafe: runs before cloud-init and Lima's boot scripts. If sudo
+      # cannot run a command as root (for example the approval plugin no longer
+      # loads), restore the stock sudo.conf and deny the guest user in sudoers, so
+      # Lima's `sudo -iu` boot steps keep working. Provisioning re-tests and
+      # reinstalls the plugin later in the same boot.
+      set -uo pipefail
+      export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+      if timeout 10 sudo -u root /bin/true >/dev/null 2>&1; then
+        exit 0
+      fi
+      logger -t sbox-sudo "sudo self-test failed; restoring stock sudo.conf and denying the guest user" || true
+      if [[ -f /etc/sbox/sudo.conf.stock ]]; then
+        cp -f /etc/sbox/sudo.conf.stock /etc/sudo.conf.sbox-tmp && mv -f /etc/sudo.conf.sbox-tmp /etc/sudo.conf
+      else
+        rm -f /etc/sudo.conf
+      fi
+      mkdir -p /etc/sbox
+      printf 'deny\n' > /etc/sbox/sudo-mode.tmp && mv -f /etc/sbox/sudo-mode.tmp /etc/sbox/sudo-mode
+      uid="$(awk -F: '$3 >= 500 && $3 < 65000 && $1 != "nobody" {print $3}' /etc/passwd | sort -n | head -n1)"
+      if [[ -n "$uid" ]]; then
+        printf '# sbox fail-safe: the approval plugin failed its self-test\n#%s ALL=(ALL:ALL) !ALL\n' "$uid" > /etc/sudoers.d/.99-sbox-failsafe.tmp
+        chmod 0440 /etc/sudoers.d/.99-sbox-failsafe.tmp
+        if visudo -cqf /etc/sudoers.d/.99-sbox-failsafe.tmp; then
+          mv -f /etc/sudoers.d/.99-sbox-failsafe.tmp /etc/sudoers.d/99-sbox-failsafe
+        else
+          rm -f /etc/sudoers.d/.99-sbox-failsafe.tmp
+        fi
+      fi
+      exit 0
+      SBOX_FAILSAFE_EOF
+
+      write_file /etc/systemd/system/sbox-sudo-failsafe.service 0644 <<'EOF'
+      [Unit]
+      Description=sbox sudo fail-safe self-test
+      DefaultDependencies=no
+      After=local-fs.target
+      Before=sysinit.target cloud-init-local.service cloud-init-main.service cloud-init.service cloud-final.service systemd-user-sessions.service ssh.service
+      Conflicts=shutdown.target
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart=/usr/local/sbin/sbox-sudo-failsafe
+
+      [Install]
+      WantedBy=sysinit.target
+      EOF
+
+      write_file /etc/systemd/system/sbox-approvald.service 0644 <<'EOF'
+      [Unit]
+      Description=sbox sudo approval daemon
+      After=local-fs.target
+      Before=systemd-user-sessions.service ssh.service
+
+      [Service]
+      Type=simple
+      ExecStart=/usr/bin/python3 -I /usr/local/sbin/sbox-approvald
+      Restart=always
+      RestartSec=1
+      RuntimeDirectory=sbox
+      RuntimeDirectoryMode=0755
+      NoNewPrivileges=yes
+      ProtectSystem=strict
+      ProtectHome=read-only
+      ReadWritePaths=/run/sbox
+      PrivateTmp=yes
+      PrivateNetwork=yes
+      PrivateDevices=yes
+      ProtectKernelTunables=yes
+      ProtectKernelModules=yes
+      ProtectKernelLogs=yes
+      ProtectControlGroups=yes
+      ProtectClock=yes
+      ProtectHostname=yes
+      RestrictAddressFamilies=AF_UNIX
+      RestrictNamespaces=yes
+      RestrictRealtime=yes
+      RestrictSUIDSGID=yes
+      LockPersonality=yes
+      SystemCallArchitectures=native
+      CapabilityBoundingSet=
+      UMask=0077
+
+      [Install]
+      WantedBy=multi-user.target
+      EOF
+
+      write_file /etc/systemd/system/sbox-status.socket 0644 <<'EOF'
+      [Unit]
+      Description=sbox read-only status socket
+
+      [Socket]
+      ListenStream=/run/sbox-status.sock
+      SocketMode=0666
+      Accept=yes
+      MaxConnections=4
+
+      [Install]
+      WantedBy=sockets.target
+      EOF
+
+      write_file /etc/systemd/system/sbox-status@.service 0644 <<'EOF'
+      [Unit]
+      Description=sbox status report
+
+      [Service]
+      ExecStart=/usr/local/sbin/sbox-status
+      StandardInput=socket
+      StandardOutput=socket
+      StandardError=null
+      RuntimeMaxSec=20
+      NoNewPrivileges=yes
+      ProtectSystem=strict
+      ProtectHome=yes
+      PrivateTmp=yes
+      EOF
+
+      # --- Build the approval plugin when its source (or the compiler) changes ---
+      plugin_so=/usr/libexec/sbox/sbox_approval.so
+      plugin_stamp=/usr/libexec/sbox/sbox_approval.stamp
+      want_stamp="$( { sha256sum /usr/local/src/sbox/sbox_approval.c; cc --version 2>/dev/null | head -n1; } | sha256sum | cut -d' ' -f1)"
+      if [[ ! -f "$plugin_so" ]] || [[ "$(cat "$plugin_stamp" 2>/dev/null || true)" != "$want_stamp" ]]; then
+        build_dir="$(mktemp -d /usr/local/src/sbox/.build.XXXXXX)"
+        if cc -std=gnu11 -O2 -Wall -Wextra -fPIC -shared -fvisibility=hidden \
+             -o "$build_dir/sbox_approval.so" /usr/local/src/sbox/sbox_approval.c \
+           && python3 -I -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1]).sbox_approval' "$build_dir/sbox_approval.so"; then
+          install -o root -g root -m 0644 "$build_dir/sbox_approval.so" "$plugin_so.new"
+          mv -f "$plugin_so.new" "$plugin_so"
+          printf '%s\n' "$want_stamp" | write_file "$plugin_stamp" 0644
+        else
+          log "approval plugin build failed"
+        fi
+        rm -rf "$build_dir"
+      fi
+
+      # --- /etc/sudo.conf with all four plugins, swapped in only if sudo still works ---
+      sudo_failsafe() {
+        log "sudo self-test failed with the approval plugin; restoring stock sudo.conf and denying the guest user ($1)"
+        if [[ -f /etc/sbox/sudo.conf.stock ]]; then
+          install -o root -g root -m 0644 /etc/sbox/sudo.conf.stock /etc/sudo.conf
+        else
+          rm -f /etc/sudo.conf
+        fi
+        printf 'deny\n' | write_file /etc/sbox/sudo-mode 0644
+        local tmp
+        tmp="$(mktemp /etc/sudoers.d/.99-sbox-failsafe.XXXXXX)"
+        printf '# sbox fail-safe: the approval plugin failed its self-test\n#%s ALL=(ALL:ALL) !ALL\n' "$guest_uid" > "$tmp"
+        chmod 0440 "$tmp"
+        if visudo -cqf "$tmp"; then
+          mv -f "$tmp" /etc/sudoers.d/99-sbox-failsafe
+        else
+          rm -f "$tmp"
+        fi
+      }
+
+      if [[ ! -e /etc/sbox/sudo.conf.stock ]]; then
+        if [[ -f /etc/sudo.conf ]] && ! grep -q 'sbox_approval' /etc/sudo.conf; then
+          install -o root -g root -m 0644 /etc/sudo.conf /etc/sbox/sudo.conf.stock
+        else
+          : | write_file /etc/sbox/sudo.conf.stock 0644
+        fi
+      fi
+      if [[ -f "$plugin_so" ]]; then
+        write_file /etc/sudo.conf 0644 <<'EOF'
+      # Managed by sbox (lima-dev.yaml). Listing any Plugin line disables sudo's
+      # defaults, so all four are explicit. The stock file is /etc/sbox/sudo.conf.stock.
+      Plugin sudoers_policy sudoers.so
+      Plugin sudoers_io sudoers.so
+      Plugin sudoers_audit sudoers.so
+      Plugin sbox_approval /usr/libexec/sbox/sbox_approval.so
+      EOF
+        if timeout 10 sudo -u root /bin/true >/dev/null 2>&1 \
+           && timeout 10 sudo -V 2>/dev/null | grep -qx 'sbox approval plugin version 1'; then
+          rm -f /etc/sudoers.d/99-sbox-failsafe
+        else
+          sudo_failsafe "plugin present"
+        fi
+      else
+        sudo_failsafe "plugin missing"
+      fi
+
+      systemctl daemon-reload
+      systemctl enable sbox-sudo-failsafe.service >/dev/null 2>&1 || log "could not enable sbox-sudo-failsafe.service"
+      systemctl enable sbox-approvald.service sbox-status.socket >/dev/null 2>&1 || log "could not enable approvald/status units"
+      systemctl restart sbox-approvald.service || log "sbox-approvald failed to start"
+      systemctl restart sbox-status.socket || log "sbox-status.socket failed to start"
+
+      # --- Rootless Docker prerequisites for the guest user ---
+      loginctl enable-linger "$guest_user" || log "could not enable linger for $guest_user"
+      printf 'L+ /run/docker.sock - - - - /run/user/%s/docker.sock\n' "$guest_uid" | write_file /etc/tmpfiles.d/sbox-docker.conf 0644
+      systemd-tmpfiles --create /etc/tmpfiles.d/sbox-docker.conf || true
+
+      # --- Strict staging target, owned by the guest user (no sudo needed at staging) ---
+      if [[ -L /workspace-rw ]]; then
+        rm -f /workspace-rw
+      fi
+      install -d -o "$guest_uid" -g "$guest_gid" -m 0755 /workspace-rw
+
+      # --- Host-home mirror param (sbox-dev only; absent everywhere else) ---
+      if [[ -n "$host_home" ]]; then
+        printf '%s\n' "${host_home%/}" | write_file /etc/sbox/host-home 0644
+        systemctl restart sbox-mirror-mounts.service || log "host-home mirror helper failed"
+      else
+        rm -f /etc/sbox/host-home
       fi
 
   - mode: user
@@ -619,6 +1966,8 @@ provision:
       export npm_config_store_dir="$HOME/.local/share/pnpm/store"
       export npm_config_package_import_method=copy
       export PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:$HOME/go/bin:$HOME/.cargo/bin:$PATH"
+      export DOCKER_HOST="unix:///run/user/$(id -u)/docker.sock"
+      export TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE="/run/user/$(id -u)/docker.sock"
       unset VSCODE_GIT_ASKPASS_NODE VSCODE_GIT_ASKPASS_MAIN VSCODE_GIT_ASKPASS_EXTRA_ARGS GIT_ASKPASS'
 
       touch "$HOME/.bashrc" "$HOME/.profile"
@@ -631,6 +1980,48 @@ provision:
       if ! grep -q 'AGENT_SANDBOX_ENV' "$HOME/.profile"; then
         printf '\n%s\n' "$env_block" >> "$HOME/.profile"
       fi
+
+      # Rootless Docker for the guest user (no `docker` group, no root daemon). The daemon runs
+      # as a systemd user service (linger is enabled in system provisioning) behind slirp4netns,
+      # so container egress leaves as this user and passes the guest nftables guard.
+      export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+      for _ in $(seq 1 30); do
+        [[ -S "$XDG_RUNTIME_DIR/bus" ]] && break
+        sleep 1
+      done
+      mkdir -p "$HOME/.config/docker" "$HOME/.config/systemd/user/docker.service.d"
+      if [[ ! -f "$HOME/.config/docker/daemon.json" ]]; then
+        cat <<'EOF' > "$HOME/.config/docker/daemon.json"
+      {
+        "log-driver": "json-file",
+        "log-opts": {
+          "max-size": "10m",
+          "max-file": "3"
+        },
+        "default-ulimits": {
+          "nofile": {
+            "Name": "nofile",
+            "Hard": 65536,
+            "Soft": 65536
+          }
+        }
+      }
+      EOF
+      fi
+      cat <<'EOF' > "$HOME/.config/systemd/user/docker.service.d/sbox.conf"
+      [Service]
+      Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_NET=slirp4netns
+      Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_PORT_DRIVER=builtin
+      Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_DISABLE_HOST_LOOPBACK=true
+      EOF
+      if [[ ! -f "$HOME/.config/systemd/user/docker.service" ]]; then
+        # --force: /run/docker.sock is a link to this user's socket, which the tool mistakes for rootful Docker.
+        dockerd-rootless-setuptool.sh install --force
+      fi
+      systemctl --user daemon-reload
+      systemctl --user enable docker.service
+      systemctl --user start docker.service || echo "WARNING: rootless Docker did not start; see 'systemctl --user status docker'" >&2
+      docker context use rootless >/dev/null 2>&1 || true
 
       # Configure streamlined in-VM agent permission defaults (the Lima VM is the primary isolation
       # boundary): Claude Code uses classifier-gated `auto` mode, Codex uses `auto_review` with

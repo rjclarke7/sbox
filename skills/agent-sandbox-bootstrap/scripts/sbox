@@ -36,6 +36,12 @@ MIN_LIMA_VERSION = "2.3.0"
 ALLOWED_AGENTS = ("claude", "codex", "agy")
 BASE_NAMES = ("sbox-base", "sbox-base-clean", "sbox-base-new", "sbox-base-next", "sbox-base-stage", "sbox-base-clean-stage")
 DEV_INSTANCE = "sbox-dev"
+# Guest sudo model sealed into bases and copied to instance meta. "approve-v1": guest sudo goes
+# through the sbox approval plugin and every escalation is signed by the Mac's approval key.
+SUDO_MODEL = "approve-v1"
+SEAL_VERSION = 3
+APPROVAL_PUBKEY_RE = re.compile(r"\Assh-ed25519 [A-Za-z0-9+/=]+\Z")
+GUEST_STATUS_CMD = ("socat", "-t", "10", "-u", "UNIX-CONNECT:/run/sbox-status.sock", "STDOUT")
 ALLOWED_LOCK_NAMES = frozenset({"sbox-dev", "base", "broker"})
 DESKTOP_AUTH_PATHS = (
     ".gemini/jetski-standalone-oauth-token-unified",
@@ -136,6 +142,62 @@ def get_state_root() -> str:
 
 def get_lima_home() -> str:
     return os.environ.get("LIMA_HOME") or os.path.expanduser("~/.lima")
+
+
+def approval_key_path() -> str:
+    """Private key the Mac signs guest sudo decisions with (never mounted, never sent to a guest)."""
+    return os.path.join(get_state_root(), "approval", "host_ed25519")
+
+
+def ensure_approval_key() -> str:
+    """Create ${STATE_ROOT}/approval/host_ed25519 (0600 in a 0700 dir) if missing; return the public key."""
+    state_root = get_state_root()
+    key_dir = os.path.dirname(approval_key_path())
+    key = approval_key_path()
+    for d in (state_root, key_dir):
+        if os.path.islink(d):
+            die(f"Refusing symlinked approval key directory: {d}")
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        st = os.lstat(d)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            die(f"Unsafe approval key directory ownership or type: {d}")
+        os.chmod(d, 0o700)
+    if not os.path.lexists(key):
+        if not shutil.which("ssh-keygen"):
+            die("ssh-keygen not found; it is needed to create the sudo approval key.")
+        r = subprocess.run(
+            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "sbox-approval", "-f", key],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+        )
+        if r.returncode != 0:
+            die(f"Could not create the sudo approval key: {(r.stderr or r.stdout).strip()}")
+    for path in (key, key + ".pub"):
+        if not is_owned_regular_file(path):
+            die(f"Missing or unsafe sudo approval key file: {path}")
+    os.chmod(key, 0o600)
+    return read_approval_pubkey()
+
+
+def read_approval_pubkey() -> str:
+    pub_path = approval_key_path() + ".pub"
+    if not is_owned_regular_file(pub_path):
+        return ""
+    with open(pub_path, "r", encoding="ascii", errors="replace") as fh:
+        parts = fh.read(4096).split()
+    pub = " ".join(parts[:2])
+    return pub if APPROVAL_PUBKEY_RE.match(pub) else ""
+
+
+def ssh_pubkey_fingerprint(pub: str) -> str:
+    """OpenSSH-style SHA256 fingerprint of "ssh-ed25519 <base64>"; "" when malformed."""
+    parts = pub.split()
+    if len(parts) < 2:
+        return ""
+    try:
+        blob = base64.b64decode(parts[1], validate=True)
+    except (ValueError, TypeError):
+        return ""
+    return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode("ascii").rstrip("=")
 
 
 def usage() -> None:
@@ -422,6 +484,10 @@ def _sensitive_reason(path_real: str, home_real: str) -> Optional[str]:
             return f"Refusing to mount sensitive hidden dotfile/dotdir under HOME: {path_real}"
         if top_low in ("go", "bin", "workspaces"):
             return f"Refusing to mount sensitive HOME directory '{top_low}': {path_real}"
+    # ${STATE_ROOT} holds the sudo approval key: never mount it, anything inside it, or any parent of it.
+    sr_low = os.path.realpath(get_state_root()).lower()
+    if sr_low not in ("", "/") and (_matches_prefix(ws_low, sr_low) or sr_low.startswith(ws_low.rstrip("/") + "/")):
+        return f"Refusing to mount sbox state (holds the sudo approval key) or a folder containing it: {path_real}"
     return None
 
 
@@ -1378,26 +1444,38 @@ def validate_dev_vm_prestart(cfg: Dict[str, object]) -> None:
         )
 
 
+def _instance_uses_param(instance: str, name: str) -> bool:
+    """True when the instance's lima.yaml declares and uses PARAM_<name> (Lima rejects unused params)."""
+    lima_inst_yaml = os.path.join(get_lima_home(), instance, "lima.yaml")
+    if not is_owned_regular_file(lima_inst_yaml):
+        return False
+    with open(lima_inst_yaml, "r", encoding="utf-8", errors="surrogateescape") as f:
+        return f"PARAM_{name}" in f.read()
+
+
 def _apply_lima_mounts(instance: str, mounts: Sequence[str]) -> None:
     payload = [{"location": m, "writable": True} for m in mounts]
     expr = f".mounts = {json.dumps(payload)}"
-    _run_checked(["limactl", "edit", "--tty=false", instance, "--set", expr], capture=True)
+    cmd = ["limactl", "edit", "--tty=false", instance, "--set", expr]
+    if instance == DEV_INSTANCE and _instance_uses_param(instance, "SBOX_HOST_HOME"):
+        # The guest writes /etc/sbox/host-home from this param at boot (no guest sudo from the host).
+        cmd.extend(["--param", f"SBOX_HOST_HOME={canonicalize_dir(os.path.expanduser('~'))}"])
+    _run_checked(cmd, capture=True)
 
 
 def _ensure_dev_guest_mirrors(instance: str, home_real: str) -> None:
-    script = (
-        'want="$1"\n'
-        'cur="$(cat /etc/sbox/host-home 2>/dev/null || true)"\n'
-        'if [ "$cur" != "$want" ]; then\n'
-        '  sudo mkdir -p /etc/sbox\n'
-        '  printf "%s\\n" "$want" | sudo tee /etc/sbox/host-home >/dev/null\n'
-        'fi\n'
-        'sudo /usr/bin/python3 /usr/local/sbin/sbox-apply-mounts.py\n'
+    """Check that the guest mirrors this host HOME. Provisioning sets it up from SBOX_HOST_HOME at boot."""
+    r = subprocess.run(
+        ["limactl", "shell", "--tty=false", instance, "--", "cat", "/etc/sbox/host-home"],
+        capture_output=True,
+        text=True,
     )
-    _run_checked(
-        ["limactl", "shell", "--tty=false", instance, "--", "bash", "-euo", "pipefail", "-c", script, "_", home_real],
-        capture=True,
-    )
+    have = r.stdout.strip().rstrip("/") if r.returncode == 0 else ""
+    if have != home_real.rstrip("/"):
+        raise StepFailedError(
+            f"'{instance}' does not mirror host folders for {home_real} (guest has {have or 'none'}). "
+            "This VM predates guest sudo approval or was created for another HOME; run 'sbox update', then 'sbox refresh'."
+        )
 
 
 def _get_guest_home(instance: str) -> str:
@@ -1655,6 +1733,8 @@ def write_instance_meta(inst: str, workspace: str, mode: str, base_seal_file: st
                 meta["base_sealed_at"] = str(sdata["sealed_at"])
             if sdata.get("image_id"):
                 meta["base_image_id"] = str(sdata["image_id"])
+            if sdata.get("sudo_model"):
+                meta["sudo_model"] = str(sdata["sudo_model"])
             if mode == "vm-dev" and sdata.get("auth_id"):
                 meta["base_auth_id"] = str(sdata["auth_id"])
     meta_path = os.path.join(get_state_root(), "instances", f"{inst}.meta")
@@ -1744,8 +1824,9 @@ def write_seal(
 ) -> None:
     sealed_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     payload: Dict[str, object] = {
-        "version": 2,
+        "version": SEAL_VERSION,
         "sbox_version": SBOX_VERSION,
+        "sudo_model": SUDO_MODEL,
         "instance": instance,
         "agents": agents_clean.split(","),
         "agent_versions": agent_versions,
@@ -1770,6 +1851,11 @@ def check_base_seal(seal_file: str, base_name: str, lima_yaml: Path, contract_md
         return
     if not isinstance(data, dict):
         die(f"Seal file {seal_file} is malformed; run 'sbox update' to rebuild '{base_name}'.")
+    if data.get("sudo_model") != SUDO_MODEL:
+        die(
+            f"Base VM '{base_name}' was built before guest sudo approval (its agents would have unrestricted root). "
+            "Run 'sbox update' to rebuild it, then 'sbox refresh' for existing sandboxes."
+        )
 
     base_lima_yaml = os.path.join(get_lima_home(), base_name, "lima.yaml")
     if os.path.isfile(base_lima_yaml):
@@ -1935,6 +2021,49 @@ def _unescape_findmnt(s: str) -> str:
     )
 
 
+def read_guest_status(instance: str) -> Dict[str, object]:
+    """Read the guest's fixed, read-only status report (/run/sbox-status.sock). No guest sudo."""
+    try:
+        r = subprocess.run(
+            ["limactl", "shell", "--tty=false", instance, "--", *GUEST_STATUS_CMD],
+            capture_output=True, text=True, timeout=60,
+        )
+    except subprocess.TimeoutExpired:
+        raise StepFailedError(f"Timed out reading the guest status socket in '{instance}'")
+    lines = r.stdout.splitlines()
+    if r.returncode != 0 or not lines or lines[0].strip() != "sbox-status v1":
+        raise StepFailedError(
+            f"Guest status socket unavailable in '{instance}': this VM predates guest sudo approval "
+            "(or provisioning failed). Run 'sbox update', then 'sbox refresh'.",
+            (r.stderr or r.stdout or "").strip(),
+        )
+    kv: Dict[str, str] = {}
+    sections: Dict[str, List[str]] = {}
+    current = ""
+    for ln in lines[1:]:
+        if ln.startswith("--- "):
+            current = ln[4:].strip()
+            sections.setdefault(current, [])
+            continue
+        if current:
+            sections[current].append(ln)
+        else:
+            k, sep, v = ln.partition("=")
+            if sep:
+                kv[k.strip()] = v.strip()
+    sshd_vals: Dict[str, str] = {}
+    for sln in sections.get("sshd", []):
+        k, sep, v = sln.strip().partition(" ")
+        if sep:
+            sshd_vals[k.lower()] = v.strip().lower()
+    return {"kv": kv, "nft": "\n".join(sections.get("nft", [])), "sshd": sshd_vals}
+
+
+def _nft_counter(nft_text: str, name: str) -> int:
+    m = re.search(r"counter\s+" + re.escape(name) + r"\s*\{[^}]*packets\s+(\d+)", nft_text, re.DOTALL)
+    return int(m.group(1)) if m else -1
+
+
 def verify_instance(
     instance: str,
     *,
@@ -1942,6 +2071,7 @@ def verify_instance(
     expected_mount_paths: Optional[Sequence[str]] = None,
     strict: bool = False,
     quiet: bool = False,
+    expect_sudo_mode: Optional[str] = None,
 ) -> None:
     validate_name(instance)
     if not shutil.which("limactl"):
@@ -1998,6 +2128,35 @@ def verify_instance(
     if r_ssh.returncode != 0:
         fail((r_ssh.stderr or r_ssh.stdout or "SSH agent forwarding check failed").strip())
     emit("PASS: SSH agent forwarding disabled")
+
+    # 1b. Guest sudo approval model, from the read-only status socket
+    try:
+        guest_status = read_guest_status(instance)
+    except StepFailedError as exc:
+        fail(exc.message)
+    gkv: Dict[str, str] = guest_status["kv"]  # type: ignore[assignment]
+    if gkv.get("plugin_loaded") != "yes" or gkv.get("failsafe") != "no":
+        fail(
+            f"Guest sudo approval plugin not active (plugin_loaded={gkv.get('plugin_loaded')}, "
+            f"failsafe={gkv.get('failsafe')}); run 'sbox update', then 'sbox refresh'"
+        )
+    if gkv.get("approvald") != "active":
+        fail(f"Guest sbox-approvald is {gkv.get('approvald')!r}, expected 'active'")
+    want_mode = expect_sudo_mode
+    if want_mode is None and instance == DEV_INSTANCE and not strict:
+        want_mode = "approve"
+    if want_mode is not None and gkv.get("sudo_mode") != want_mode:
+        fail(f"Guest sudo mode is {gkv.get('sudo_mode')!r}, expected {want_mode!r}")
+    if want_mode == "approve":
+        want_fp = ssh_pubkey_fingerprint(read_approval_pubkey())
+        if not want_fp:
+            fail(f"Host sudo approval key missing: {approval_key_path()}.pub")
+        if gkv.get("signer_fingerprint") != want_fp:
+            fail(
+                f"Guest approval signer {gkv.get('signer_fingerprint')!r} does not match this Mac's key {want_fp!r}; "
+                "run 'sbox refresh'"
+            )
+    emit(f"PASS: Guest sudo goes through the approval plugin (mode {gkv.get('sudo_mode')})")
 
     # 2. Verify /tmp/lima and host HOME are NOT mounted, unescape findmnt \x20 paths, check mount count/target/RO
     r_mnt = subprocess.run(
@@ -2065,19 +2224,8 @@ def verify_instance(
             if len(host_only) != expected_mounts:
                 fail(f"Expected {expected_mounts} host virtiofs mount(s), found {len(host_only)}: {host_only}")
 
-        # Verify hardened guest sshd -T settings
-        r_sshd = subprocess.run(
-            ["limactl", "shell", "--tty=false", instance, "--", "sudo", "/usr/sbin/sshd", "-T"],
-            capture_output=True,
-            text=True,
-        )
-        if r_sshd.returncode != 0:
-            fail(f"Failed to query guest sshd -T inside '{instance}': {(r_sshd.stderr or r_sshd.stdout or '').strip()}")
-        sshd_vals: Dict[str, str] = {}
-        for sln in r_sshd.stdout.splitlines():
-            k, sep, v = sln.strip().partition(" ")
-            if sep:
-                sshd_vals[k.lower()] = v.strip().lower()
+        # Verify hardened guest sshd -T settings (read from the root-owned status socket)
+        sshd_vals = guest_status["sshd"]  # type: ignore[index]
         want_sshd = {
             "allowtcpforwarding": "local",
             "allowstreamlocalforwarding": "no",
@@ -2086,8 +2234,8 @@ def verify_instance(
             "permittunnel": "no",
         }
         for wk, wv in want_sshd.items():
-            if sshd_vals.get(wk) != wv:
-                fail(f"Guest sshd -T '{wk}' is {sshd_vals.get(wk)!r}, expected {wv!r}")
+            if sshd_vals.get(wk) != wv:  # type: ignore[union-attr]
+                fail(f"Guest sshd -T '{wk}' is {sshd_vals.get(wk)!r}, expected {wv!r}")  # type: ignore[union-attr]
         emit("PASS: Guest sshd hardened (AllowTcpForwarding local; forwarding/X11/tunnel disabled)")
     else:
         if expected_mounts is not None and len(targets) != expected_mounts:
@@ -2148,49 +2296,44 @@ def verify_instance(
         fail(f"Host 127.0.0.1 listener unexpectedly received connection from VM: {'; '.join(hits)}")
     emit(f"PASS: Host loopback unreachable (0 hits on ephemeral 127.0.0.1:{host_port})")
 
-    # 4. nftables agent_sandbox table, egress_guard binding, and drop counter increment
-    nft_script = r'''
-nft_before="$(sudo nft list table inet agent_sandbox)"
-grep -Fq "blocked_lan_ipv4" <<< "$nft_before"
-grep -Fq "blocked_cgnat_ipv4" <<< "$nft_before"
-grep -Fq "blocked_link_local_ipv4" <<< "$nft_before"
-grep -Fq "jump egress_guard" <<< "$nft_before"
-before_pkts="$(python3 -c '
-import re, sys
-m = re.search(r"counter\s+blocked_lan_ipv4\s*\{[^}]*packets\s+(\d+)", sys.stdin.read(), re.DOTALL)
-print(m.group(1) if m else -1)
-' <<< "$nft_before")"
-[[ "$before_pkts" -ge 0 ]] || { echo "Unable to read blocked_lan_ipv4 counter" >&2; exit 1; }
-curl -sS --max-time 1 "http://10.255.255.1:80" >/dev/null 2>&1 || true
-nft_after="$(sudo nft list table inet agent_sandbox)"
-after_pkts="$(python3 -c '
-import re, sys
-m = re.search(r"counter\s+blocked_lan_ipv4\s*\{[^}]*packets\s+(\d+)", sys.stdin.read(), re.DOTALL)
-print(m.group(1) if m else -1)
-' <<< "$nft_after")"
-if [[ "$after_pkts" -le "$before_pkts" ]]; then
-  echo "blocked_lan_ipv4 counter did not increment (before=$before_pkts after=$after_pkts)" >&2
-  exit 1
-fi
-'''
-    r_nft = subprocess.run(
-        ["limactl", "shell", "--tty=false", instance, "--", "bash", "-euo", "pipefail", "-c", nft_script],
+    # 4. nftables agent_sandbox table, egress_guard binding, and drop counter increment (status socket, no sudo)
+    nft_before = str(guest_status["nft"])
+    for marker in ("blocked_lan_ipv4", "blocked_cgnat_ipv4", "blocked_link_local_ipv4", "jump egress_guard"):
+        if marker not in nft_before:
+            fail(f"Guest nftables table inet agent_sandbox is missing '{marker}'")
+    before_pkts = _nft_counter(nft_before, "blocked_lan_ipv4")
+    if before_pkts < 0:
+        fail("Unable to read blocked_lan_ipv4 counter")
+    subprocess.run(
+        ["limactl", "shell", "--tty=false", instance, "--", "bash", "-c",
+         'curl -sS --max-time 1 "http://10.255.255.1:80" >/dev/null 2>&1 || true'],
         capture_output=True,
         text=True,
     )
-    if r_nft.returncode != 0:
-        fail((r_nft.stderr or r_nft.stdout or "nftables egress guard check failed").strip())
+    try:
+        after_pkts = _nft_counter(str(read_guest_status(instance)["nft"]), "blocked_lan_ipv4")
+    except StepFailedError as exc:
+        fail(exc.message)
+    if after_pkts <= before_pkts:
+        fail(f"blocked_lan_ipv4 counter did not increment (before={before_pkts} after={after_pkts})")
     emit("PASS: Uplink nftables egress guard active (verified drop counter increment)")
 
-    # 5. Docker daemon
-    r_docker = subprocess.run(
-        ["limactl", "shell", "--tty=false", instance, "--", "docker", "info"],
-        capture_output=True,
-        text=True,
-    )
+    # 5. Rootless Docker daemon (a user service that may still be starting just after boot)
+    deadline = time.monotonic() + 30
+    while True:
+        r_docker = subprocess.run(
+            ["limactl", "shell", "--tty=false", instance, "--", "docker", "info"],
+            capture_output=True,
+            text=True,
+        )
+        if r_docker.returncode == 0 or time.monotonic() >= deadline:
+            break
+        time.sleep(2)
     if r_docker.returncode != 0:
         fail((r_docker.stderr or r_docker.stdout or "Docker daemon unresponsive").strip())
-    emit("PASS: Private Docker daemon responsive")
+    if "rootless" not in r_docker.stdout.lower():
+        fail("Guest Docker daemon is not rootless")
+    emit("PASS: Private rootless Docker daemon responsive")
 
     # 6. BROWSER=echo and read-only Escalation Contract
     contract_script = r'''
@@ -2317,8 +2460,9 @@ with open(base_file, "w", encoding="utf-8") as f:
 STRICT_STAGE_GUEST_SH = (
     'src="$1"\n'
     'dst="/workspace-rw/$2"\n'
-    'sudo mkdir -p /workspace-rw\n'
-    'sudo chown "$(id -u):$(id -g)" /workspace-rw\n'
+    '# Provisioning pre-creates /workspace-rw owned by the guest user, so staging needs no sudo.\n'
+    '[[ -d /workspace-rw && ! -L /workspace-rw && -w /workspace-rw ]] || '
+    '{ echo "/workspace-rw is missing or not writable; run \'sbox update\' and recreate this sandbox" >&2; exit 1; }\n'
     'if [[ -e "$dst" ]]; then chmod -R u+rwX "$dst" 2>/dev/null || true; rm -rf "$dst"; fi\n'
     'cp -a "$src" "$dst"\n'
     'chmod -R u+rwX "$dst"\n'
@@ -2347,6 +2491,39 @@ def stage_strict_workspaces(instance: str, workspaces: Sequence[str], *, quiet: 
             ["limactl", "shell", "--tty=false", instance, "--", "bash", "-euo", "pipefail", "-c", STRICT_STAGE_GUEST_SH, "_", ws, base_name],
             capture=quiet,
         )
+
+
+def guest_param_args(kind: str) -> List[str]:
+    """`limactl clone --param` flags for a new guest. kind: "dev" (sbox-dev), "project" (vm-dev
+    project VM) or "strict". Only public values: cidata is readable inside the guest."""
+    args = ["--param", f"SBOX_VM_ID={uuid.uuid4().hex}"]
+    if kind == "strict":
+        args += ["--param", "SBOX_SUDO_MODE=open"]
+    else:
+        args += ["--param", "SBOX_SUDO_MODE=approve", "--param", f"SBOX_APPROVAL_PUBKEY={ensure_approval_key()}"]
+    if kind == "dev":
+        args += ["--param", f"SBOX_HOST_HOME={canonicalize_dir(os.path.expanduser('~'))}"]
+    timeout_override = os.environ.get("SBOX_SUDO_TIMEOUT", "")
+    if timeout_override:
+        if not re.fullmatch(r"[0-9]{1,3}", timeout_override) or not 5 <= int(timeout_override) <= 600:
+            die(f"SBOX_SUDO_TIMEOUT must be a whole number of seconds from 5 to 600, got: {timeout_override}")
+        args += ["--param", f"SBOX_SUDO_TIMEOUT={int(timeout_override)}"]
+    return args
+
+
+def warn_if_old_sudo_model(instance: str, meta: Dict[str, object]) -> None:
+    """Loud, every-launch warning for a VM built before guest sudo approval (unrestricted guest root)."""
+    if meta.get("sudo_model") == SUDO_MODEL:
+        return
+    refresh = "sbox --strict refresh" if instance.endswith("-s") else "sbox refresh"
+    sys.stderr.write(
+        "\n"
+        f"  !! WARNING: '{instance}' was built before sbox asked your Mac to approve guest sudo.\n"
+        "  !! Agents in it have passwordless root and Docker group access, so they can switch off\n"
+        "  !! the guest firewall that blocks your local network.\n"
+        f"  !! Fix: run 'sbox update', then '{refresh}' (Docker images and volumes in the VM are not kept).\n"
+        "\n"
+    )
 
 
 def ensure_project_vm(mode: str, project_root: str) -> str:
@@ -2380,6 +2557,7 @@ def ensure_project_vm(mode: str, project_root: str) -> str:
 
         stale_image = is_meta_image_stale(meta_data, seal_file)
         stale_auth = (mode == "vm-dev") and is_meta_auth_stale(meta_data, seal_file)
+        warn_if_old_sudo_model(instance, meta_data)
 
         if is_ui_tty():
             sys.stderr.write(f"\n  Arming isolated sandbox ({instance} · {mode})\n")
@@ -2471,7 +2649,8 @@ def ensure_project_vm(mode: str, project_root: str) -> str:
         run_step(
             "Cloning & booting VM",
             lambda: _run_checked(
-                ["limactl", "clone", "--tty=false", "--mount-only", mount_spec, "--start", base_vm, instance],
+                ["limactl", "clone", "--tty=false", "--mount-only", mount_spec,
+                 *guest_param_args("strict" if mode == "strict" else "project"), "--start", base_vm, instance],
                 capture=True,
             ),
         )
@@ -2484,6 +2663,7 @@ def ensure_project_vm(mode: str, project_root: str) -> str:
                 expected_mount_paths=[project_root],
                 strict=(mode == "strict"),
                 quiet=True,
+                expect_sudo_mode=("open" if mode == "strict" else "approve"),
             ),
         )
         if mode == "strict":
@@ -2592,6 +2772,7 @@ def _ensure_dev_vm_locked(cfg: Optional[Dict[str, object]] = None) -> str:
             validate_dev_vm_prestart(cfg)
             stale_image = is_meta_image_stale(meta_data, seal_file)
             stale_auth = is_meta_auth_stale(meta_data, seal_file)
+            warn_if_old_sudo_model(DEV_INSTANCE, meta_data)
 
             if is_ui_tty():
                 sys.stderr.write(f"\n  Arming shared sandbox ({DEV_INSTANCE} · vm-dev)\n")
@@ -2690,6 +2871,7 @@ def _ensure_dev_vm_locked(cfg: Optional[Dict[str, object]] = None) -> str:
                 "--memory", str(cfg["vm_memory_gib"]),
                 "--disk", str(cfg["vm_disk_gib"]),
                 *mount_args,
+                *guest_param_args("dev"),
                 "--start",
                 "sbox-base",
                 DEV_INSTANCE,
@@ -3432,14 +3614,18 @@ def cmd_status(args: List[str]) -> None:
     seal_file = os.path.join(state_root, "sbox-base.seal")
     dev_meta_path = os.path.join(state_root, "instances", f"{DEV_INSTANCE}.meta")
     stale_image = False
+    dev_sudo_model = ""
     if is_owned_regular_file(dev_meta_path):
         try:
             with open(dev_meta_path, "r", encoding="utf-8") as mf:
                 mdata = json.load(mf)
             if isinstance(mdata, dict):
                 stale_image = is_meta_image_stale(mdata, seal_file)
+                dev_sudo_model = str(mdata.get("sudo_model") or "")
         except Exception:
             stale_image = False
+    # An existing sbox-dev without guest sudo approval gives agents unrestricted guest root.
+    sudo_model_ok = vm_status == "NotCreated" or dev_sudo_model == SUDO_MODEL
 
     bstat = kickstart_broker_if_stale(broker_rpc("status"))
     broker_running = bstat is not None
@@ -3477,6 +3663,8 @@ def cmd_status(args: List[str]) -> None:
         "vm_name": DEV_INSTANCE,
         "vm_status": vm_status,
         "stale_image": stale_image,
+        "sudo_model": dev_sudo_model or None,
+        "sudo_model_ok": sudo_model_ok,
         "vm_cpus": int(cfg["vm_cpus"]),  # type: ignore[arg-type]
         "vm_memory_gib": int(cfg["vm_memory_gib"]),  # type: ignore[arg-type]
         "vm_disk_gib": int(cfg["vm_disk_gib"]),  # type: ignore[arg-type]
@@ -3499,6 +3687,14 @@ def cmd_status(args: List[str]) -> None:
     sys.stdout.write(f"sbox {SBOX_VERSION} — {'ON' if cfg['enabled'] else 'OFF'}\n")
     sys.stdout.write(f"  Agents:        {', '.join(enabled_agents_list)}\n")
     sys.stdout.write(f"  Shared VM:     {DEV_INSTANCE} ({vm_status}{', stale base' if stale_image else ''})\n")
+    if sudo_model_ok:
+        if vm_status != "NotCreated":
+            sys.stdout.write(f"  Guest sudo:    approved on this Mac ({SUDO_MODEL})\n")
+    else:
+        sys.stdout.write(
+            f"  FAIL: {DEV_INSTANCE} predates guest sudo approval (agents have unrestricted guest root). "
+            "Run 'sbox update', then 'sbox refresh'.\n"
+        )
     sys.stdout.write(f"  SSH Broker:    {'running' if broker_running else 'stopped'} (127.0.0.1:{cfg['broker_port']})\n")
     sys.stdout.write(f"  Sessions:      {active_ssh} SSH, {active_cli} CLI\n")
     sys.stdout.write(f"  Idle timeout:  {cfg['idle_timeout_minutes']} min\n")
@@ -3706,6 +3902,8 @@ def cmd_config(args: List[str]) -> int:
             if mounts_changed:
                 payload = [{"location": m, "writable": True} for m in updated["mounts"]]  # type: ignore[attr-defined]
                 edit_cmd.extend(["--set", f".mounts = {json.dumps(payload)}"])
+                if _instance_uses_param(DEV_INSTANCE, "SBOX_HOST_HOME"):
+                    edit_cmd.extend(["--param", f"SBOX_HOST_HOME={canonicalize_dir(os.path.expanduser('~'))}"])
             _run_checked(edit_cmd, capture=True)
             save_config(updated)
             if was_running or restart_opt == "yes":
@@ -4818,13 +5016,15 @@ def _ensure_vm_running(inst: str) -> None:
 AGENT_SIGNIN_PROBE_PY = (
     "import json, subprocess, sys\n"
     "signed = []\n"
+    "import os\n"
+    "bindir = os.path.join(os.path.expanduser('~'), '.local', 'bin')\n"
     "for agent in sys.argv[1].split(','):\n"
     "    if agent == 'claude':\n"
-    "        argv = ['/usr/local/bin/claude', 'auth', 'status', '--json']\n"
+    "        argv = [os.path.join(bindir, 'claude'), 'auth', 'status', '--json']\n"
     "    elif agent == 'codex':\n"
-    "        argv = ['/usr/local/bin/codex', 'login', 'status']\n"
+    "        argv = [os.path.join(bindir, 'codex'), 'login', 'status']\n"
     "    elif agent == 'agy':\n"
-    "        argv = ['/usr/local/bin/agy', 'login', '--status']\n"
+    "        argv = [os.path.join(bindir, 'agy'), 'login', '--status']\n"
     "    else:\n"
     "        continue\n"
     "    try:\n"
@@ -5005,10 +5205,12 @@ def cmd_update(args: List[str]) -> Set[str]:
                 'if [[ -z "$bin_path" ]] || [[ ! -x "$bin_path" ]]; then\n'
                 '  echo "ERROR: Agent binary \'$tool\' not found or not executable after install" >&2; exit 1\n'
                 'fi\n'
-                'if [[ "$bin_path" != "/usr/local/bin/$tool" ]]; then\n'
-                '  sudo ln -sf "$bin_path" "/usr/local/bin/$tool"\n'
+                '# Agents live in ~/.local/bin (first on PATH); no guest sudo is needed or available here.\n'
+                'mkdir -p "$HOME/.local/bin"\n'
+                'if [[ "$bin_path" != "$HOME/.local/bin/$tool" ]]; then\n'
+                '  ln -sf "$bin_path" "$HOME/.local/bin/$tool"\n'
                 'fi\n'
-                'test -x "/usr/local/bin/$tool"\n'
+                'test -x "$HOME/.local/bin/$tool"\n'
             )
             for agent in agents_clean.split(","):
                 cmd_str = install_cmds.get(agent)
@@ -5034,11 +5236,11 @@ def cmd_update(args: List[str]) -> Set[str]:
                 run_step(f"Installing {agent}", _install)
 
             ver_py = (
-                "import json, subprocess, sys\n"
+                "import json, os, subprocess, sys\n"
                 "out = {}\n"
                 "for tool in sys.argv[1].split(','):\n"
                 "    try:\n"
-                "        r = subprocess.run([f'/usr/local/bin/{tool}', '--version'], capture_output=True, text=True, timeout=5)\n"
+                "        r = subprocess.run([os.path.expanduser(f'~/.local/bin/{tool}'), '--version'], capture_output=True, text=True, timeout=5)\n"
                 "        ver = (r.stdout or r.stderr or '').strip().splitlines()\n"
                 "        out[tool] = ver[0] if ver else 'unknown'\n"
                 "    except Exception:\n"
@@ -5068,10 +5270,9 @@ def cmd_update(args: List[str]) -> Set[str]:
                 )
                 prep_script = (
                     '[[ -f /etc/agent-sandbox-provisioned ]] || { echo "ERROR: Missing /etc/agent-sandbox-provisioned sentinel in sbox-base-new" >&2; exit 1; }\n'
-                    'sudo apt-get clean\n'
-                    'sudo rm -rf /var/lib/apt/lists/*\n'
-                    'sudo systemctl stop docker || true\n'
-                    'sudo rm -f /var/lib/docker/engine-id /etc/docker/key.json\n'
+                    '# apt indexes are cleaned by first-boot provisioning; Docker is rootless (user-level state).\n'
+                    'systemctl --user stop docker.service >/dev/null 2>&1 || true\n'
+                    'rm -f "$HOME/.local/share/docker/engine-id" "$HOME/.config/docker/key.json"\n'
                 )
                 _run_checked(["limactl", "shell", "--tty=false", "sbox-base-new", "--", "bash", "-euo", "pipefail", "-c", prep_script], capture=True)
                 _run_checked(["limactl", "stop", "sbox-base-new"], capture=True)
@@ -6793,7 +6994,10 @@ def cmd_refresh(args: List[str], mode_flag: str) -> None:
                 die("Refusing non-interactive refresh without -y/--yes.")
             sys.stderr.write(
                 f"Refreshing '{DEV_INSTANCE}' from 'sbox-base' will keep host workspace files intact, "
-                "but reset in-VM Docker volumes/images, mise caches, and VM-local state.\n"
+                "but reset mise caches and VM-local state.\n"
+                "Docker images, containers and volumes inside the VM are NOT kept. To keep an image, first run\n"
+                "  sbox exec docker save -o <mounted folder>/image.tar <image>\n"
+                "and afterwards 'sbox exec docker load -i <mounted folder>/image.tar'.\n"
                 f"Rebuild '{DEV_INSTANCE}' now? [y/N]: "
             )
             sys.stderr.flush()
@@ -7726,6 +7930,7 @@ if __name__ == "__main__":
 '''
 
 _BOOTSTRAP_SHARED_FUNCS = (
+    get_state_root,
     canonicalize_dir,
     validate_name,
     guard_not_base,

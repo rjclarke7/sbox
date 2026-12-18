@@ -19,6 +19,8 @@ TEST_SBOX_HOOK="$SCRIPT_DIR/test-sbox-and-hook.sh"
 TEST_SBOX_LIVE="$REPO_ROOT/evals/layer1-boundary/test-sbox-live.sh"
 TEST_SECURITY="$REPO_ROOT/evals/layer1-boundary/test-security.sh"
 TEST_CAPABILITIES="$REPO_ROOT/evals/layer1-boundary/test-capabilities.sh"
+TEST_SUDO_APPROVAL="$REPO_ROOT/evals/layer1-boundary/test-sudo-approval.sh"
+APPROVALD_CORE_TEST="$SCRIPT_DIR/approvald_core_test.py"
 LIMA_YAML="$SKILL_DIR/assets/lima-dev.yaml"
 SKILL_MD="$SKILL_DIR/SKILL.md"
 SBOX_SWIFT="$SKILL_DIR/menubar/SboxMenu.swift"
@@ -109,7 +111,7 @@ else
   echo "  [SKIP] macOS swiftc/plutil checks skipped on non-macOS"
 fi
 
-for f in "$RUN_EVALS" "$TEST_BOOTSTRAP_STATIC" "$TEST_SBOX_HOOK" "$TEST_SBOX_LIVE" "$TEST_SECURITY" "$TEST_CAPABILITIES" "$BASH_COMP"; do
+for f in "$RUN_EVALS" "$TEST_BOOTSTRAP_STATIC" "$TEST_SBOX_HOOK" "$TEST_SBOX_LIVE" "$TEST_SECURITY" "$TEST_CAPABILITIES" "$TEST_SUDO_APPROVAL" "$BASH_COMP"; do
   if bash -n "$f"; then
     pass "bash -n $(basename "$f")"
   else
@@ -133,7 +135,7 @@ done
 
 # 2. Optional shellcheck
 if command -v shellcheck >/dev/null 2>&1; then
-  if shellcheck -S warning "$RUN_EVALS" "$TEST_BOOTSTRAP_STATIC" "$TEST_SBOX_HOOK" "$TEST_SBOX_LIVE" "$TEST_SECURITY" "$TEST_CAPABILITIES" && \
+  if shellcheck -S warning "$RUN_EVALS" "$TEST_BOOTSTRAP_STATIC" "$TEST_SBOX_HOOK" "$TEST_SBOX_LIVE" "$TEST_SECURITY" "$TEST_CAPABILITIES" "$TEST_SUDO_APPROVAL" && \
      shellcheck -s bash -S warning "$BASH_COMP" && \
      shellcheck -s sh -S warning "$SHELL_HOOK"; then
     pass "shellcheck -S warning on skill, completion, & eval scripts"
@@ -230,10 +232,8 @@ for pattern in \
   '\blsof\b' \
   '\bstrace\b' \
   '\bdnsutils\b' \
-  'Before=docker\.service' \
   'agent-sandbox-nft-apply\.sh' \
   'oifname "lo" return' \
-  'oifname "docker0" return' \
   'jump egress_guard' \
   '"defaultMode": "auto"' \
   'approvals_reviewer = "auto_review"' \
@@ -252,7 +252,7 @@ for pattern in \
   'sbox-mirror-mounts\.service' \
   'ConditionPathExists=/etc/sbox/host-home' \
   'After=lima-init\.service' \
-  'Before=ssh\.service' \
+  'Before=.*ssh\.service' \
   'sbox-apply-mounts\.py' \
   'unset VSCODE_GIT_ASKPASS_NODE' \
   '"git\.terminalAuthentication": false' \
@@ -274,6 +274,290 @@ if command -v limactl >/dev/null 2>&1; then
 else
   echo "  [SKIP] limactl not installed in current environment (optional for Layer 0)"
 fi
+
+# 4b. Guest sudo approval (stage A) and rootless Docker invariants in lima-dev.yaml
+YAML_INV_OUT="$(python3 - "$LIMA_YAML" <<'PYEOF'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+def ok(label, cond):
+    print(("ok " if cond else "BAD ") + label)
+heads = [m.start() for m in re.finditer(r"(?m)^  - mode: (system|user)\n", text)]
+modes = re.findall(r"(?m)^  - mode: (system|user)\n", text)
+ok("provision order is system (first boot), system (every boot), user", modes == ["system", "system", "user"])
+first = text[heads[0]:heads[1]] if len(heads) == 3 else ""
+perboot = text[heads[1]:heads[2]] if len(heads) == 3 else ""
+user = text[heads[2]:] if len(heads) == 3 else ""
+ok("first-boot script is behind the sentinel", "if [[ ! -f /etc/agent-sandbox-provisioned ]]; then" in first)
+ok("per-boot reassertion is outside the sentinel", "if [[ ! -f /etc/agent-sandbox-provisioned ]]" not in perboot and "set -euo pipefail" in perboot)
+param = re.search(r"(?ms)^param:\n((?:  \S.*\n)+)", text)
+keys = re.findall(r"(?m)^  (SBOX_[A-Z_]+):", param.group(1)) if param else []
+ok("params declared", keys == ["SBOX_SUDO_MODE", "SBOX_APPROVAL_PUBKEY", "SBOX_VM_ID", "SBOX_HOST_HOME", "SBOX_SUDO_TIMEOUT"])
+ok("default sudo mode is approve", re.search(r'(?m)^  SBOX_SUDO_MODE: "approve"$', text) is not None)
+for k in keys:
+    ok("param %s used in per-boot script" % k, "PARAM_%s" % k in perboot)
+checks = {
+    "mode whitelist": "open|deny|approve) ;;",
+    "pubkey regex": "^ssh-ed25519\\ [A-Za-z0-9+/=]+$",
+    "host home must be absolute": '[[ "$host_home" != /* ]]',
+    "plugin: open allows": 'if (strcmp(buf, "open") == 0)',
+    "plugin: unknown mode denies": "return 'd';",
+    "plugin: sends noninteractive flag": '"noninteractive=true"',
+    "plugin: open() never disables itself": "open() always returns 1",
+    "plugin: approvald socket": '"/run/sbox/approvald.sock"',
+    "plugin: denied message": '"sbox: denied by user"',
+    "plugin: timeout message": '"sbox: timed out waiting for approval on your Mac"',
+    "plugin: unavailable message": '"sbox: approver unavailable"',
+    "sudo.conf sudoers_policy": "Plugin sudoers_policy sudoers.so",
+    "sudo.conf sudoers_io": "Plugin sudoers_io sudoers.so",
+    "sudo.conf sudoers_audit": "Plugin sudoers_audit sudoers.so",
+    "sudo.conf sbox_approval": "Plugin sbox_approval /usr/libexec/sbox/sbox_approval.so",
+    "sudo self-test before trusting sudo.conf": "timeout 10 sudo -u root /bin/true",
+    "fail-safe denies the guest uid": "ALL=(ALL:ALL) !ALL",
+    "fail-safe unit runs before cloud-init": "Before=sysinit.target cloud-init-local.service",
+    "sudoers timestamp_timeout=0": "Defaults timestamp_timeout=0",
+    "sudoers use_pty": "Defaults use_pty",
+    "sudoers drop-in visudo-checked": 'visudo -cqf "$sudoers_tmp"',
+    "approvald NoNewPrivileges": "NoNewPrivileges=yes",
+    "approvald ProtectSystem=strict": "ProtectSystem=strict",
+    "approvald ReadWritePaths=/run/sbox": "ReadWritePaths=/run/sbox",
+    "approvald PrivateNetwork": "PrivateNetwork=yes",
+    "approvald no capabilities": "CapabilityBoundingSet=\n",
+    "approvald plugin socket 0600": "listen(PLUGIN_SOCK, 0o600)",
+    "approvald host socket 0666": "listen(HOST_SOCK, 0o666)",
+    "approvald requires peer uid 0": "if uid != 0:",
+    "approvald signature namespace": 'NAMESPACE = "sbox-sudo-decision@v1"',
+    "approvald verifies with ssh-keygen -Y verify": '["ssh-keygen", "-Y", "verify", "-f", signers, "-I", SIGNER_ID, "-n", NAMESPACE, "-s", path]',
+    "signer line": 'sbox-host namespaces="sbox-sudo-decision@v1" %s',
+    "status socket path": "ListenStream=/run/sbox-status.sock",
+    "status socket mode": "SocketMode=0666",
+    "status socket per connection": "Accept=yes",
+    "status reports plugin": "plugin_loaded=%s",
+    "status reports signer": "signer_fingerprint=%s",
+    "plugin rebuilt on source change": 'want_stamp="$(',
+    "/workspace-rw pre-created for the user": 'install -d -o "$guest_uid" -g "$guest_gid" -m 0755 /workspace-rw',
+    "host-home written from param": "write_file /etc/sbox/host-home 0644",
+    "rootless docker socket link": "L+ /run/docker.sock - - - - /run/user/%s/docker.sock",
+    "linger for rootless docker": 'loginctl enable-linger "$guest_user"',
+}
+for label, needle in checks.items():
+    ok(label, needle in perboot)
+ok("plugin: real uid 0 passes straight through", re.search(r"if \(sbox_real_uid == 0\)\n\s*return 1;", perboot) is not None)
+first_checks = {
+    "rootless extras installed": "docker-ce-rootless-extras",
+    "uidmap installed": "uidmap \\",
+    "slirp4netns installed": "slirp4netns \\",
+    "rootful Docker masked": "systemctl mask docker.service docker.socket containerd.service",
+    "subuid/subgid allocated": "/etc/subuid /etc/subgid",
+    "user@ Delegate": "Delegate=cpu cpuset io memory pids",
+    "user manager nofile": "DefaultLimitNOFILE=65536",
+    "sysctl unprivileged ports": "net.ipv4.ip_unprivileged_port_start = 0",
+    "sysctl ping group": "net.ipv4.ping_group_range = 0 2147483647",
+    "sysctl unprivileged bpf off": "kernel.unprivileged_bpf_disabled = 1",
+    "sysctl dmesg restrict": "kernel.dmesg_restrict = 1",
+    "nft unit DefaultDependencies=no": "DefaultDependencies=no",
+    "nft unit before user sessions": "Before=network-pre.target systemd-user-sessions.service ssh.service",
+    "nft unit wants network-pre": "Wants=network-pre.target",
+    "nft drops 198.18.0.0/15": "198.18.0.0/15",
+    "nft drops 192.0.0.0/24": "192.0.0.0/24",
+    "nft drops 240.0.0.0/4": "240.0.0.0/4",
+    "mirror helper O_NOFOLLOW": "os.O_NOFOLLOW",
+    "mirror helper mkdir(dir_fd)": "os.mkdir(part, 0o755, dir_fd=fd)",
+    "mirror helper binds /proc/self/fd": '"--no-canonicalize", "--bind", "--", src, f"/proc/self/fd/{fd}"',
+    "mirror unit before user sessions": "Before=systemd-user-sessions.service ssh.service multi-user.target",
+    "DOCKER_HOST in profile.d": 'export DOCKER_HOST="unix:///run/user/$(id -u)/docker.sock"',
+    "DOCKER_HOST in pam_env": "DOCKER_HOST DEFAULT=unix:///run/user/%s/docker.sock",
+    "apt clean at end of first boot": "apt-get clean\n        rm -rf /var/lib/apt/lists/*\n\n        touch /etc/agent-sandbox-provisioned",
+}
+for label, needle in first_checks.items():
+    ok(label, needle in first)
+ok("no usermod -aG docker", "usermod -aG docker" not in text)
+ok("no Docker bridge exemptions in the nft guard", re.search(r'oifname "(docker0|br-\*|veth\*)"', text) is None)
+ok("no rootful /etc/docker/daemon.json", "cat <<'EOF' > /etc/docker/daemon.json" not in text)
+for label, needle in {
+    "rootless setup tool": "dockerd-rootless-setuptool.sh install --force",
+    "rootless slirp4netns": "DOCKERD_ROOTLESS_ROOTLESSKIT_NET=slirp4netns",
+    "rootless builtin port driver": "DOCKERD_ROOTLESS_ROOTLESSKIT_PORT_DRIVER=builtin",
+    "rootless host loopback off": "DOCKERD_ROOTLESS_ROOTLESSKIT_DISABLE_HOST_LOOPBACK=true",
+    "rootless context": "docker context use rootless",
+    "testcontainers socket override": "TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE",
+}.items():
+    ok(label, needle in user)
+PYEOF
+)"
+while IFS= read -r inv_line; do
+  if [[ "$inv_line" == "ok "* ]]; then
+    pass "Sudo approval/rootless invariant: ${inv_line#ok }"
+  else
+    fail "Sudo approval/rootless invariant: ${inv_line#BAD }"
+  fi
+done <<<"$YAML_INV_OUT"
+
+# Provision scripts and the files they embed: bash -n, shellcheck, py_compile, C syntax
+EMBED_DIR="$TMP_ROOT/embedded"
+mkdir -p "$EMBED_DIR"
+if command -v ruby >/dev/null 2>&1 && \
+   ruby -ryaml -e 'y = YAML.load_file(ARGV[0]); y["provision"].each_with_index { |p, i| File.write(File.join(ARGV[1], "provision#{i}.sh"), p["script"]) }' "$LIMA_YAML" "$EMBED_DIR"; then
+  python3 - "$EMBED_DIR/provision1.sh" "$EMBED_DIR" <<'PYEOF'
+import sys
+src, out = sys.argv[1], sys.argv[2]
+text = open(src, encoding="utf-8").read()
+for marker, name in (("SBOX_C_EOF", "sbox_approval.c"), ("SBOX_APPROVALD_EOF", "sbox-approvald.py"),
+                     ("SBOX_STATUS_EOF", "sbox-status.sh"), ("SBOX_FAILSAFE_EOF", "sbox-sudo-failsafe.sh")):
+    start = text.index("<<'%s'\n" % marker) + len("<<'%s'\n" % marker)
+    end = text.index("\n%s\n" % marker, start)
+    with open(f"{out}/{name}", "w", encoding="utf-8") as fh:
+        fh.write(text[start:end] + "\n")
+PYEOF
+  for f in "$EMBED_DIR"/provision*.sh "$EMBED_DIR/sbox-status.sh" "$EMBED_DIR/sbox-sudo-failsafe.sh"; do
+    if bash -n "$f"; then pass "bash -n embedded $(basename "$f")"; else fail "bash -n embedded $(basename "$f")"; fi
+  done
+  if command -v shellcheck >/dev/null 2>&1; then
+    if shellcheck -s bash -S warning "$EMBED_DIR"/provision*.sh "$EMBED_DIR/sbox-status.sh" "$EMBED_DIR/sbox-sudo-failsafe.sh"; then
+      pass "shellcheck -S warning on lima-dev.yaml provision scripts and embedded helpers"
+    else
+      fail "shellcheck -S warning on lima-dev.yaml provision scripts and embedded helpers"
+    fi
+  fi
+  if PYTHONPYCACHEPREFIX="$TMP_ROOT/pycache" python3 -m py_compile "$EMBED_DIR/sbox-approvald.py"; then
+    pass "py_compile embedded sbox-approvald"
+  else
+    fail "py_compile embedded sbox-approvald"
+  fi
+  SUDO_PLUGIN_H_DIR=""
+  for cand in "${SUDO_PLUGIN_H:+$(dirname "${SUDO_PLUGIN_H}")}" /usr/include /usr/local/include /opt/homebrew/include; do
+    if [[ -n "$cand" ]] && [[ -f "$cand/sudo_plugin.h" ]]; then SUDO_PLUGIN_H_DIR="$cand"; break; fi
+  done
+  if [[ -n "$SUDO_PLUGIN_H_DIR" ]] && command -v cc >/dev/null 2>&1; then
+    # SOCK_CLOEXEC/SOCK_NONBLOCK are Linux-only; defining them lets the syntax check run on macOS too.
+    if cc -std=gnu11 -Wall -Wextra -Wno-strict-prototypes -fsyntax-only -DSOCK_CLOEXEC=0 -DSOCK_NONBLOCK=0 \
+         -I"$SUDO_PLUGIN_H_DIR" "$EMBED_DIR/sbox_approval.c"; then
+      pass "cc -fsyntax-only embedded sbox_approval.c"
+    else
+      fail "cc -fsyntax-only embedded sbox_approval.c"
+    fi
+  else
+    echo "  [SKIP] sudo_plugin.h not found (set SUDO_PLUGIN_H=/path/to/sudo_plugin.h to syntax-check the plugin)"
+  fi
+else
+  echo "  [SKIP] ruby not available to extract provision scripts from lima-dev.yaml"
+fi
+
+# approvald protocol core with real ssh-keygen signatures (no VM)
+if command -v ssh-keygen >/dev/null 2>&1; then
+  APPROVALD_TMP="$TMP_ROOT/approvald"
+  mkdir -p "$APPROVALD_TMP"
+  APPROVALD_OUT="$(PYTHONPYCACHEPREFIX="$TMP_ROOT/pycache" python3 "$APPROVALD_CORE_TEST" "$LIMA_YAML" "$APPROVALD_TMP" 2>&1 || echo "BAD approvald core test crashed")"
+  while IFS= read -r ad_line; do
+    if [[ "$ad_line" == "ok "* ]]; then
+      pass "approvald: ${ad_line#ok }"
+    else
+      fail "approvald: ${ad_line#BAD }"
+    fi
+  done <<<"$APPROVALD_OUT"
+else
+  echo "  [SKIP] ssh-keygen not available for the approvald signature tests"
+fi
+
+# sbox host CLI: no guest sudo, clone params, approval key, seal v3, mount blocklist, old-VM warning
+if python3 - "$SBOX" <<'PYEOF'
+import re, sys
+src = open(sys.argv[1], encoding="utf-8").read()
+bad = []
+for n, line in enumerate(src.splitlines(), 1):
+    if "xcodebuild" in line:
+        continue
+    if re.search(r"""(['"]\s*|\$\(\s*|[;&|]\s*)sudo(\s|['"])""", line):
+        bad.append(f"{n}: {line.strip()}")
+if bad:
+    sys.stderr.write("guest sudo in scripts/sbox:\n" + "\n".join(bad) + "\n")
+    sys.exit(1)
+PYEOF
+then
+  pass "scripts/sbox issues no guest sudo"
+else
+  fail "scripts/sbox issues guest sudo"
+fi
+
+SUDO_UNIT_HOME="$TMP_ROOT/sudo-unit-home"
+mkdir -p "$SUDO_UNIT_HOME/projects/repo-a"
+SUDO_UNIT_OUT="$(env HOME="$SUDO_UNIT_HOME" AGENT_SANDBOX_STATE_ROOT="$SUDO_UNIT_HOME/projects/sbox-state" \
+  SBOX_PATH="$SBOX" PYTHONPYCACHEPREFIX="$TMP_ROOT/pycache" python3 - <<'PYEOF' 2>&1
+import importlib.machinery, importlib.util, io, json, os, stat, sys
+loader = importlib.machinery.SourceFileLoader("sbox_mod", os.environ["SBOX_PATH"])
+spec = importlib.util.spec_from_loader("sbox_mod", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+def ok(label, cond):
+    print(("ok " if cond else "BAD ") + label)
+home = os.path.realpath(os.environ["HOME"])
+state = os.path.realpath(os.environ["AGENT_SANDBOX_STATE_ROOT"])
+dev = mod.guest_param_args("dev")
+pairs = dict(dev[i + 1].split("=", 1) for i in range(0, len(dev), 2) if dev[i] == "--param")
+ok("dev params: approve, key, vm id, host home", pairs.get("SBOX_SUDO_MODE") == "approve" and
+   pairs.get("SBOX_APPROVAL_PUBKEY", "").startswith("ssh-ed25519 ") and len(pairs.get("SBOX_VM_ID", "")) == 32 and
+   pairs.get("SBOX_HOST_HOME") == mod.canonicalize_dir(home))
+ok("dev params never carry the private key", "PRIVATE KEY" not in " ".join(dev))
+key = os.path.join(state, "approval", "host_ed25519")
+ok("approval key 0600 in a 0700 dir", stat.S_IMODE(os.stat(key).st_mode) == 0o600 and
+   stat.S_IMODE(os.stat(os.path.dirname(key)).st_mode) == 0o700)
+ok("approval key reused, not regenerated", mod.ensure_approval_key() == pairs["SBOX_APPROVAL_PUBKEY"])
+strict = mod.guest_param_args("strict")
+ok("strict params: open, no key, no host home", "SBOX_SUDO_MODE=open" in strict and
+   not any(a.startswith(("SBOX_APPROVAL_PUBKEY", "SBOX_HOST_HOME")) for a in strict))
+proj = mod.guest_param_args("project")
+ok("project VM params: approve with key, no host home", "SBOX_SUDO_MODE=approve" in proj and
+   any(a.startswith("SBOX_APPROVAL_PUBKEY=ssh-ed25519 ") for a in proj) and not any(a.startswith("SBOX_HOST_HOME") for a in proj))
+os.environ["SBOX_SUDO_TIMEOUT"] = "10"
+ok("SBOX_SUDO_TIMEOUT override passed", "SBOX_SUDO_TIMEOUT=10" in mod.guest_param_args("strict"))
+os.environ["SBOX_SUDO_TIMEOUT"] = "9999"
+try:
+    mod.guest_param_args("strict")
+    ok("SBOX_SUDO_TIMEOUT out of range refused", False)
+except mod.SboxError:
+    ok("SBOX_SUDO_TIMEOUT out of range refused", True)
+del os.environ["SBOX_SUDO_TIMEOUT"]
+ok("fingerprint format", mod.ssh_pubkey_fingerprint(pairs["SBOX_APPROVAL_PUBKEY"]).startswith("SHA256:"))
+for path, refused in ((state, True), (os.path.join(state, "approval"), True), (os.path.join(home, "projects"), True),
+                      (os.path.join(home, "projects", "repo-a"), False)):
+    reason = mod._sensitive_reason(path, home)
+    ok(("refuses " if refused else "allows ") + os.path.relpath(path, home) + " (state root holds the approval key)",
+       (reason is not None) == refused)
+seal = os.path.join(state, "unit.seal")
+lima_yaml = os.path.join(state, "lima.yaml")
+open(lima_yaml, "w").write("x\n")
+mod.write_seal(seal, "sbox-base", "claude", {}, mod.Path(lima_yaml), mod.Path(lima_yaml), "2.3.1")
+data = json.load(open(seal))
+ok("seal v3 records sudo_model approve-v1", data.get("version") == 3 and data.get("sudo_model") == "approve-v1")
+mod.write_instance_meta("sbox-dev", home, "vm-dev", seal)
+meta = json.load(open(os.path.join(state, "instances", "sbox-dev.meta")))
+ok("instance meta copies sudo_model", meta.get("sudo_model") == "approve-v1")
+json.dump({"version": 2, "agents": ["claude"]}, open(seal, "w"))
+try:
+    mod.check_base_seal(seal, "sbox-base", mod.Path(lima_yaml), mod.Path(lima_yaml))
+    ok("seal without sudo_model refused", False)
+except mod.SboxError as exc:
+    ok("seal without sudo_model refused", "sbox update" in exc.message)
+buf = io.StringIO()
+old_err, sys.stderr = sys.stderr, buf
+mod.warn_if_old_sudo_model("sbox-dev", {})
+mod.warn_if_old_sudo_model("sbox-x-12345678", {"sudo_model": "approve-v1"})
+sys.stderr = old_err
+warn = buf.getvalue()
+ok("old VM warning is loud and names the fix", "WARNING" in warn and "sbox update" in warn and "sbox refresh" in warn)
+ok("no warning for a current VM", warn.count("WARNING") == 1)
+ok("no em or en dashes in the warning", "\u2014" not in warn and "\u2013" not in warn)
+ok("status socket parser", mod._nft_counter("counter blocked_lan_ipv4 { packets 7 bytes 0 }", "blocked_lan_ipv4") == 7)
+PYEOF
+)"
+while IFS= read -r su_line; do
+  if [[ "$su_line" == "ok "* ]]; then
+    pass "sbox sudo approval: ${su_line#ok }"
+  else
+    fail "sbox sudo approval: ${su_line#BAD }"
+  fi
+done <<<"$SUDO_UNIT_OUT"
+assert_fails_msg "Refuses to mount a folder that contains STATE_ROOT (approval key)" "sudo approval key" \
+  env HOME="$SUDO_UNIT_HOME" AGENT_SANDBOX_STATE_ROOT="$SUDO_UNIT_HOME/projects/sbox-state" "$SBOX" create --workspace "$SUDO_UNIT_HOME/projects" --artifact-only
 
 # 5. Adversarial path & name rejection matrix
 FAKE_HOME="$TMP_ROOT/fake-home"
