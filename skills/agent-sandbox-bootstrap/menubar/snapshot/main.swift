@@ -56,6 +56,16 @@ enum Fixture {
         return try! JSONDecoder().decode(SboxStatus.self, from: data)
     }
 
+    /// The first `count` of seven mounts: the default workspace, the repository (both real
+    /// folders), then others that only need to look plausible.
+    static func mounts(_ count: Int) -> [String] {
+        Array([
+            workspace, repo, notes,
+            home + "/code/api-gateway", home + "/code/web-dashboard",
+            home + "/code/infra/terraform-modules", home + "/Desktop/scratch",
+        ].prefix(count))
+    }
+
     static var settingsStatus: SboxStatus {
         status(
             staleImage: true,
@@ -280,7 +290,7 @@ struct SnapshotMain {
         // Pane states.
         Snapshot.pane("running") {
             SboxViewModel(
-                snapshotStatus: Fixture.status(),
+                snapshotStatus: Fixture.status(mounts: Fixture.mounts(4)),
                 lastStatusSuccess: Date(),
                 currentFolder: Fixture.repo,
                 lastLauncher: .claude,
@@ -306,6 +316,28 @@ struct SnapshotMain {
                 snapshotStatus: nil,
                 statusFailures: 3,
                 lastStatusSuccess: Date().addingTimeInterval(-600)
+            )
+        }
+        Snapshot.pane("folders-1") {
+            SboxViewModel(
+                snapshotStatus: Fixture.status(mounts: Fixture.mounts(1)),
+                currentFolder: Fixture.workspace,
+                claudeDesktopInstalled: true,
+                antigravityDesktopInstalled: true
+            )
+        }
+        Snapshot.pane("folders-7") {
+            SboxViewModel(
+                snapshotStatus: Fixture.status(mounts: Fixture.mounts(7)),
+                currentFolder: Fixture.repo,
+                claudeDesktopInstalled: true
+            )
+        }
+        Snapshot.pane("agent-without-app") {
+            // Claude Code and Antigravity CLI are installed in sbox-dev, but neither desktop app is.
+            SboxViewModel(
+                snapshotStatus: Fixture.status(agents: ["claude", "agy"]),
+                currentFolder: Fixture.repo
             )
         }
         Snapshot.pane("claude-only") {

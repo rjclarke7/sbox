@@ -580,7 +580,6 @@ final class SboxViewModel: ObservableObject {
     nonisolated static let currentFolderDefaultsKey = "currentFolder"
     nonisolated static let lastLauncherDefaultsKey = "lastLauncher"
     nonisolated static let recentFoldersStoredLimit = 10
-    nonisolated static let recentFoldersShownLimit = 5
 
     @Published private(set) var claudeDesktopInstalled: Bool = false
     /// True only when the installed version parses and is lower than the minimum.
@@ -1545,12 +1544,7 @@ final class SboxViewModel: ObservableObject {
         return false
     }
 
-    /// Recent folders that are not mounted (mounted ones are listed in their own section).
-    var recentFoldersForMenu: [String] {
-        Array(recentFolders.filter { !isMounted($0) }.prefix(Self.recentFoldersShownLimit))
-    }
-
-    /// Mounted folders for the Folder menu: the default workspace first, then the other mounts.
+    /// Mounted folders for the pane's folder list: the default workspace first, then the other mounts.
     var mountedFoldersForMenu: [(path: String, isDefault: Bool)] {
         guard let status else { return [] }
         let defaultPath = status.defaultWorkspace
@@ -2115,9 +2109,11 @@ private struct AgentIcon: View {
                         .aspectRatio(contentMode: .fit)
                         .frame(width: size * 1.18, height: size * 1.18)
                 } else {
+                    // With a badge, the letters sit up and left so the badge does not cover them.
                     Text(monogram)
                         .font(.system(size: size * 0.4, weight: .semibold, design: .rounded))
                         .foregroundStyle(.white)
+                        .offset(x: showsTerminalBadge ? -size * 0.08 : 0, y: showsTerminalBadge ? -size * 0.08 : 0)
                         .frame(width: size, height: size)
                         .background(Circle().fill(tint.gradient))
                 }
@@ -2172,7 +2168,7 @@ struct SboxControlPaneView: View {
         VStack(alignment: .leading, spacing: PaneMetrics.groupSpacing) {
             StatusModule(viewModel: viewModel)
             PaneNoticesView(viewModel: viewModel)
-            FolderModule(viewModel: viewModel)
+            FolderListModule(viewModel: viewModel)
             LaunchModuleGrid(viewModel: viewModel)
             PaneFooterRows(viewModel: viewModel)
         }
@@ -2508,79 +2504,170 @@ private struct NoticeBox<Content: View>: View {
     }
 }
 
-// MARK: Folder Module
+// MARK: Folders Module
 
-private struct FolderModule: View {
+/// The folders mounted in sbox-dev, as a single-selection list in the style of Control Centre's
+/// Wi-Fi networks. The selected folder is where new agent sessions and shells start.
+private struct FolderListModule: View {
     @ObservedObject var viewModel: SboxViewModel
 
-    /// Where the current folder lives, e.g. "in ~/sbox-workspace", shown under its name.
-    private var location: String {
-        guard let folder = viewModel.currentFolder, !folder.isEmpty else { return "Not chosen yet" }
-        let parent = URL(fileURLWithPath: folder).deletingLastPathComponent().path
-        return "in \(SboxViewModel.displayPath(parent))"
+    private static let rowHeight: CGFloat = 40
+    private static let maxListHeight: CGFloat = 180
+
+    private var folders: [(path: String, isDefault: Bool)] {
+        viewModel.mountedFoldersForMenu
+    }
+
+    private var isDisabled: Bool {
+        viewModel.isBusy || !viewModel.canControlSandbox || !viewModel.enabled
+    }
+
+    /// Shrinks to fit a short list; about four and a half rows when longer, so the scroll shows.
+    private var listHeight: CGFloat {
+        min(CGFloat(max(folders.count, 1)) * Self.rowHeight, Self.maxListHeight)
     }
 
     var body: some View {
-        HStack(spacing: PaneMetrics.moduleInset) {
-            ModuleIcon(systemImage: "folder.fill", tint: nil)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline) {
+                PaneSectionLabel(title: "Folders in \(viewModel.vmName)")
+                Spacer(minLength: 8)
+                if !folders.isEmpty {
+                    Text("\(folders.count)")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .padding(.trailing, 4)
+                        .accessibilityLabel("\(folders.count) folder\(folders.count == 1 ? "" : "s")")
+                }
+            }
 
-            ModuleText(
-                title: viewModel.currentFolder == nil ? "No folder" : viewModel.currentFolderName,
-                subtitle: location,
-                subtitleTruncation: .middle
-            )
-            .accessibilityHidden(true)
-
-            Spacer(minLength: 8)
-
-            Menu {
-                let recents = viewModel.recentFoldersForMenu
-                if !recents.isEmpty {
-                    Section("Recent") {
-                        ForEach(recents, id: \.self) { path in
-                            folderItem(path: path, title: "\(SboxViewModel.displayPath(path)) (not mounted)")
+            VStack(spacing: 0) {
+                ScrollView(.vertical) {
+                    LazyVStack(spacing: 0) {
+                        if folders.isEmpty {
+                            Text(viewModel.status == nil ? "Folders appear when sbox responds" : "No folders are mounted")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, minHeight: Self.rowHeight)
+                        }
+                        ForEach(folders, id: \.path) { entry in
+                            FolderRow(
+                                viewModel: viewModel,
+                                path: entry.path,
+                                isDefault: entry.isDefault,
+                                isSelected: viewModel.isCurrentFolder(entry.path)
+                            )
+                            .frame(height: Self.rowHeight)
                         }
                     }
+                    .padding(.horizontal, 4)
                 }
-
-                Section("Mounted in \(viewModel.vmName)") {
-                    ForEach(viewModel.mountedFoldersForMenu, id: \.path) { entry in
-                        folderItem(
-                            path: entry.path,
-                            title: entry.isDefault
-                                ? "\(SboxViewModel.displayPath(entry.path)) (default)"
-                                : SboxViewModel.displayPath(entry.path)
-                        )
-                    }
-                }
+                .frame(height: listHeight)
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("Folders in \(viewModel.vmName)")
 
                 Divider()
+                    .padding(.horizontal, PaneMetrics.moduleInset)
 
-                Button("Choose Folder…") {
+                PaneMenuRow(title: "Add Folder…", systemImage: "plus") {
                     Task { await viewModel.selectFolderFlow(nil) }
                 }
-            } label: {
-                Text("Change")
+                .help("Choose a folder to mount in \(viewModel.vmName). New sessions then start there.")
+                .padding(4)
             }
-            .menuStyle(.button)
-            .controlSize(.small)
-            .fixedSize()
-            .help(viewModel.currentFolder.map { "Agents and shells open in \(SboxViewModel.displayPath($0))" } ?? "Choose a folder")
-            .accessibilityLabel("Folder")
-            .accessibilityValue(viewModel.currentFolderName)
+            .padding(.vertical, 4)
+            .moduleBackground()
+            .disabled(isDisabled)
         }
-        .padding(PaneMetrics.moduleInset)
-        .moduleBackground()
-        .disabled(viewModel.isBusy || !viewModel.canControlSandbox || !viewModel.enabled)
+    }
+}
+
+/// One folder: a Wi-Fi style row. The selected folder gets the accent circle and a checkmark.
+private struct FolderRow: View {
+    @ObservedObject var viewModel: SboxViewModel
+    let path: String
+    let isDefault: Bool
+    let isSelected: Bool
+
+    @Environment(\.isEnabled) private var isEnabled
+    @StateObject private var hover = HoverState()
+
+    private var name: String {
+        URL(fileURLWithPath: path).lastPathComponent
     }
 
-    private func folderItem(path: String, title: String) -> some View {
-        Toggle(title, isOn: Binding(
-            get: { viewModel.isCurrentFolder(path) },
-            set: { _ in
-                Task { await viewModel.selectFolderFlow(path) }
+    private var location: String {
+        "in \(SboxViewModel.displayPath(URL(fileURLWithPath: path).deletingLastPathComponent().path))"
+    }
+
+    var body: some View {
+        Button {
+            Task { await viewModel.selectFolderFlow(path) }
+        } label: {
+            HStack(spacing: 8) {
+                ModuleIcon(systemImage: "folder.fill", tint: isSelected && isEnabled ? .accentColor : nil)
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 6) {
+                        Text(name)
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(isEnabled ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        if isDefault {
+                            Text("Default")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(.quaternary))
+                        }
+                    }
+                    Text(location)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer(minLength: 8)
+                if isSelected {
+                    Image(systemName: "checkmark")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(isEnabled ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.tertiary))
+                        .accessibilityHidden(true)
+                }
             }
-        ))
+            .padding(.horizontal, 6)
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(hover.isHovered && isEnabled ? AnyShapeStyle(.quaternary) : AnyShapeStyle(Color.clear))
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { hover.isHovered = $0 }
+        .help("New agent sessions and shells start in \(SboxViewModel.displayPath(path))")
+        .accessibilityLabel(isDefault ? "\(name), default folder" : name)
+        .accessibilityValue(SboxViewModel.displayPath(path))
+        .accessibilityHint(isSelected ? "" : "Start new sessions in this folder")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .contextMenu {
+            Button("Show in Finder") {
+                viewModel.revealInFinder(path)
+            }
+            Button("Use as Default") {
+                Task { await viewModel.useAsDefaultWorkspace(path) }
+            }
+            .disabled(isDefault || viewModel.isBusy)
+            if !isDefault {
+                Divider()
+                Button("Remove from \(viewModel.vmName)") {
+                    Task { await viewModel.unmountFolderFlow(path) }
+                }
+                .disabled(viewModel.isBusy)
+            }
+        }
     }
 }
 
@@ -2610,6 +2697,8 @@ private struct LaunchBlocker {
     let short: String
 }
 
+/// The launchers. Only agents installed in sbox-dev get a row, and only installed desktop apps
+/// get a tile; an agent without its app gets a full-width Terminal tile.
 private struct LaunchModuleGrid: View {
     @ObservedObject var viewModel: SboxViewModel
 
@@ -2632,25 +2721,19 @@ private struct LaunchModuleGrid: View {
         return nil
     }
 
-    /// True when the only thing stopping launches is that sandboxing is off.
-    private var showsTurnOnHint: Bool {
-        appBlocker == nil && !viewModel.enabled
-    }
-
     private func module(
-        _ launcher: FolderLauncher?,
+        _ launcher: FolderLauncher,
         id: String,
         caption: String,
         readyDetail: String,
         icon: LaunchIcon,
         accessibilityLabel: String,
         readyHelp: String,
-        blocker: LaunchBlocker?,
+        blocker: LaunchBlocker? = nil,
         needsSandboxOn: Bool = true
     ) -> LaunchModule {
-        // A module that is never available (no launcher) always explains why, whatever sbox's state.
         let general = needsSandboxOn ? globalBlocker : appBlocker
-        let reason = launcher == nil ? blocker?.help : (general ?? blocker?.help)
+        let reason = general ?? blocker?.help
         return LaunchModule(
             id: id,
             caption: caption,
@@ -2659,15 +2742,8 @@ private struct LaunchModuleGrid: View {
             accessibilityLabel: accessibilityLabel,
             help: reason ?? readyHelp,
             isAvailable: reason == nil,
-            action: { if let launcher { viewModel.launch(launcher) } }
+            action: { viewModel.launch(launcher) }
         )
-    }
-
-    /// Nil while status is unknown: appBlocker already explains that, and "off" would be a guess.
-    private func agentBlocker(_ agent: String) -> LaunchBlocker? {
-        viewModel.status == nil || viewModel.isAgentEnabled(agent)
-            ? nil
-            : LaunchBlocker(help: "Enable \(SboxViewModel.agentDisplayName(agent)) in Settings", short: "Off in Settings")
     }
 
     private func cliModule(_ launcher: FolderLauncher, agent: String) -> LaunchModule {
@@ -2675,56 +2751,42 @@ private struct LaunchModuleGrid: View {
         return module(launcher, id: agent, caption: name, readyDetail: "Terminal",
                       icon: .agent(agent, appIcon: viewModel.desktopAppIcon(for: agent), terminalBadge: true),
                       accessibilityLabel: "Open \(name) in Terminal",
-                      readyHelp: "Open \(name) in Terminal in \(folderShown)",
-                      blocker: agentBlocker(agent))
+                      readyHelp: "Open \(name) in Terminal in \(folderShown)")
     }
 
-    private var agentRows: [[LaunchModule]] {
-        let claudeBlocker: LaunchBlocker? = {
-            if !viewModel.claudeDesktopInstalled {
-                return LaunchBlocker(help: "The Claude app is not installed", short: "Not installed")
-            }
-            if viewModel.claudeDesktopNeedsUpdate {
-                return LaunchBlocker(help: "Needs the Claude app, version 2.110 or later", short: "Update required")
-            }
-            return agentBlocker("claude")
-        }()
-        let antigravityBlocker: LaunchBlocker? = {
-            if !viewModel.antigravityDesktopInstalled {
-                return LaunchBlocker(help: "The Antigravity app is not installed", short: "Not installed")
-            }
-            return agentBlocker("agy")
-        }()
-        let claude = SboxViewModel.desktopAppName("claude")
-        let codex = SboxViewModel.desktopAppName("codex")
-        let antigravity = SboxViewModel.desktopAppName("agy")
+    /// The desktop app tile, or nil when the app is not installed or not supported.
+    private func appModule(for agent: String) -> LaunchModule? {
+        let name = SboxViewModel.desktopAppName(agent)
+        switch agent {
+        case "claude" where viewModel.claudeDesktopInstalled:
+            let blocker = viewModel.claudeDesktopNeedsUpdate
+                ? LaunchBlocker(help: "Needs the Claude app, version 2.110 or later", short: "Update required")
+                : nil
+            return module(.claudeDesktop, id: "claudeDesktop", caption: name, readyDetail: "App",
+                          icon: .agent(agent, appIcon: viewModel.desktopAppIcon(for: agent), terminalBadge: false),
+                          accessibilityLabel: "Open the \(name) app",
+                          readyHelp: "Open the \(name) app over SSH in \(folderShown)",
+                          blocker: blocker)
+        case "agy" where viewModel.antigravityDesktopInstalled:
+            return module(.agyDesktop, id: "agyDesktop", caption: name, readyDetail: "App",
+                          icon: .agent(agent, appIcon: viewModel.desktopAppIcon(for: agent), terminalBadge: false),
+                          accessibilityLabel: "Open the \(name) app",
+                          readyHelp: "Open the \(name) app over SSH. Choose the folder in \(name).")
+        default:
+            return nil
+        }
+    }
 
-        return [
-            [
-                cliModule(.claude, agent: "claude"),
-                module(.claudeDesktop, id: "claudeDesktop", caption: claude, readyDetail: "App",
-                       icon: .agent("claude", appIcon: viewModel.desktopAppIcon(for: "claude"), terminalBadge: false),
-                       accessibilityLabel: "Open the \(claude) app",
-                       readyHelp: "Open the \(claude) app over SSH in \(folderShown)",
-                       blocker: claudeBlocker),
-            ],
-            [
-                cliModule(.codex, agent: "codex"),
-                module(nil, id: "codexDesktop", caption: codex, readyDetail: "",
-                       icon: .agent("codex", appIcon: nil, terminalBadge: false),
-                       accessibilityLabel: "Open the \(codex) app",
-                       readyHelp: "",
-                       blocker: LaunchBlocker(help: "The \(codex) app is not supported yet", short: "Not supported yet")),
-            ],
-            [
-                cliModule(.agy, agent: "agy"),
-                module(.agyDesktop, id: "agyDesktop", caption: antigravity, readyDetail: "App",
-                       icon: .agent("agy", appIcon: viewModel.desktopAppIcon(for: "agy"), terminalBadge: false),
-                       accessibilityLabel: "Open the \(antigravity) app",
-                       readyHelp: "Open the \(antigravity) app over SSH. Choose the folder in \(antigravity).",
-                       blocker: antigravityBlocker),
-            ],
-        ]
+    private static let cliLaunchers: [String: FolderLauncher] = ["claude": .claude, "codex": .codex, "agy": .agy]
+
+    /// One row per agent installed in sbox-dev: its Terminal tile, then its app tile if any.
+    private var agentRows: [[LaunchModule]] {
+        SboxViewModel.canonicalAgentOrder
+            .filter { viewModel.isAgentEnabled($0) }
+            .compactMap { agent in
+                guard let launcher = Self.cliLaunchers[agent] else { return nil }
+                return [cliModule(launcher, agent: agent)] + [appModule(for: agent)].compactMap { $0 }
+            }
     }
 
     private var sandboxRow: [LaunchModule] {
@@ -2732,36 +2794,47 @@ private struct LaunchModuleGrid: View {
             module(.shell, id: "shell", caption: "Shell", readyDetail: "In \(viewModel.vmName)",
                    icon: .symbol("apple.terminal.fill"),
                    accessibilityLabel: "Open a shell in \(viewModel.vmName)",
-                   readyHelp: "Open a shell in \(viewModel.vmName) in \(folderShown)",
-                   blocker: nil),
+                   readyHelp: "Open a shell in \(viewModel.vmName) in \(folderShown)"),
             module(.strict, id: "strict", caption: "Strict Sandbox", readyDetail: "Read-only copy",
                    icon: .symbol("lock.shield.fill"),
                    accessibilityLabel: "New strict sandbox",
                    readyHelp: "Choose a repository folder for a read-only strict sandbox. Nothing is mounted into \(viewModel.vmName).",
-                   blocker: nil,
                    needsSandboxOn: false),
         ]
+    }
+
+    /// Ties the launchers to the selected folder.
+    private var agentsTitle: String {
+        guard viewModel.currentFolder != nil else { return "Open in sbox" }
+        return "Open in \u{2018}\(viewModel.currentFolderName)\u{2019}"
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: PaneMetrics.groupSpacing) {
             VStack(alignment: .leading, spacing: 6) {
-                PaneSectionLabel(title: "Agents")
-                if showsTurnOnHint {
-                    Label("Turn on sandboxing to launch agents", systemImage: "info.circle")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .padding(.leading, 4)
-                }
-                VStack(spacing: PaneMetrics.moduleSpacing) {
-                    ForEach(Array(agentRows.enumerated()), id: \.offset) { _, row in
-                        moduleRow(row)
-                    }
-                }
+                PaneSectionLabel(title: agentsTitle)
+                agentsContent
             }
             VStack(alignment: .leading, spacing: 6) {
                 PaneSectionLabel(title: "Sandbox")
                 moduleRow(sandboxRow)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var agentsContent: some View {
+        if viewModel.status != nil && !viewModel.enabled {
+            TurnOnPrompt(viewModel: viewModel)
+        } else if viewModel.status == nil {
+            PaneHint(text: "Agents appear when sbox responds")
+        } else if agentRows.isEmpty {
+            PaneHint(text: "No agents are installed. Choose them in Settings.")
+        } else {
+            VStack(spacing: PaneMetrics.moduleSpacing) {
+                ForEach(Array(agentRows.enumerated()), id: \.offset) { _, row in
+                    moduleRow(row)
+                }
             }
         }
     }
@@ -2795,6 +2868,42 @@ private struct LaunchModuleGrid: View {
         case let .symbol(name):
             ModuleIcon(systemImage: name, isDimmed: !item.isAvailable)
         }
+    }
+}
+
+/// A one-line secondary hint in place of a group's content.
+private struct PaneHint: View {
+    let text: String
+
+    var body: some View {
+        Label(text, systemImage: "info.circle")
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(PaneMetrics.moduleInset)
+            .moduleBackground()
+    }
+}
+
+/// Shown instead of the agent tiles while sandboxing is off.
+private struct TurnOnPrompt: View {
+    @ObservedObject var viewModel: SboxViewModel
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Label("Turn on sandboxing to launch agents", systemImage: "info.circle")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 8)
+            Button("Turn On") {
+                Task { await viewModel.setGlobalEnabled(true) }
+            }
+            .controlSize(.small)
+            .disabled(viewModel.isBusy || !viewModel.canControlSandbox)
+            .help("Turn on sandboxing. New agent sessions then run in \(viewModel.vmName).")
+        }
+        .padding(PaneMetrics.moduleInset)
+        .moduleBackground()
     }
 }
 
@@ -2845,6 +2954,7 @@ private struct PaneFooterRows: View {
 
 private struct PaneMenuRow: View {
     let title: String
+    var systemImage: String?
     var shortcut: String?
     var badge: String?
     let action: () -> Void
@@ -2855,7 +2965,15 @@ private struct PaneMenuRow: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 8) {
+                if let systemImage {
+                    Image(systemName: systemImage)
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(isEnabled ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tertiary))
+                        .frame(width: 16)
+                        .accessibilityHidden(true)
+                }
                 Text(title)
+                    .foregroundStyle(isEnabled ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
                 Spacer(minLength: 8)
                 if let badge {
                     Label(badge, systemImage: "circle.fill")
