@@ -333,6 +333,15 @@ struct SnapshotMain {
                 claudeDesktopInstalled: true
             )
         }
+        Snapshot.pane("folders-keyboard") {
+            // Arrow keys have moved the highlight to api-gateway; the checkmark stays on the current folder.
+            SboxViewModel(
+                snapshotStatus: Fixture.status(mounts: Fixture.mounts(4)),
+                currentFolder: Fixture.repo,
+                claudeDesktopInstalled: true,
+                folderKeyboardHighlight: Fixture.home + "/code/api-gateway"
+            )
+        }
         Snapshot.pane("agent-without-app") {
             // Claude Code and Antigravity CLI are installed in sbox-dev, but neither desktop app is.
             SboxViewModel(

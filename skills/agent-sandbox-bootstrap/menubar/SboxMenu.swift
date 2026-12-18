@@ -498,6 +498,11 @@ final class SboxViewModel: ObservableObject {
     @Published private(set) var consecutiveStatusFailures: Int = 0
     @Published private(set) var lastStatusSuccess: Date?
 
+    /// The folder row the arrow keys have moved to (shown only while the folder list has keyboard focus).
+    @Published var folderKeyboardHighlight: String?
+    /// Snapshot harness only: draws the keyboard highlight without real keyboard focus.
+    private(set) var forcesFolderKeyboardHighlight = false
+
     private var pollingTask: Task<Void, Never>?
     private var backgroundRefreshTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
@@ -691,9 +696,12 @@ final class SboxViewModel: ObservableObject {
         lastLauncher: FolderLauncher? = nil,
         claudeDesktopInstalled: Bool = false,
         claudeDesktopNeedsUpdate: Bool = false,
-        antigravityDesktopInstalled: Bool = false
+        antigravityDesktopInstalled: Bool = false,
+        folderKeyboardHighlight: String? = nil
     ) {
         status = snapshotStatus
+        self.folderKeyboardHighlight = folderKeyboardHighlight
+        forcesFolderKeyboardHighlight = folderKeyboardHighlight != nil
         consecutiveStatusFailures = statusFailures
         self.lastStatusSuccess = lastStatusSuccess
         self.recentFolders = recentFolders
@@ -1149,7 +1157,7 @@ final class SboxViewModel: ObservableObject {
         if sessions > 0 {
             let confirmed = await confirmFloatingAlert(
                 title: "Turn off sbox?",
-                message: "\(sessions) active session(s) connected. Turning sbox OFF will stop sbox-dev and disconnect them.",
+                message: "\(Self.sessionPhrase(sessions)) connected. Turning off sbox stops sbox-dev and ends terminal sessions in the VM.",
                 confirmTitle: "Turn Off",
                 destructive: true
             )
@@ -1193,7 +1201,104 @@ final class SboxViewModel: ObservableObject {
             prompt: "Mount",
             message: "Choose a folder to mount into sbox-dev"
         ) else { return }
-        await performMountChange(subcommand: "mount", path: folderURL.path, verb: "mount")
+        guard let path = Self.normalisedAbsolutePath(folderURL.path) else {
+            errorMessage = "Invalid folder path."
+            return
+        }
+        if isMounted(path) {
+            showToast("Already mounted: \(URL(fileURLWithPath: path).lastPathComponent)")
+            return
+        }
+        await mountWithSingleConfirmation(path)
+    }
+
+    /// Plural-aware "N active terminal session(s)".
+    private static func sessionPhrase(_ count: Int) -> String {
+        count == 1 ? "1 active terminal session" : "\(count) active terminal sessions"
+    }
+
+    /// Mounts a folder after exactly one confirmation that covers both the access it grants and,
+    /// when sbox-dev is running, the restart. A fresh status read supplies the live session count;
+    /// if that read fails, the cached state is used and the count is treated as unknown.
+    @discardableResult
+    private func mountWithSingleConfirmation(_ path: String) async -> Bool {
+        errorMessage = nil
+        let folderName = URL(fileURLWithPath: path).lastPathComponent
+
+        let before = lastStatusSuccess
+        await refresh(silent: true, waitIfInFlight: true)
+        let isFresh = lastStatusSuccess != nil && lastStatusSuccess != before
+        if isFresh, isMounted(path) {
+            showToast("Already mounted: \(folderName)")
+            return true
+        }
+        let isRunning = status?.vmStatus == "Running"
+        let sessions: Int? = isFresh ? (status?.totalActiveSessions ?? 0) : nil
+        // A stale status cannot rule out a running VM, so warn about the restart anyway.
+        let warnsRestart = isRunning || !isFresh
+
+        var message = "This gives agents in \(vmName) read and write access to the folder."
+        if warnsRestart {
+            let lead = isRunning
+                ? "This restarts \(vmName) (about 10 seconds)"
+                : "If \(vmName) is running, this restarts it (about 10 seconds)"
+            switch sessions {
+            case .some(let count) where count > 0:
+                message += " \(lead) and ends \(Self.sessionPhrase(count))."
+            case .some:
+                message += " \(lead). No terminal sessions are connected."
+            case .none:
+                message += " \(lead) and ends any terminal sessions in the VM."
+            }
+        }
+        let confirmed = await confirmFloatingAlert(
+            title: "Mount \(Self.displayPath(path)) in \(vmName)?",
+            message: message,
+            confirmTitle: warnsRestart ? "Mount and Restart" : "Mount",
+            destructive: warnsRestart && (sessions ?? 1) > 0
+        )
+        guard confirmed else { return false }
+
+        // Only a VM known to be running gets --restart up front: --restart would also start a stopped VM.
+        let restartUpFront = isFresh && isRunning
+        if warnsRestart { transitionLabel = "Restarting sandbox…" }
+        defer { transitionLabel = nil }
+        guard var res = await invokeSbox(
+            ["mount", "--", path, restartUpFront ? "--restart" : "--no-restart", "--json"],
+            label: restartUpFront ? "Restarting sbox-dev…" : "Mounting folder…"
+        ) else { return false }
+
+        if res.exitCode == 25 {
+            // sbox-dev turned out to be running. The restart was already covered by the dialog,
+            // unless the fresh status said it was stopped (a start in between), so ask only then.
+            if !warnsRestart {
+                let prompt = try? JSONDecoder().decode(RestartPromptResponse.self, from: res.stdout)
+                let count = prompt?.activeSessions ?? 1
+                let again = await confirmFloatingAlert(
+                    title: "\(vmName) has just started",
+                    message: "Mounting \(folderName) now restarts \(vmName). Restarting takes about 10 seconds and ends \(count > 0 ? Self.sessionPhrase(count) : "terminal sessions in the VM").",
+                    confirmTitle: "Mount and Restart",
+                    destructive: count > 0
+                )
+                guard again else { return false }
+            }
+            transitionLabel = "Restarting sandbox…"
+            guard let retry = await invokeSbox(
+                ["mount", "--", path, "--restart", "--json"],
+                label: "Restarting sbox-dev…"
+            ) else { return false }
+            res = retry
+        }
+
+        if res.exitCode == 0 {
+            let parsed = try? JSONDecoder().decode(MountActionResponse.self, from: res.stdout)
+            showToast(parsed?.status == "already_mounted" ? "Already mounted: \(folderName)" : "Mounted \(folderName)")
+            await refresh(silent: true, waitIfInFlight: true)
+            return true
+        }
+        errorMessage = extractErrorMessage(from: res, fallback: "Failed to mount \(folderName).")
+        await refresh(silent: true, waitIfInFlight: true)
+        return false
     }
 
     func unmountFolderFlow(_ path: String) async {
@@ -1236,8 +1341,10 @@ final class SboxViewModel: ObservableObject {
             let sessions = prompt?.activeSessions ?? (status?.totalActiveSessions ?? 1)
             let confirmed = await confirmFloatingAlert(
                 title: "Restart sbox-dev to \(verb) folder?",
-                message: "\(sessions) active session(s) connected to sbox-dev. Restarting takes about 10 seconds and ends terminal sessions in the VM.",
-                confirmTitle: "Restart & \(capVerb)",
+                message: sessions > 0
+                    ? "\(Self.sessionPhrase(sessions)) connected to sbox-dev. Restarting takes about 10 seconds and ends terminal sessions in the VM."
+                    : "sbox-dev is running and must restart to \(verb) the folder. Restarting takes about 10 seconds and ends terminal sessions in the VM.",
+                confirmTitle: "\(capVerb) and Restart",
                 destructive: true
             )
             guard confirmed else { return false }
@@ -1360,12 +1467,12 @@ final class SboxViewModel: ObservableObject {
             let prompt = try? JSONDecoder().decode(RestartPromptResponse.self, from: res.stdout)
             let sessions = prompt?.activeSessions ?? (status?.totalActiveSessions ?? 1)
             let sessionLine = sessions > 0
-                ? "\(sessions) active session(s) connected to sbox-dev. Restarting (~8s) will briefly disconnect them."
-                : "sbox-dev is currently running and must restart (~8s) to apply these changes."
+                ? "\(Self.sessionPhrase(sessions)) connected to sbox-dev. Restarting takes about 10 seconds and ends terminal sessions in the VM."
+                : "sbox-dev is running and must restart to apply these changes. Restarting takes about 10 seconds and ends terminal sessions in the VM."
             let confirmed = await confirmFloatingAlert(
                 title: restartTitle,
                 message: sessionLine,
-                confirmTitle: "Restart & Apply"
+                confirmTitle: "Apply and Restart"
             )
             guard confirmed else { return false }
 
@@ -1428,14 +1535,9 @@ final class SboxViewModel: ObservableObject {
         }
     }
 
+    /// Opens `sbox uninstall` in Terminal. The CLI lists exactly what it removes (including any exported
+    /// patches) and asks [y/N] itself, so there is no second confirmation here.
     func uninstallSboxFlow() async {
-        let confirmed = await confirmFloatingAlert(
-            title: "Uninstall sbox?",
-            message: "This stops and deletes sbox VMs, removes the SSH broker and shell hooks, and uninstalls sbox. Your host workspace folders are not touched.",
-            confirmTitle: "Uninstall",
-            destructive: true
-        )
-        guard confirmed else { return }
         openInTerminal(.uninstall)
     }
 
@@ -1634,21 +1736,7 @@ final class SboxViewModel: ObservableObject {
         }
 
         if !isMounted(path) {
-            // Ask about access first. The restart question (with the live session count) comes from
-            // performMountChange, which tries --no-restart and only restarts after a second confirmation.
-            let shown = Self.displayPath(path)
-            var message = "This gives agents in \(vmName) read and write access to the folder."
-            if status?.vmStatus == "Running" {
-                message += " \(vmName) is running, so it restarts to add the folder (about 10 seconds). If agents are connected, you are asked again before it restarts."
-            }
-            let confirmed = await confirmFloatingAlert(
-                title: "Mount \(shown) in \(vmName)?",
-                message: message,
-                confirmTitle: "Mount",
-                destructive: true
-            )
-            guard confirmed else { return }
-            guard await performMountChange(subcommand: "mount", path: path, verb: "mount") else { return }
+            guard await mountWithSingleConfirmation(path) else { return }
         }
 
         setCurrentFolder(path)
@@ -1776,7 +1864,7 @@ final class SboxViewModel: ObservableObject {
         guard sessions > 0 else { return true }
         return await confirmFloatingAlert(
             title: "Quit sbox?",
-            message: "\(sessions) active session(s) are connected. Quitting stops the SSH broker (host sbox) and disconnects them.",
+            message: "\(Self.sessionPhrase(sessions)) connected. Quitting stops the SSH broker (host sbox) and disconnects them.",
             confirmTitle: "Quit",
             destructive: true
         )
@@ -2508,11 +2596,25 @@ private struct NoticeBox<Content: View>: View {
 
 /// The folders mounted in sbox-dev, as a single-selection list in the style of Control Centre's
 /// Wi-Fi networks. The selected folder is where new agent sessions and shells start.
+/// The folder list draws its own row highlight, so the system focus ring around the list is hidden
+/// where SwiftUI allows it (macOS 14 and later). On macOS 13 the ring stays, which is still accessible.
+private struct NoFocusRing: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(macOS 14.0, *) {
+            content.focusEffectDisabled()
+        } else {
+            content
+        }
+    }
+}
+
 private struct FolderListModule: View {
     @ObservedObject var viewModel: SboxViewModel
 
     private static let rowHeight: CGFloat = 40
     private static let maxListHeight: CGFloat = 180
+
+    @FocusState private var listFocused: Bool
 
     private var folders: [(path: String, isDefault: Bool)] {
         viewModel.mountedFoldersForMenu
@@ -2525,6 +2627,44 @@ private struct FolderListModule: View {
     /// Shrinks to fit a short list; about four and a half rows when longer, so the scroll shows.
     private var listHeight: CGFloat {
         min(CGFloat(max(folders.count, 1)) * Self.rowHeight, Self.maxListHeight)
+    }
+
+    private var showsKeyboardHighlight: Bool {
+        (listFocused || viewModel.forcesFolderKeyboardHighlight) && !isDisabled
+    }
+
+    /// The first press highlights the current folder (or the first row); later presses move by one row.
+    private func moveHighlight(_ direction: MoveCommandDirection) {
+        let paths = folders.map(\.path)
+        guard !paths.isEmpty, !isDisabled else { return }
+        let next: String
+        if let current = viewModel.folderKeyboardHighlight, let index = paths.firstIndex(of: current) {
+            switch direction {
+            case .up: next = paths[max(index - 1, 0)]
+            case .down: next = paths[min(index + 1, paths.count - 1)]
+            default: return
+            }
+        } else {
+            guard direction == .up || direction == .down else { return }
+            next = paths.first(where: { viewModel.isCurrentFolder($0) }) ?? paths[0]
+        }
+        guard next != viewModel.folderKeyboardHighlight else { return }
+        viewModel.folderKeyboardHighlight = next
+        if NSWorkspace.shared.isVoiceOverEnabled {
+            let name = URL(fileURLWithPath: next).lastPathComponent
+            let suffix = viewModel.isCurrentFolder(next) ? ", selected" : ""
+            NSAccessibility.post(
+                element: NSApp.keyWindow as Any,
+                notification: .announcementRequested,
+                userInfo: [.announcement: name + suffix, .priority: NSAccessibilityPriorityLevel.high.rawValue]
+            )
+        }
+    }
+
+    private func chooseHighlighted() {
+        guard !isDisabled, let path = viewModel.folderKeyboardHighlight,
+              folders.contains(where: { $0.path == path }) else { return }
+        Task { await viewModel.selectFolderFlow(path) }
     }
 
     var body: some View {
@@ -2543,6 +2683,7 @@ private struct FolderListModule: View {
             }
 
             VStack(spacing: 0) {
+                ScrollViewReader { proxy in
                 ScrollView(.vertical) {
                     LazyVStack(spacing: 0) {
                         if folders.isEmpty {
@@ -2556,9 +2697,12 @@ private struct FolderListModule: View {
                                 viewModel: viewModel,
                                 path: entry.path,
                                 isDefault: entry.isDefault,
-                                isSelected: viewModel.isCurrentFolder(entry.path)
+                                isSelected: viewModel.isCurrentFolder(entry.path),
+                                isKeyboardHighlighted: showsKeyboardHighlight
+                                    && viewModel.folderKeyboardHighlight == entry.path
                             )
                             .frame(height: Self.rowHeight)
+                            .id(entry.path)
                         }
                     }
                     .padding(.horizontal, 4)
@@ -2566,6 +2710,37 @@ private struct FolderListModule: View {
                 .frame(height: listHeight)
                 .accessibilityElement(children: .contain)
                 .accessibilityLabel("Folders in \(viewModel.vmName)")
+                // Wi-Fi style keyboard use: Up and Down move a highlight, Return or Space chooses it.
+                // Only plain keys are handled, so ⌘, and ⌘Q still reach the menu. VoiceOver users
+                // keep the row buttons themselves (VO-Space), and hear the highlighted folder announced.
+                .focusable(!isDisabled && !folders.isEmpty)
+                .focused($listFocused)
+                .modifier(NoFocusRing())
+                .onMoveCommand { direction in
+                    moveHighlight(direction)
+                }
+                .onCommand(#selector(NSResponder.insertNewline(_:))) {
+                    chooseHighlighted()
+                }
+                .background {
+                    if listFocused {
+                        Button("") { chooseHighlighted() }
+                            .keyboardShortcut(.space, modifiers: [])
+                            .opacity(0)
+                            .frame(width: 0, height: 0)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .onChange(of: viewModel.folderKeyboardHighlight) { path in
+                    guard let path else { return }
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        proxy.scrollTo(path)
+                    }
+                }
+                .onChange(of: listFocused) { focused in
+                    if !focused { viewModel.folderKeyboardHighlight = nil }
+                }
+                }
 
                 Divider()
                     .padding(.horizontal, PaneMetrics.moduleInset)
@@ -2589,9 +2764,16 @@ private struct FolderRow: View {
     let path: String
     let isDefault: Bool
     let isSelected: Bool
+    var isKeyboardHighlighted: Bool = false
 
     @Environment(\.isEnabled) private var isEnabled
     @StateObject private var hover = HoverState()
+
+    private var highlightFill: AnyShapeStyle {
+        guard isEnabled else { return AnyShapeStyle(Color.clear) }
+        // Same fill as hover, as in the Wi-Fi list.
+        return isKeyboardHighlighted || hover.isHovered ? AnyShapeStyle(.quaternary) : AnyShapeStyle(Color.clear)
+    }
 
     private var name: String {
         URL(fileURLWithPath: path).lastPathComponent
@@ -2642,7 +2824,7 @@ private struct FolderRow: View {
             .contentShape(Rectangle())
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(hover.isHovered && isEnabled ? AnyShapeStyle(.quaternary) : AnyShapeStyle(Color.clear))
+                    .fill(highlightFill)
             )
         }
         .buttonStyle(.plain)
@@ -3851,7 +4033,7 @@ private struct MaintenanceSettingsView: View {
                     .disabled(viewModel.isBusy)
                 }
             } footer: {
-                Text("Removes sbox VMs, the SSH broker and shell hooks.")
+                Text("Removes sbox VMs, the SSH broker and shell hooks. Terminal lists everything first and asks you to confirm.")
                     .foregroundStyle(.secondary)
             }
         }
