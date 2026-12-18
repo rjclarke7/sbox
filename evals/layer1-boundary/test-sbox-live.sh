@@ -205,6 +205,15 @@ if LIMA_HOME="$TMP_LIMA" "$SCRIPT_DIR/test-sudo-approval.sh" sbox-dev "$APPROVAL
 else
   fail "test-sudo-approval.sh failed for sbox-dev"
 fi
+# The Mac side for real: broker relay, sbox approvals/approve/deny on a pty, relay restart, no broker
+CLI_BROKER_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
+run_sbox config --broker-port "$CLI_BROKER_PORT" --no-restart >/dev/null
+if HOME="$TMP_HOME" AGENT_SANDBOX_STATE_ROOT="$TMP_STATE" LIMA_HOME="$TMP_LIMA" SBOX_NO_LAUNCHD=1 \
+   "$SCRIPT_DIR/test-sudo-approval.sh" sbox-dev "$APPROVAL_KEY" --cli "$SBOX_BIN"; then
+  pass "sbox approvals/approve/deny and the broker relay work against sbox-dev"
+else
+  fail "sbox approvals/approve/deny or the broker relay failed against sbox-dev"
+fi
 
 # 2c. uid 0 passthrough: Lima's boot scripts (sudo -iu as root) and graceful stop work with the plugin,
 #     and approval still works after a stop/start

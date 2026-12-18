@@ -21,6 +21,7 @@ TEST_SECURITY="$REPO_ROOT/evals/layer1-boundary/test-security.sh"
 TEST_CAPABILITIES="$REPO_ROOT/evals/layer1-boundary/test-capabilities.sh"
 TEST_SUDO_APPROVAL="$REPO_ROOT/evals/layer1-boundary/test-sudo-approval.sh"
 APPROVALD_CORE_TEST="$SCRIPT_DIR/approvald_core_test.py"
+APPROVALS_HOST_TEST="$SCRIPT_DIR/approvals_host_test.py"
 LIMA_YAML="$SKILL_DIR/assets/lima-dev.yaml"
 SKILL_MD="$SKILL_DIR/SKILL.md"
 SBOX_SWIFT="$SKILL_DIR/menubar/SboxMenu.swift"
@@ -454,6 +455,17 @@ if command -v ssh-keygen >/dev/null 2>&1; then
       fail "approvald: ${ad_line#BAD }"
     fi
   done <<<"$APPROVALD_OUT"
+  # Host side (scripts/sbox): manager, windows, sudo -n rule, inert rendering, audit log, RPCs, TTY gate
+  APPROVALS_HOST_TMP="$TMP_ROOT/approvals-host"
+  mkdir -p "$APPROVALS_HOST_TMP"
+  APPROVALS_HOST_OUT="$(PYTHONPYCACHEPREFIX="$TMP_ROOT/pycache" python3 "$APPROVALS_HOST_TEST" "$SBOX" "$LIMA_YAML" "$APPROVALS_HOST_TMP" 2>&1 || echo "BAD host approvals test crashed")"
+  while IFS= read -r ah_line; do
+    if [[ "$ah_line" == "ok "* ]]; then
+      pass "host approvals: ${ah_line#ok }"
+    else
+      fail "host approvals: ${ah_line#BAD }"
+    fi
+  done <<<"$APPROVALS_HOST_OUT"
 else
   echo "  [SKIP] ssh-keygen not available for the approvald signature tests"
 fi

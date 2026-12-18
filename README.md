@@ -136,6 +136,8 @@ skills/agent-sandbox-bootstrap/scripts/sbox export-script --out /tmp/sbox-bootst
 | `sbox mount [dir]` / `sbox unmount [dir]` | Add or remove a host folder from `sbox-dev`. If `sbox-dev` is running this restarts it, which **ends every session in it**: `--restart` does so without asking, `--no-restart` saves nothing and exits (code 25) so you can retry later. `sbox mounts` lists all |
 | `sbox config [opts]` | View or update `--default-workspace`, `--idle-timeout`, `--cpus`, `--memory`, `--disk`, or `--broker-port` (`--json` supported) |
 | `sbox ui [start\|stop\|rebuild\|status]` | Manage the native SwiftUI Menu Bar app (`SboxMenu.app`) |
+| `sbox approvals [--json] [--watch]` | List guest `sudo` requests waiting for your Mac, active 15 minute windows and the last 10 decisions (works without the broker by connecting to the VM itself) |
+| `sbox approve <id> [--window]` / `sbox deny <id>` | Approve (after retyping the id) or refuse a pending guest `sudo` request. Real terminal only, never from a script or the guest. `--window` also allows any root command from that session for 15 minutes |
 | `sbox claude` / `sbox agy` / `sbox codex` | Launch an agent inside `sbox-dev` *(requires CWD inside a mounted folder; trailing args pass verbatim)* |
 | `sbox` *(or `sbox shell`)* | Open an interactive shell inside `sbox-dev` *(at mirrored CWD, or `~/sbox-workspace` when outside mounted dirs)* |
 | `sbox --host <claude\|agy\|codex> ...` | One-shot unsandboxed run on your Mac without turning off global sandboxing |

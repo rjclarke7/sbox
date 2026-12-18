@@ -7,14 +7,26 @@ set -euo pipefail
 # over `limactl shell ... socat` and signs decisions with the host key, exactly as the broker will.
 # Set SBOX_SUDO_TIMEOUT=10 when the VM is created so the timeout case stays short.
 #
-# Usage: test-sudo-approval.sh <instance> <approval-private-key> [--quick]
-#   --quick   only the status socket and allow-once checks (used again after a stop/start)
+# Usage: test-sudo-approval.sh <instance> <approval-private-key> [--quick] [--cli <sbox>]
+#   --quick       only the status socket and allow-once checks (used again after a stop/start)
+#   --cli <sbox>  instead, the Mac side for real: `sbox _broker` relays and `sbox approve`/`deny` driven
+#                 through a pty. Needs HOME, AGENT_SANDBOX_STATE_ROOT, LIMA_HOME and SBOX_NO_LAUNCHD=1
+#                 exported for the isolated sbox install, a free broker_port in its config, and no other
+#                 broker running for that state root.
 
-[[ $# -ge 2 ]] || { echo "Usage: test-sudo-approval.sh <instance> <approval-private-key> [--quick]" >&2; exit 1; }
+[[ $# -ge 2 ]] || { echo "Usage: test-sudo-approval.sh <instance> <approval-private-key> [--quick] [--cli <sbox>]" >&2; exit 1; }
 INSTANCE="$1"
 APPROVAL_KEY="$2"
+shift 2
 QUICK=0
-[[ "${3:-}" == "--quick" ]] && QUICK=1
+SBOX_CLI=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --quick) QUICK=1; shift ;;
+    --cli) SBOX_CLI="${2:?--cli needs the sbox path}"; shift 2 ;;
+    *) echo "Unknown option: $1" >&2; exit 1 ;;
+  esac
+done
 
 PASS_COUNT=0
 FAIL_COUNT=0
@@ -27,7 +39,263 @@ trap 'rm -rf "$TMP_HOST"' EXIT
 guest() { limactl shell --tty=false "$INSTANCE" -- "$@"; }
 guest_status() { guest socat -t 10 -u UNIX-CONNECT:/run/sbox-status.sock STDOUT; }
 
-echo "=== Layer 1 Guest Sudo Approval Evals: ${INSTANCE} (quick=${QUICK}) ==="
+echo "=== Layer 1 Guest Sudo Approval Evals: ${INSTANCE} (quick=${QUICK} cli=${SBOX_CLI:+yes}) ==="
+
+if [[ -n "$SBOX_CLI" ]]; then
+  CLI_DRIVER="$TMP_HOST/cli_driver.py"
+  cat > "$CLI_DRIVER" <<'PYEOF'
+import json, os, select, signal, socket, subprocess, sys, time
+
+inst, sbox = sys.argv[1:3]
+SHELL = ["limactl", "shell", "--tty=false", inst, "--"]
+STATE = os.environ["AGENT_SANDBOX_STATE_ROOT"]
+broker = None
+
+
+def out(ok, label):
+    print(("ok " if ok else "BAD ") + label, flush=True)
+
+
+def run_sbox(*args, timeout=60):
+    return subprocess.run([sbox] + list(args), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+
+
+def snapshot():
+    r = run_sbox("approvals", "--json")
+    try:
+        return json.loads(r.stdout.splitlines()[0])
+    except (ValueError, IndexError):
+        return {}
+
+
+def wait_pending(marker, timeout=60):
+    end = time.time() + timeout
+    while time.time() < end:
+        for rec in snapshot().get("pending", []):
+            if marker in rec.get("command_line", ""):
+                return rec
+        time.sleep(1)
+    return None
+
+
+def recent_for(marker):
+    for d in snapshot().get("recent", []):
+        if marker in (d.get("command_line") or ""):
+            return d
+    return None
+
+
+def pty_run(args, answer=None, wait_for="Type the request id", timeout=90):
+    """Run the real CLI on a pty (stdin and stdout are a TTY); type `answer` once `wait_for` shows."""
+    m, s = os.openpty()
+    p = subprocess.Popen([sbox] + list(args), stdin=s, stdout=s, stderr=s, close_fds=True, start_new_session=True)
+    os.close(s)
+    buf, sent, end = b"", False, time.time() + timeout
+    while time.time() < end:
+        r, _, _ = select.select([m], [], [], 0.2)
+        if r:
+            try:
+                chunk = os.read(m, 4096)
+            except OSError:
+                chunk = b""
+            if not chunk:
+                break
+            buf += chunk
+        if answer is not None and not sent and wait_for.encode() in buf:
+            os.write(m, (answer + "\n").encode())
+            sent = True
+        if not r and p.poll() is not None:
+            break
+    try:
+        p.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+    os.close(m)
+    return p.returncode, buf.decode("utf-8", "replace")
+
+
+def sudo(marker, *cmd, noninteractive=False):
+    argv = SHELL + ["sudo"] + (["-n"] if noninteractive else []) + ["--", "/bin/sh", "-c", 'exec "$@"', marker] + list(cmd)
+    return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+
+def session(script, *args):
+    """One ssh session (one session key) running several sudo calls."""
+    return subprocess.Popen(SHELL + ["bash", "-c", script, "_"] + list(args), stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+
+def finish(p, timeout=120):
+    try:
+        so, se = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        so, se = p.communicate()
+        return 999, so, se + " (killed after timeout)"
+    return p.returncode, so, se
+
+
+def rpc(method, params):
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(30)
+    s.connect(os.path.join(STATE, "broker.sock"))
+    s.sendall((json.dumps({"method": method, "params": params}) + "\n").encode())
+    data = b""
+    while not data.endswith(b"\n"):
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+    s.close()
+    return json.loads(data or b"{}")
+
+
+def start_broker():
+    global broker
+    broker = subprocess.Popen([sbox, "_broker", "--foreground"], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=open(os.path.join(STATE, "l1-broker.log"), "ab"))
+    end = time.time() + 60
+    while time.time() < end:
+        snap = snapshot()
+        if snap.get("source") == "broker" and any(r.get("instance") == inst and r.get("connected") for r in snap.get("relays", [])):
+            return True
+        time.sleep(1)
+    return False
+
+
+def stop_broker():
+    global broker
+    if broker is not None:
+        broker.send_signal(signal.SIGTERM)
+        try:
+            broker.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            broker.kill()
+            broker.wait()
+        broker = None
+
+
+tag = "sbox-l1cli-%d" % os.getpid()
+try:
+    out(start_broker(), "broker relay connected to %s (no ssh session or forward counted)" % inst)
+    st = rpc("status", {})
+    out(st.get("active_ssh_connections") == 0 and st.get("active_cli_sessions") == 0,
+        "the approval relay is not counted as a session (%s)" % {k: st.get(k) for k in ("active_ssh_connections", "active_cli_sessions")})
+
+    r = subprocess.run([sbox, "approve", "deadbeef"], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    out(r.returncode == 2 and "real terminal" in r.stderr, "sbox approve refuses without a TTY")
+
+    # allow once, then the same session is asked again
+    m1, m2 = tag + "-once1", tag + "-once2"
+    p = session('sudo -- /bin/sh -c \'exec "$@"\' "$1" id -u; sleep 3; sudo -- /bin/sh -c \'exec "$@"\' "$2" id -u; echo "second=$?"', m1, m2)
+    rec = wait_pending(m1)
+    out(rec is not None, "allow once: request listed by 'sbox approvals'")
+    if rec:
+        rc, txt = pty_run(["approve", rec["id"]], answer=rec["id"])
+        out(rc == 0 and "Approved %s once" % rec["id"] in txt, "sbox approve <id> with the id retyped on a pty (rc=%s)" % rc)
+    rec2 = wait_pending(m2)
+    out(rec2 is not None, "allow once does not cover the next sudo in the same session (asked again)")
+    if rec2:
+        rc, txt = pty_run(["approve", rec2["id"]], answer="wrong")
+        out(rc == 1 and "Not approved" in txt and wait_pending(m2, 5) is not None, "a mistyped id approves nothing")
+        rc, txt = pty_run(["deny", rec2["id"]])
+        out(rc == 0 and "Denied" in txt, "sbox deny <id> on a pty (rc=%s)" % rc)
+    rc, so, se = finish(p)
+    out(so.splitlines()[:1] == ["0"] and "second=1" in so and "denied by user" in se,
+        "first sudo ran as root, second was denied (out=%r err=%r)" % (so, se.strip()[-200:]))
+
+    # timeout: nobody answers
+    mt = tag + "-timeout"
+    p = sudo(mt, "true")
+    out(wait_pending(mt) is not None, "timeout: request listed")
+    rc, so, se = finish(p, timeout=200)
+    d = recent_for(mt)
+    out(rc != 0 and "timed out waiting for approval on your Mac" in se and d is not None and d.get("decision") == "timeout",
+        "timeout: unanswered request refused and recorded (%s)" % (d,))
+
+    # sudo -n with the broker up: denied at once by the host, never listed
+    mn = tag + "-n"
+    t0 = time.time()
+    rc, so, se = finish(sudo(mn, "true", noninteractive=True), timeout=60)
+    d = recent_for(mn)
+    out(rc != 0 and "denied by user" in se and time.time() - t0 < 15 and d and d.get("decided_by") == "noninteractive",
+        "sudo -n without a window is denied at once by the host (%.1fs, %s)" % (time.time() - t0, d))
+
+    # window: session A covered, session B not, revoke ends it
+    wa1, wa2, wa3, wb = tag + "-wa1", tag + "-wa2", tag + "-wa3", tag + "-wb"
+    pa = session('s() { m="$1"; shift; sudo "$@" -- /bin/sh -c \'exec "$@"\' "$m" true; }; '
+                 's "$1"; echo "a1=$?"; sleep 3; s "$2"; echo "a2=$?"; sleep 3; s "$4" -n; echo "an=$?"; '
+                 'sleep 30; s "$3"; echo "a3=$?"', wa1, wa2, wa3, tag + "-wan")
+    rec = wait_pending(wa1)
+    if rec:
+        rc, txt = pty_run(["approve", rec["id"], "--window"], answer=rec["id"])
+        out(rc == 0 and "15 minutes" in txt, "sbox approve --window (rc=%s)" % rc)
+    time.sleep(8)
+    d2 = recent_for(wa2)
+    out(d2 is not None and d2.get("decided_by") == "window", "the same session inside the window is allowed without asking (%s)" % (d2,))
+    pb = sudo(wb, "true")
+    recb = wait_pending(wb)
+    out(recb is not None, "another session (B) is still asked while A has a window")
+    if recb:
+        pty_run(["deny", recb["id"]])
+    finish(pb)
+    snap = snapshot()
+    wins = [w for w in snap.get("windows", []) if w.get("instance") == inst]
+    rv = rpc("approvals.revoke", {"vm_id": wins[0]["vm_id"], "session_key": wins[0]["session_key"]}) if wins else {}
+    out(rv.get("revoked") is True, "approvals.revoke ends the window")
+    rec3 = wait_pending(wa3, 60)
+    out(rec3 is not None, "after revoke the same session is asked again")
+    if rec3:
+        pty_run(["deny", rec3["id"]])
+    rc, so, se = finish(pa)
+    out("a1=0" in so and "a2=0" in so and "an=0" in so and "a3=1" in so,
+        "window session results: allowed, allowed, sudo -n allowed inside the window, denied after revoke (%r)" % so)
+
+    # relay killed: the broker reconnects and the request can still be denied
+    kill = subprocess.run(["pkill", "-TERM", "-P", str(broker.pid), "-f", "approval-host.sock"])
+    out(kill.returncode == 0, "killed the broker's relay")
+    mk = tag + "-relay"
+    p = sudo(mk, "true")
+    reck = wait_pending(mk, 90)
+    out(reck is not None, "relay reconnected and re-listed the pending request")
+    if reck:
+        pty_run(["deny", reck["id"]])
+    rc, so, se = finish(p)
+    out(rc != 0 and "denied by user" in se, "deny after relay reconnect (rc=%s err=%r)" % (rc, se.strip()[-200:]))
+
+    # broker stopped: the CLI opens its own relay and signs directly
+    stop_broker()
+    out(not os.path.exists(os.path.join(STATE, "broker.sock")), "broker stopped")
+    md = tag + "-direct"
+    p = sudo(md, "id", "-u")
+    recd = None
+    end = time.time() + 60
+    while recd is None and time.time() < end:
+        snap = snapshot()
+        recd = next((r for r in snap.get("pending", []) if md in r.get("command_line", "")), None)
+        time.sleep(1)
+    out(recd is not None and snap.get("source") == "direct", "without the broker 'sbox approvals' reads the VM directly")
+    if recd:
+        rc, txt = pty_run(["approve", recd["id"], "--window"], answer=recd["id"])
+        out(rc != 0 and "needs the sbox broker" in txt, "--window is refused without the broker")
+        rc, txt = pty_run(["approve", recd["id"]], answer=recd["id"])
+        out(rc == 0 and "Approved" in txt, "sbox approve works without the broker (rc=%s)" % rc)
+    rc, so, se = finish(p)
+    out(rc == 0 and so.strip() == "0", "direct approval ran the command as root (rc=%s out=%r)" % (rc, so.strip()))
+    log = os.path.join(STATE, "approvals.log")
+    out(os.path.exists(log) and oct(os.stat(log).st_mode & 0o777) == "0o600", "approvals.log exists and is 0600")
+finally:
+    stop_broker()
+PYEOF
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    if [[ "$line" == "ok "* ]]; then pass "${line#ok }"; else fail "${line#BAD }"; fi
+  done < <(python3 "$CLI_DRIVER" "$INSTANCE" "$SBOX_CLI" 2>&1 || echo "BAD CLI driver crashed")
+  echo "Layer 1 Guest Sudo Approval (CLI) Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed."
+  [[ "$FAIL_COUNT" -eq 0 ]]
+  exit $?
+fi
 
 [[ -f "$APPROVAL_KEY" && -f "$APPROVAL_KEY.pub" ]] || { echo "Missing approval key $APPROVAL_KEY" >&2; exit 1; }
 HOST_FP="$(ssh-keygen -lf "$APPROVAL_KEY.pub" | awk '{print $2}')"
