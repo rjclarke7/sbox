@@ -4,18 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import collections
 from contextlib import contextmanager
 import datetime
 import errno
 import fcntl
 import glob
 import hashlib
+import hmac
 import inspect
 import json
 import os
 from pathlib import Path
 import plistlib
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -36,6 +39,12 @@ MIN_LIMA_VERSION = "2.3.0"
 ALLOWED_AGENTS = ("claude", "codex", "agy")
 BASE_NAMES = ("sbox-base", "sbox-base-clean", "sbox-base-new", "sbox-base-next", "sbox-base-stage", "sbox-base-clean-stage")
 DEV_INSTANCE = "sbox-dev"
+# Guest sudo model sealed into bases and copied to instance meta. "approve-v1": guest sudo goes
+# through the sbox approval plugin and every escalation is signed by the Mac's approval key.
+SUDO_MODEL = "approve-v1"
+SEAL_VERSION = 3
+APPROVAL_PUBKEY_RE = re.compile(r"\Assh-ed25519 [A-Za-z0-9+/=]+\Z")
+GUEST_STATUS_CMD = ("socat", "-t", "10", "-u", "UNIX-CONNECT:/run/sbox-status.sock", "STDOUT")
 ALLOWED_LOCK_NAMES = frozenset({"sbox-dev", "base", "broker"})
 DESKTOP_AUTH_PATHS = (
     ".gemini/jetski-standalone-oauth-token-unified",
@@ -138,6 +147,62 @@ def get_lima_home() -> str:
     return os.environ.get("LIMA_HOME") or os.path.expanduser("~/.lima")
 
 
+def approval_key_path() -> str:
+    """Private key the Mac signs guest sudo decisions with (never mounted, never sent to a guest)."""
+    return os.path.join(get_state_root(), "approval", "host_ed25519")
+
+
+def ensure_approval_key() -> str:
+    """Create ${STATE_ROOT}/approval/host_ed25519 (0600 in a 0700 dir) if missing; return the public key."""
+    state_root = get_state_root()
+    key_dir = os.path.dirname(approval_key_path())
+    key = approval_key_path()
+    for d in (state_root, key_dir):
+        if os.path.islink(d):
+            die(f"Refusing symlinked approval key directory: {d}")
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        st = os.lstat(d)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            die(f"Unsafe approval key directory ownership or type: {d}")
+        os.chmod(d, 0o700)
+    if not os.path.lexists(key):
+        if not shutil.which("ssh-keygen"):
+            die("ssh-keygen not found; it is needed to create the sudo approval key.")
+        r = subprocess.run(
+            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "sbox-approval", "-f", key],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+        )
+        if r.returncode != 0:
+            die(f"Could not create the sudo approval key: {(r.stderr or r.stdout).strip()}")
+    for path in (key, key + ".pub"):
+        if not is_owned_regular_file(path):
+            die(f"Missing or unsafe sudo approval key file: {path}")
+    os.chmod(key, 0o600)
+    return read_approval_pubkey()
+
+
+def read_approval_pubkey() -> str:
+    pub_path = approval_key_path() + ".pub"
+    if not is_owned_regular_file(pub_path):
+        return ""
+    with open(pub_path, "r", encoding="ascii", errors="replace") as fh:
+        parts = fh.read(4096).split()
+    pub = " ".join(parts[:2])
+    return pub if APPROVAL_PUBKEY_RE.match(pub) else ""
+
+
+def ssh_pubkey_fingerprint(pub: str) -> str:
+    """OpenSSH-style SHA256 fingerprint of "ssh-ed25519 <base64>"; "" when malformed."""
+    parts = pub.split()
+    if len(parts) < 2:
+        return ""
+    try:
+        blob = base64.b64decode(parts[1], validate=True)
+    except (ValueError, TypeError):
+        return ""
+    return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode("ascii").rstrip("=")
+
+
 def usage() -> None:
     sys.stdout.write(
         """Usage:
@@ -163,6 +228,12 @@ Global Switch, Mounts, Config & Status:
   sbox config [--default-workspace <dir>] [--idle-timeout <min>] [--cpus <n>] [--memory <gib>] [--disk <gib>] [--broker-port <p>] [--restart|--no-restart] [--json]
                                           View or update sbox configuration
   sbox ui [start|stop|rebuild|status]     Manage the macOS Menu Bar app (SboxMenu.app)
+
+Guest sudo approvals (each sudo in sbox-dev waits for your Mac):
+  sbox approvals [--json] [--watch]       List pending sudo requests, active 15 minute windows and recent decisions
+  sbox approve <id> [--window]            Approve one request after retyping its id (real terminal only);
+                                          --window also allows any root command from that session for 15 minutes
+  sbox deny <id>                          Refuse a pending sudo request (real terminal only)
 
 Port Forwarding & Lifecycle:
   sbox [--strict|--vm-dev] [--allow-strict] forward <port|host:guest>...
@@ -383,6 +454,103 @@ def prepare_lima_yaml_for_host(yaml_content: str) -> str:
     return updated
 
 
+# Guest components (assets/guest) reach a guest only while a fresh image is built: the temporary
+# base VM of `sbox update`, or a VM made by an exported bootstrap script. They are copied to a new
+# private temp dir (never under the state root) that is mounted read-only at /mnt/sbox-guest-src
+# for first-boot provisioning, which checks them against SBOX_GUEST_SHA256 and bakes them into the
+# image. The mount is removed before the image is sealed or handed over, so clones never see it.
+GUEST_FILES = ("sbox_approval.c", "sbox-approvald.py", "sbox-status.sh", "sbox-sudo-failsafe.sh", "sbox-apply-mounts.py")
+
+
+def read_guest_files(skill_dir: Path) -> Dict[str, bytes]:
+    src = skill_dir / "assets" / "guest"
+    out: Dict[str, bytes] = {}
+    for name in GUEST_FILES:
+        p = src / name
+        if p.is_symlink() or not p.is_file():
+            die(f"Missing guest component: {p} (reinstall sbox)")
+        out[name] = p.read_bytes()
+    return out
+
+
+def guest_files_digest(guest_dir: Path) -> str:
+    """One sha256 over the guest components (for the seal); '' if any is missing."""
+    h = hashlib.sha256()
+    for name in GUEST_FILES:
+        p = guest_dir / name
+        if p.is_symlink() or not p.is_file():
+            return ""
+        h.update(name.encode("ascii") + b"\0" + hashlib.sha256(p.read_bytes()).hexdigest().encode("ascii") + b"\n")
+    return h.hexdigest()
+
+
+def stage_guest_files(files: Dict[str, bytes], state_root: str) -> Tuple[str, List[str]]:
+    """Write the guest components to a new private temp dir for the read-only build mount.
+
+    Returns (dir, extra `limactl create` args). The dir is never the state root or inside it.
+    """
+    tmp = os.path.realpath(tempfile.mkdtemp(prefix="sbox-guest-"))
+    root = os.path.realpath(state_root)
+    if tmp == root or tmp.startswith(root.rstrip("/") + "/") or root.startswith(tmp + "/"):
+        shutil.rmtree(tmp, ignore_errors=True)
+        die(f"Refusing to stage guest components at {tmp}: it overlaps the state root {root}")
+    sums: List[str] = []
+    for name in sorted(files):
+        path = os.path.join(tmp, name)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(files[name])
+        sums.append(f"{name}={hashlib.sha256(files[name]).hexdigest()}")
+    mount = {"location": tmp, "mountPoint": "/mnt/sbox-guest-src", "writable": False}
+    return tmp, ["--set", ".mounts += [" + json.dumps(mount) + "]", "--param", "SBOX_GUEST_SHA256=" + " ".join(sums)]
+
+
+def check_guest_build(inst: str, files: Dict[str, bytes]) -> str:
+    """In a freshly provisioned guest, check the baked guest components match `files`. Returns '' or an error."""
+    script = (
+        'fail() { echo "ERROR: $*" >&2; exit 1; }\n'
+        '[[ -f /etc/agent-sandbox-provisioned ]] || fail "first-boot provisioning did not complete"\n'
+        'cd /usr/local/share/sbox/guest || fail "guest components were not baked into the image"\n'
+        'sha256sum --quiet --strict -c SHA256SUMS || fail "baked guest components fail their sha256 check"\n'
+        '[[ "$(wc -l < SHA256SUMS)" -eq "$#" ]] || fail "baked guest manifest has the wrong number of entries"\n'
+        'for want in "$@"; do grep -qxF -- "$want" SHA256SUMS || fail "baked guest manifest lacks: $want"; done\n'
+        'cmp -s sbox_approval.c /usr/local/src/sbox/sbox_approval.c && cmp -s sbox-approvald.py /usr/local/sbin/sbox-approvald \\\n'
+        '  && cmp -s sbox-status.sh /usr/local/sbin/sbox-status && cmp -s sbox-sudo-failsafe.sh /usr/local/sbin/sbox-sudo-failsafe \\\n'
+        '  && cmp -s sbox-apply-mounts.py /usr/local/sbin/sbox-apply-mounts.py || fail "installed guest components differ from the baked copy"\n'
+        '[[ -f /usr/libexec/sbox/sbox_approval.so ]] || fail "the sudo approval plugin was not built"\n'
+    )
+    want = [f"{hashlib.sha256(files[n]).hexdigest()}  {n}" for n in sorted(files)]
+    r = subprocess.run(
+        ["limactl", "shell", "--tty=false", inst, "--", "bash", "-euo", "pipefail", "-c", script, "_", *want],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True,
+    )
+    if r.returncode != 0:
+        return f"Guest components in '{inst}' failed verification: " + ((r.stderr or r.stdout).strip() or f"exit {r.returncode}")
+    return ""
+
+
+def drop_guest_build_mount(inst: str, guest_dir: str, keep_mounts: Sequence[str]) -> str:
+    """Remove the read-only guest build mount from stopped instance `inst`. Returns '' or an error."""
+    cmd = ["limactl", "edit", "--tty=false"]
+    for m in keep_mounts:
+        cmd.extend(["--mount-only", m])
+    if not keep_mounts:
+        cmd.append("--mount-none")
+    cmd.append(inst)
+    r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    if r.returncode != 0:
+        return f"Could not remove the guest build mount from '{inst}': " + ((r.stderr or r.stdout).strip() or f"exit {r.returncode}")
+    cfg = os.path.join(get_lima_home(), inst, "lima.yaml")
+    try:
+        with open(cfg, "r", encoding="utf-8", errors="surrogateescape") as f:
+            text = f.read()
+    except OSError as exc:
+        return f"Could not read {cfg} to confirm the guest build mount is gone: {exc}"
+    if guest_dir in text:
+        return f"'{inst}' still lists the guest build mount {guest_dir} after removal"
+    return ""
+
+
 def _matches_prefix(low_path: str, prefix: str) -> bool:
     return low_path == prefix or low_path.startswith(prefix + "/")
 
@@ -422,6 +590,10 @@ def _sensitive_reason(path_real: str, home_real: str) -> Optional[str]:
             return f"Refusing to mount sensitive hidden dotfile/dotdir under HOME: {path_real}"
         if top_low in ("go", "bin", "workspaces"):
             return f"Refusing to mount sensitive HOME directory '{top_low}': {path_real}"
+    # ${STATE_ROOT} holds the sudo approval key: never mount it, anything inside it, or any parent of it.
+    sr_low = os.path.realpath(get_state_root()).lower()
+    if sr_low not in ("", "/") and (_matches_prefix(ws_low, sr_low) or sr_low.startswith(ws_low.rstrip("/") + "/")):
+        return f"Refusing to mount sbox state (holds the sudo approval key) or a folder containing it: {path_real}"
     return None
 
 
@@ -480,8 +652,19 @@ def check_lima_version() -> str:
     return ver
 
 
+# Lima 2.3.1's `limactl list --json` puts each instance's full config on one line and fails with
+# "bufio.Scanner: token too long" once that line passes 64 KiB, which lima-dev.yaml now does.
+# Ask only for the fields sbox reads, in the same one-JSON-object-per-line shape.
+def lima_list_cmd() -> List[str]:
+    return [
+        "limactl", "list", "--format",
+        '{"name":{{json .Name}},"status":{{json .Status}},"disk":{{json .Disk}},'
+        '"errors":[{{range $i, $e := .Errors}}{{if $i}},{{end}}{{json (printf "%v" $e)}}{{end}}]}',
+    ]
+
+
 def lima_instance_status(target: str) -> Optional[str]:
-    r = subprocess.run(["limactl", "list", "--json"], capture_output=True, text=True)
+    r = subprocess.run(lima_list_cmd(), capture_output=True, text=True)
     for line in r.stdout.splitlines():
         line = line.strip()
         if not line:
@@ -496,6 +679,41 @@ def lima_instance_status(target: str) -> Optional[str]:
         if name == target:
             return str(obj.get("status") or obj.get("Status") or "Unknown")
     return None
+
+
+def _lima_instance_errors(target: str) -> str:
+    """Lima's own errors for an instance, formatted for an error message ('' when none)."""
+    r = subprocess.run(lima_list_cmd(), capture_output=True, text=True)
+    for line in r.stdout.splitlines():
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if isinstance(obj, dict) and obj.get("name") == target:
+            errs = obj.get("errors") or []
+            if errs:
+                return "; errors: " + " | ".join(str(e) for e in errs)[:600]
+    if r.stderr.strip():
+        msg = "; limactl: " + r.stderr.strip().splitlines()[-1][:300]
+        if "token too long" in r.stderr:
+            # Lima reads some instance files line by line (64 KiB limit); name the culprit.
+            long_files = []
+            root = get_lima_home()
+            for dirpath, _dirs, files in os.walk(root):
+                for fn in files:
+                    fp = os.path.join(dirpath, fn)
+                    try:
+                        if os.path.islink(fp) or os.path.getsize(fp) > 64 * 1024 * 1024:
+                            continue
+                        with open(fp, "rb") as fh:
+                            if any(len(line) > 65535 for line in fh):
+                                long_files.append(os.path.relpath(fp, root))
+                    except OSError:
+                        continue
+            if long_files:
+                msg += "; lines over 64 KiB in: " + ", ".join(sorted(long_files)[:8])
+        return msg
+    return ""
 
 
 def refresh_control_master(inst: str) -> None:
@@ -851,6 +1069,7 @@ def broker_rpc(
     params: Optional[Dict[str, object]] = None,
     *,
     timeout: float = 5.0,
+    max_bytes: int = 65536,
 ) -> Optional[Dict[str, object]]:
     """Send a JSON-line RPC to ${STATE_ROOT}/broker.sock. Returns None if broker is unavailable."""
     sock_path = os.path.join(get_state_root(), "broker.sock")
@@ -870,8 +1089,8 @@ def broker_rpc(
         sock.sendall(req.encode("utf-8"))
         chunks: List[bytes] = []
         total = 0
-        while total < 65536:
-            data = sock.recv(4096)
+        while total < max_bytes:
+            data = sock.recv(65536)
             if not data:
                 break
             chunks.append(data)
@@ -1378,26 +1597,38 @@ def validate_dev_vm_prestart(cfg: Dict[str, object]) -> None:
         )
 
 
+def _instance_uses_param(instance: str, name: str) -> bool:
+    """True when the instance's lima.yaml declares and uses PARAM_<name> (Lima rejects unused params)."""
+    lima_inst_yaml = os.path.join(get_lima_home(), instance, "lima.yaml")
+    if not is_owned_regular_file(lima_inst_yaml):
+        return False
+    with open(lima_inst_yaml, "r", encoding="utf-8", errors="surrogateescape") as f:
+        return f"PARAM_{name}" in f.read()
+
+
 def _apply_lima_mounts(instance: str, mounts: Sequence[str]) -> None:
     payload = [{"location": m, "writable": True} for m in mounts]
     expr = f".mounts = {json.dumps(payload)}"
-    _run_checked(["limactl", "edit", "--tty=false", instance, "--set", expr], capture=True)
+    cmd = ["limactl", "edit", "--tty=false", instance, "--set", expr]
+    if instance == DEV_INSTANCE and _instance_uses_param(instance, "SBOX_HOST_HOME"):
+        # The guest writes /etc/sbox/host-home from this param at boot (no guest sudo from the host).
+        cmd.extend(["--param", f"SBOX_HOST_HOME={canonicalize_dir(os.path.expanduser('~'))}"])
+    _run_checked(cmd, capture=True)
 
 
 def _ensure_dev_guest_mirrors(instance: str, home_real: str) -> None:
-    script = (
-        'want="$1"\n'
-        'cur="$(cat /etc/sbox/host-home 2>/dev/null || true)"\n'
-        'if [ "$cur" != "$want" ]; then\n'
-        '  sudo mkdir -p /etc/sbox\n'
-        '  printf "%s\\n" "$want" | sudo tee /etc/sbox/host-home >/dev/null\n'
-        'fi\n'
-        'sudo /usr/bin/python3 /usr/local/sbin/sbox-apply-mounts.py\n'
+    """Check that the guest mirrors this host HOME. Provisioning sets it up from SBOX_HOST_HOME at boot."""
+    r = subprocess.run(
+        ["limactl", "shell", "--tty=false", instance, "--", "cat", "/etc/sbox/host-home"],
+        capture_output=True,
+        text=True,
     )
-    _run_checked(
-        ["limactl", "shell", "--tty=false", instance, "--", "bash", "-euo", "pipefail", "-c", script, "_", home_real],
-        capture=True,
-    )
+    have = r.stdout.strip().rstrip("/") if r.returncode == 0 else ""
+    if have != home_real.rstrip("/"):
+        raise StepFailedError(
+            f"'{instance}' does not mirror host folders for {home_real} (guest has {have or 'none'}). "
+            "This VM predates guest sudo approval or was created for another HOME; run 'sbox update', then 'sbox refresh'."
+        )
 
 
 def _get_guest_home(instance: str) -> str:
@@ -1655,6 +1886,8 @@ def write_instance_meta(inst: str, workspace: str, mode: str, base_seal_file: st
                 meta["base_sealed_at"] = str(sdata["sealed_at"])
             if sdata.get("image_id"):
                 meta["base_image_id"] = str(sdata["image_id"])
+            if sdata.get("sudo_model"):
+                meta["sudo_model"] = str(sdata["sudo_model"])
             if mode == "vm-dev" and sdata.get("auth_id"):
                 meta["base_auth_id"] = str(sdata["auth_id"])
     meta_path = os.path.join(get_state_root(), "instances", f"{inst}.meta")
@@ -1744,12 +1977,14 @@ def write_seal(
 ) -> None:
     sealed_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     payload: Dict[str, object] = {
-        "version": 2,
+        "version": SEAL_VERSION,
         "sbox_version": SBOX_VERSION,
+        "sudo_model": SUDO_MODEL,
         "instance": instance,
         "agents": agents_clean.split(","),
         "agent_versions": agent_versions,
         "lima_yaml_sha256": sha256_file(lima_yaml),
+        "guest_sha256": guest_files_digest(lima_yaml.parent / "guest"),
         "contract_sha256": sha256_file(contract_md),
         "lima_version": lima_version,
         "image_id": image_id or uuid.uuid4().hex[:16],
@@ -1770,6 +2005,11 @@ def check_base_seal(seal_file: str, base_name: str, lima_yaml: Path, contract_md
         return
     if not isinstance(data, dict):
         die(f"Seal file {seal_file} is malformed; run 'sbox update' to rebuild '{base_name}'.")
+    if data.get("sudo_model") != SUDO_MODEL:
+        die(
+            f"Base VM '{base_name}' was built before guest sudo approval (its agents would have unrestricted root). "
+            "Run 'sbox update' to rebuild it, then 'sbox refresh' for existing sandboxes."
+        )
 
     base_lima_yaml = os.path.join(get_lima_home(), base_name, "lima.yaml")
     if os.path.isfile(base_lima_yaml):
@@ -1786,6 +2026,9 @@ def check_base_seal(seal_file: str, base_name: str, lima_yaml: Path, contract_md
     stored_contract = data.get("contract_sha256") or ""
     if stored_yaml and stored_yaml != cur_yaml:
         sys.stderr.write(f"WARNING: Base VM '{base_name}' was built with an older lima-dev.yaml; run 'sbox update' to refresh.\n")
+    stored_guest = data.get("guest_sha256") or ""
+    if stored_guest and stored_guest != guest_files_digest(lima_yaml.parent / "guest"):
+        sys.stderr.write(f"WARNING: Base VM '{base_name}' was built with older guest components; run 'sbox update' to refresh.\n")
     if stored_contract and stored_contract != cur_contract:
         sys.stderr.write(f"WARNING: Base VM '{base_name}' was built with an older escalation contract; run 'sbox update' to refresh.\n")
 
@@ -1935,6 +2178,49 @@ def _unescape_findmnt(s: str) -> str:
     )
 
 
+def read_guest_status(instance: str) -> Dict[str, object]:
+    """Read the guest's fixed, read-only status report (/run/sbox-status.sock). No guest sudo."""
+    try:
+        r = subprocess.run(
+            ["limactl", "shell", "--tty=false", instance, "--", *GUEST_STATUS_CMD],
+            capture_output=True, text=True, timeout=60,
+        )
+    except subprocess.TimeoutExpired:
+        raise StepFailedError(f"Timed out reading the guest status socket in '{instance}'")
+    lines = r.stdout.splitlines()
+    if r.returncode != 0 or not lines or lines[0].strip() != "sbox-status v1":
+        raise StepFailedError(
+            f"Guest status socket unavailable in '{instance}': this VM predates guest sudo approval "
+            "(or provisioning failed). Run 'sbox update', then 'sbox refresh'.",
+            (r.stderr or r.stdout or "").strip(),
+        )
+    kv: Dict[str, str] = {}
+    sections: Dict[str, List[str]] = {}
+    current = ""
+    for ln in lines[1:]:
+        if ln.startswith("--- "):
+            current = ln[4:].strip()
+            sections.setdefault(current, [])
+            continue
+        if current:
+            sections[current].append(ln)
+        else:
+            k, sep, v = ln.partition("=")
+            if sep:
+                kv[k.strip()] = v.strip()
+    sshd_vals: Dict[str, str] = {}
+    for sln in sections.get("sshd", []):
+        k, sep, v = sln.strip().partition(" ")
+        if sep:
+            sshd_vals[k.lower()] = v.strip().lower()
+    return {"kv": kv, "nft": "\n".join(sections.get("nft", [])), "sshd": sshd_vals}
+
+
+def _nft_counter(nft_text: str, name: str) -> int:
+    m = re.search(r"counter\s+" + re.escape(name) + r"\s*\{[^}]*packets\s+(\d+)", nft_text, re.DOTALL)
+    return int(m.group(1)) if m else -1
+
+
 def verify_instance(
     instance: str,
     *,
@@ -1942,6 +2228,7 @@ def verify_instance(
     expected_mount_paths: Optional[Sequence[str]] = None,
     strict: bool = False,
     quiet: bool = False,
+    expect_sudo_mode: Optional[str] = None,
 ) -> None:
     validate_name(instance)
     if not shutil.which("limactl"):
@@ -1998,6 +2285,35 @@ def verify_instance(
     if r_ssh.returncode != 0:
         fail((r_ssh.stderr or r_ssh.stdout or "SSH agent forwarding check failed").strip())
     emit("PASS: SSH agent forwarding disabled")
+
+    # 1b. Guest sudo approval model, from the read-only status socket
+    try:
+        guest_status = read_guest_status(instance)
+    except StepFailedError as exc:
+        fail(exc.message)
+    gkv: Dict[str, str] = guest_status["kv"]  # type: ignore[assignment]
+    if gkv.get("plugin_loaded") != "yes" or gkv.get("failsafe") != "no":
+        fail(
+            f"Guest sudo approval plugin not active (plugin_loaded={gkv.get('plugin_loaded')}, "
+            f"failsafe={gkv.get('failsafe')}); run 'sbox update', then 'sbox refresh'"
+        )
+    if gkv.get("approvald") != "active":
+        fail(f"Guest sbox-approvald is {gkv.get('approvald')!r}, expected 'active'")
+    want_mode = expect_sudo_mode
+    if want_mode is None and instance == DEV_INSTANCE and not strict:
+        want_mode = "approve"
+    if want_mode is not None and gkv.get("sudo_mode") != want_mode:
+        fail(f"Guest sudo mode is {gkv.get('sudo_mode')!r}, expected {want_mode!r}")
+    if want_mode == "approve":
+        want_fp = ssh_pubkey_fingerprint(read_approval_pubkey())
+        if not want_fp:
+            fail(f"Host sudo approval key missing: {approval_key_path()}.pub")
+        if gkv.get("signer_fingerprint") != want_fp:
+            fail(
+                f"Guest approval signer {gkv.get('signer_fingerprint')!r} does not match this Mac's key {want_fp!r}; "
+                "run 'sbox refresh'"
+            )
+    emit(f"PASS: Guest sudo goes through the approval plugin (mode {gkv.get('sudo_mode')})")
 
     # 2. Verify /tmp/lima and host HOME are NOT mounted, unescape findmnt \x20 paths, check mount count/target/RO
     r_mnt = subprocess.run(
@@ -2065,19 +2381,8 @@ def verify_instance(
             if len(host_only) != expected_mounts:
                 fail(f"Expected {expected_mounts} host virtiofs mount(s), found {len(host_only)}: {host_only}")
 
-        # Verify hardened guest sshd -T settings
-        r_sshd = subprocess.run(
-            ["limactl", "shell", "--tty=false", instance, "--", "sudo", "/usr/sbin/sshd", "-T"],
-            capture_output=True,
-            text=True,
-        )
-        if r_sshd.returncode != 0:
-            fail(f"Failed to query guest sshd -T inside '{instance}': {(r_sshd.stderr or r_sshd.stdout or '').strip()}")
-        sshd_vals: Dict[str, str] = {}
-        for sln in r_sshd.stdout.splitlines():
-            k, sep, v = sln.strip().partition(" ")
-            if sep:
-                sshd_vals[k.lower()] = v.strip().lower()
+        # Verify hardened guest sshd -T settings (read from the root-owned status socket)
+        sshd_vals = guest_status["sshd"]  # type: ignore[index]
         want_sshd = {
             "allowtcpforwarding": "local",
             "allowstreamlocalforwarding": "no",
@@ -2086,8 +2391,8 @@ def verify_instance(
             "permittunnel": "no",
         }
         for wk, wv in want_sshd.items():
-            if sshd_vals.get(wk) != wv:
-                fail(f"Guest sshd -T '{wk}' is {sshd_vals.get(wk)!r}, expected {wv!r}")
+            if sshd_vals.get(wk) != wv:  # type: ignore[union-attr]
+                fail(f"Guest sshd -T '{wk}' is {sshd_vals.get(wk)!r}, expected {wv!r}")  # type: ignore[union-attr]
         emit("PASS: Guest sshd hardened (AllowTcpForwarding local; forwarding/X11/tunnel disabled)")
     else:
         if expected_mounts is not None and len(targets) != expected_mounts:
@@ -2148,49 +2453,44 @@ def verify_instance(
         fail(f"Host 127.0.0.1 listener unexpectedly received connection from VM: {'; '.join(hits)}")
     emit(f"PASS: Host loopback unreachable (0 hits on ephemeral 127.0.0.1:{host_port})")
 
-    # 4. nftables agent_sandbox table, egress_guard binding, and drop counter increment
-    nft_script = r'''
-nft_before="$(sudo nft list table inet agent_sandbox)"
-grep -Fq "blocked_lan_ipv4" <<< "$nft_before"
-grep -Fq "blocked_cgnat_ipv4" <<< "$nft_before"
-grep -Fq "blocked_link_local_ipv4" <<< "$nft_before"
-grep -Fq "jump egress_guard" <<< "$nft_before"
-before_pkts="$(python3 -c '
-import re, sys
-m = re.search(r"counter\s+blocked_lan_ipv4\s*\{[^}]*packets\s+(\d+)", sys.stdin.read(), re.DOTALL)
-print(m.group(1) if m else -1)
-' <<< "$nft_before")"
-[[ "$before_pkts" -ge 0 ]] || { echo "Unable to read blocked_lan_ipv4 counter" >&2; exit 1; }
-curl -sS --max-time 1 "http://10.255.255.1:80" >/dev/null 2>&1 || true
-nft_after="$(sudo nft list table inet agent_sandbox)"
-after_pkts="$(python3 -c '
-import re, sys
-m = re.search(r"counter\s+blocked_lan_ipv4\s*\{[^}]*packets\s+(\d+)", sys.stdin.read(), re.DOTALL)
-print(m.group(1) if m else -1)
-' <<< "$nft_after")"
-if [[ "$after_pkts" -le "$before_pkts" ]]; then
-  echo "blocked_lan_ipv4 counter did not increment (before=$before_pkts after=$after_pkts)" >&2
-  exit 1
-fi
-'''
-    r_nft = subprocess.run(
-        ["limactl", "shell", "--tty=false", instance, "--", "bash", "-euo", "pipefail", "-c", nft_script],
+    # 4. nftables agent_sandbox table, egress_guard binding, and drop counter increment (status socket, no sudo)
+    nft_before = str(guest_status["nft"])
+    for marker in ("blocked_lan_ipv4", "blocked_cgnat_ipv4", "blocked_link_local_ipv4", "jump egress_guard"):
+        if marker not in nft_before:
+            fail(f"Guest nftables table inet agent_sandbox is missing '{marker}'")
+    before_pkts = _nft_counter(nft_before, "blocked_lan_ipv4")
+    if before_pkts < 0:
+        fail("Unable to read blocked_lan_ipv4 counter")
+    subprocess.run(
+        ["limactl", "shell", "--tty=false", instance, "--", "bash", "-c",
+         'curl -sS --max-time 1 "http://10.255.255.1:80" >/dev/null 2>&1 || true'],
         capture_output=True,
         text=True,
     )
-    if r_nft.returncode != 0:
-        fail((r_nft.stderr or r_nft.stdout or "nftables egress guard check failed").strip())
+    try:
+        after_pkts = _nft_counter(str(read_guest_status(instance)["nft"]), "blocked_lan_ipv4")
+    except StepFailedError as exc:
+        fail(exc.message)
+    if after_pkts <= before_pkts:
+        fail(f"blocked_lan_ipv4 counter did not increment (before={before_pkts} after={after_pkts})")
     emit("PASS: Uplink nftables egress guard active (verified drop counter increment)")
 
-    # 5. Docker daemon
-    r_docker = subprocess.run(
-        ["limactl", "shell", "--tty=false", instance, "--", "docker", "info"],
-        capture_output=True,
-        text=True,
-    )
+    # 5. Rootless Docker daemon (a user service that may still be starting just after boot)
+    deadline = time.monotonic() + 30
+    while True:
+        r_docker = subprocess.run(
+            ["limactl", "shell", "--tty=false", instance, "--", "docker", "info"],
+            capture_output=True,
+            text=True,
+        )
+        if r_docker.returncode == 0 or time.monotonic() >= deadline:
+            break
+        time.sleep(2)
     if r_docker.returncode != 0:
         fail((r_docker.stderr or r_docker.stdout or "Docker daemon unresponsive").strip())
-    emit("PASS: Private Docker daemon responsive")
+    if "rootless" not in r_docker.stdout.lower():
+        fail("Guest Docker daemon is not rootless")
+    emit("PASS: Private rootless Docker daemon responsive")
 
     # 6. BROWSER=echo and read-only Escalation Contract
     contract_script = r'''
@@ -2317,8 +2617,9 @@ with open(base_file, "w", encoding="utf-8") as f:
 STRICT_STAGE_GUEST_SH = (
     'src="$1"\n'
     'dst="/workspace-rw/$2"\n'
-    'sudo mkdir -p /workspace-rw\n'
-    'sudo chown "$(id -u):$(id -g)" /workspace-rw\n'
+    '# Provisioning pre-creates /workspace-rw owned by the guest user, so staging needs no sudo.\n'
+    '[[ -d /workspace-rw && ! -L /workspace-rw && -w /workspace-rw ]] || '
+    '{ echo "/workspace-rw is missing or not writable; run \'sbox update\' and recreate this sandbox" >&2; exit 1; }\n'
     'if [[ -e "$dst" ]]; then chmod -R u+rwX "$dst" 2>/dev/null || true; rm -rf "$dst"; fi\n'
     'cp -a "$src" "$dst"\n'
     'chmod -R u+rwX "$dst"\n'
@@ -2347,6 +2648,39 @@ def stage_strict_workspaces(instance: str, workspaces: Sequence[str], *, quiet: 
             ["limactl", "shell", "--tty=false", instance, "--", "bash", "-euo", "pipefail", "-c", STRICT_STAGE_GUEST_SH, "_", ws, base_name],
             capture=quiet,
         )
+
+
+def guest_param_args(kind: str) -> List[str]:
+    """`limactl clone --param` flags for a new guest. kind: "dev" (sbox-dev), "project" (vm-dev
+    project VM) or "strict". Only public values: cidata is readable inside the guest."""
+    args = ["--param", f"SBOX_VM_ID={uuid.uuid4().hex}"]
+    if kind == "strict":
+        args += ["--param", "SBOX_SUDO_MODE=open"]
+    else:
+        args += ["--param", "SBOX_SUDO_MODE=approve", "--param", f"SBOX_APPROVAL_PUBKEY={ensure_approval_key()}"]
+    if kind == "dev":
+        args += ["--param", f"SBOX_HOST_HOME={canonicalize_dir(os.path.expanduser('~'))}"]
+    timeout_override = os.environ.get("SBOX_SUDO_TIMEOUT", "")
+    if timeout_override:
+        if not re.fullmatch(r"[0-9]{1,3}", timeout_override) or not 5 <= int(timeout_override) <= 600:
+            die(f"SBOX_SUDO_TIMEOUT must be a whole number of seconds from 5 to 600, got: {timeout_override}")
+        args += ["--param", f"SBOX_SUDO_TIMEOUT={int(timeout_override)}"]
+    return args
+
+
+def warn_if_old_sudo_model(instance: str, meta: Dict[str, object]) -> None:
+    """Loud, every-launch warning for a VM built before guest sudo approval (unrestricted guest root)."""
+    if meta.get("sudo_model") == SUDO_MODEL:
+        return
+    refresh = "sbox --strict refresh" if instance.endswith("-s") else "sbox refresh"
+    sys.stderr.write(
+        "\n"
+        f"  !! WARNING: '{instance}' was built before sbox asked your Mac to approve guest sudo.\n"
+        "  !! Agents in it have passwordless root and Docker group access, so they can switch off\n"
+        "  !! the guest firewall that blocks your local network.\n"
+        f"  !! Fix: run 'sbox update', then '{refresh}' (Docker images and volumes in the VM are not kept).\n"
+        "\n"
+    )
 
 
 def ensure_project_vm(mode: str, project_root: str) -> str:
@@ -2380,6 +2714,7 @@ def ensure_project_vm(mode: str, project_root: str) -> str:
 
         stale_image = is_meta_image_stale(meta_data, seal_file)
         stale_auth = (mode == "vm-dev") and is_meta_auth_stale(meta_data, seal_file)
+        warn_if_old_sudo_model(instance, meta_data)
 
         if is_ui_tty():
             sys.stderr.write(f"\n  Arming isolated sandbox ({instance} · {mode})\n")
@@ -2471,7 +2806,8 @@ def ensure_project_vm(mode: str, project_root: str) -> str:
         run_step(
             "Cloning & booting VM",
             lambda: _run_checked(
-                ["limactl", "clone", "--tty=false", "--mount-only", mount_spec, "--start", base_vm, instance],
+                ["limactl", "clone", "--tty=false", "--mount-only", mount_spec,
+                 *guest_param_args("strict" if mode == "strict" else "project"), "--start", base_vm, instance],
                 capture=True,
             ),
         )
@@ -2484,6 +2820,7 @@ def ensure_project_vm(mode: str, project_root: str) -> str:
                 expected_mount_paths=[project_root],
                 strict=(mode == "strict"),
                 quiet=True,
+                expect_sudo_mode=("open" if mode == "strict" else "approve"),
             ),
         )
         if mode == "strict":
@@ -2592,6 +2929,7 @@ def _ensure_dev_vm_locked(cfg: Optional[Dict[str, object]] = None) -> str:
             validate_dev_vm_prestart(cfg)
             stale_image = is_meta_image_stale(meta_data, seal_file)
             stale_auth = is_meta_auth_stale(meta_data, seal_file)
+            warn_if_old_sudo_model(DEV_INSTANCE, meta_data)
 
             if is_ui_tty():
                 sys.stderr.write(f"\n  Arming shared sandbox ({DEV_INSTANCE} · vm-dev)\n")
@@ -2690,6 +3028,7 @@ def _ensure_dev_vm_locked(cfg: Optional[Dict[str, object]] = None) -> str:
                 "--memory", str(cfg["vm_memory_gib"]),
                 "--disk", str(cfg["vm_disk_gib"]),
                 *mount_args,
+                *guest_param_args("dev"),
                 "--start",
                 "sbox-base",
                 DEV_INSTANCE,
@@ -2734,7 +3073,10 @@ def _ensure_dev_vm_locked(cfg: Optional[Dict[str, object]] = None) -> str:
                 signal.signal(signal.SIGINT, old_int)
                 signal.signal(signal.SIGTERM, old_term)
                 if not completed:
-                    rollback_clone(DEV_INSTANCE)
+                    if os.environ.get("SBOX_DEBUG_KEEP_FAILED") == "1":
+                        sys.stderr.write(f"SBOX_DEBUG_KEEP_FAILED=1: leaving '{DEV_INSTANCE}' in place for inspection.\n")
+                    else:
+                        rollback_clone(DEV_INSTANCE)
 
         sys.stderr.write(f"Created shared sandbox '{DEV_INSTANCE}' (default workspace: {dw}).\n")
         return DEV_INSTANCE
@@ -3432,14 +3774,18 @@ def cmd_status(args: List[str]) -> None:
     seal_file = os.path.join(state_root, "sbox-base.seal")
     dev_meta_path = os.path.join(state_root, "instances", f"{DEV_INSTANCE}.meta")
     stale_image = False
+    dev_sudo_model = ""
     if is_owned_regular_file(dev_meta_path):
         try:
             with open(dev_meta_path, "r", encoding="utf-8") as mf:
                 mdata = json.load(mf)
             if isinstance(mdata, dict):
                 stale_image = is_meta_image_stale(mdata, seal_file)
+                dev_sudo_model = str(mdata.get("sudo_model") or "")
         except Exception:
             stale_image = False
+    # An existing sbox-dev without guest sudo approval gives agents unrestricted guest root.
+    sudo_model_ok = vm_status == "NotCreated" or dev_sudo_model == SUDO_MODEL
 
     bstat = kickstart_broker_if_stale(broker_rpc("status"))
     broker_running = bstat is not None
@@ -3477,6 +3823,8 @@ def cmd_status(args: List[str]) -> None:
         "vm_name": DEV_INSTANCE,
         "vm_status": vm_status,
         "stale_image": stale_image,
+        "sudo_model": dev_sudo_model or None,
+        "sudo_model_ok": sudo_model_ok,
         "vm_cpus": int(cfg["vm_cpus"]),  # type: ignore[arg-type]
         "vm_memory_gib": int(cfg["vm_memory_gib"]),  # type: ignore[arg-type]
         "vm_disk_gib": int(cfg["vm_disk_gib"]),  # type: ignore[arg-type]
@@ -3499,6 +3847,14 @@ def cmd_status(args: List[str]) -> None:
     sys.stdout.write(f"sbox {SBOX_VERSION} — {'ON' if cfg['enabled'] else 'OFF'}\n")
     sys.stdout.write(f"  Agents:        {', '.join(enabled_agents_list)}\n")
     sys.stdout.write(f"  Shared VM:     {DEV_INSTANCE} ({vm_status}{', stale base' if stale_image else ''})\n")
+    if sudo_model_ok:
+        if vm_status != "NotCreated":
+            sys.stdout.write(f"  Guest sudo:    approved on this Mac ({SUDO_MODEL})\n")
+    else:
+        sys.stdout.write(
+            f"  FAIL: {DEV_INSTANCE} predates guest sudo approval (agents have unrestricted guest root). "
+            "Run 'sbox update', then 'sbox refresh'.\n"
+        )
     sys.stdout.write(f"  SSH Broker:    {'running' if broker_running else 'stopped'} (127.0.0.1:{cfg['broker_port']})\n")
     sys.stdout.write(f"  Sessions:      {active_ssh} SSH, {active_cli} CLI\n")
     sys.stdout.write(f"  Idle timeout:  {cfg['idle_timeout_minutes']} min\n")
@@ -3706,6 +4062,8 @@ def cmd_config(args: List[str]) -> int:
             if mounts_changed:
                 payload = [{"location": m, "writable": True} for m in updated["mounts"]]  # type: ignore[attr-defined]
                 edit_cmd.extend(["--set", f".mounts = {json.dumps(payload)}"])
+                if _instance_uses_param(DEV_INSTANCE, "SBOX_HOST_HOME"):
+                    edit_cmd.extend(["--param", f"SBOX_HOST_HOME={canonicalize_dir(os.path.expanduser('~'))}"])
             _run_checked(edit_cmd, capture=True)
             save_config(updated)
             if was_running or restart_opt == "yes":
@@ -3869,6 +4227,846 @@ def cmd_host(args: List[str]) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------------------------
+# Guest sudo approvals, host side (protocol "sbox-sudo/1"; guest half is sbox-approvald in
+# assets/lima-dev.yaml). Everything a guest sends is untrusted: it is parsed strictly, capped and
+# rendered inert before a person sees it. The Mac signs only (a) explicit human decisions, (b) an
+# allow for a request covered by an active window for the same (vm_id, ssh session), and (c) for
+# `sudo -n`, which must never prompt: allow when a window covers it, otherwise an immediate deny.
+
+APPROVAL_NAMESPACE = "sbox-sudo-decision@v1"
+APPROVAL_PROTO = "sbox-sudo/1"
+APPROVAL_HOST_SOCK = "/run/sbox/approval-host.sock"
+APPROVAL_WINDOW_SECONDS = 15 * 60
+APPROVAL_MAX_LINE = 1 << 20
+APPROVAL_MAX_REQ_B64 = 900 * 1024
+APPROVAL_ACK_TIMEOUT = 10.0
+APPROVAL_RECENT_MAX = 10
+APPROVAL_LOG_MAX_BYTES = 1 << 20
+APPROVAL_STR_CAP = 4096
+APPROVAL_ARGV_ITEMS_CAP = 256
+APPROVAL_CMDLINE_CAP = 32768
+APPROVAL_MAX_PENDING = 64
+APPROVAL_RPC_MAX_BYTES = 8 << 20
+_APPROVAL_ID_RE = re.compile(r"\A[0-9a-f]{8}\Z")
+_APPROVAL_NONCE_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_APPROVAL_SHA_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_APPROVAL_VMID_RE = re.compile(r"\A[A-Za-z0-9._-]{1,64}\Z")
+# boot_id:pid:starttime. The boot id keeps a window from matching a reused pid:starttime after a reboot.
+_APPROVAL_SESSION_RE = re.compile(r"\A[0-9a-f]{32}:[0-9]{1,10}:[0-9]{1,20}\Z")
+_APPROVAL_BOOT_RE = re.compile(r"\A[0-9a-f]{32}\Z")
+APPROVAL_SPACE_RUN = 8
+_APPROVAL_B64_RE = re.compile(r"\A[A-Za-z0-9+/]*={0,2}\Z")
+
+
+def approval_decision_message(vm_id: str, nonce: str, req_b64: str, decision: str) -> bytes:
+    """Exact bytes the guest verifies (sbox-approvald decision_message): no trailing newline."""
+    req_hash = hashlib.sha256(req_b64.encode("ascii")).hexdigest()
+    return ("sbox-sudo-decision v1\n%s\n%s\n%s\n%s" % (vm_id, nonce, req_hash, decision)).encode("ascii")
+
+
+def approval_inert(value: object, limit: int = APPROVAL_STR_CAP) -> Tuple[str, bool]:
+    """Render untrusted guest text inert: control, format (bidi, zero-width), separator, private and
+    unassigned characters become visible escapes. Returns (text, truncated).
+
+    Every escape is unambiguous: a literal backslash is shown as \\\\, so the text "\\n" can never pass
+    for an escaped newline. A run of more than APPROVAL_SPACE_RUN spaces is shown as "\u27e8N spaces\u27e9"
+    (so a long gap cannot push the rest of a command out of sight), and literal \u27e8 and \u27e9 are
+    escaped, so the marker cannot be faked. Invalid bytes arrive from the guest as lone surrogates
+    (U+DC80 to U+DCFF) and show as \\udcNN."""
+    s = value if isinstance(value, str) else ("" if value is None else str(value))
+    out: List[str] = []
+    used = 0
+    i, n = 0, len(s)
+    while i < n:
+        ch = s[i]
+        i += 1
+        if ch == " ":
+            j = i
+            while j < n and s[j] == " ":
+                j += 1
+            run = j - i + 1
+            i = j
+            rep = " " * run if run <= APPROVAL_SPACE_RUN else "\u27e8%d spaces\u27e9" % run
+        elif ch == "\\":
+            rep = "\\\\"
+        elif ch == "\n":
+            rep = "\\n"
+        elif ch == "\t":
+            rep = "\\t"
+        elif ch == "\r":
+            rep = "\\r"
+        elif ch in ("\u27e8", "\u27e9"):
+            rep = "\\u%04x" % ord(ch)
+        else:
+            cat = unicodedata.category(ch)
+            if cat in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp") or (cat == "Zs" and ch != " "):
+                o = ord(ch)
+                rep = "\\u%04x" % o if o <= 0xFFFF else "\\U%08x" % o
+            else:
+                rep = ch
+        if used + len(rep) > limit:
+            return "".join(out), True
+        out.append(rep)
+        used += len(rep)
+    return "".join(out), False
+
+
+def approval_command_line(argv: Sequence[str], limit: int = APPROVAL_CMDLINE_CAP) -> Tuple[str, bool]:
+    """Shell-style one-line rendering of already-inert argv items."""
+    parts: List[str] = []
+    used = 0
+    for a in argv:
+        q = shlex.quote(a)
+        if used + len(q) + 1 > limit:
+            return " ".join(parts), True
+        parts.append(q)
+        used += len(q) + 1
+    return " ".join(parts), False
+
+
+def approval_session_short(vm_id: str, session_key: Optional[str]) -> str:
+    if not session_key:
+        return ""
+    return hashlib.sha256(("%s\n%s" % (vm_id, session_key)).encode("ascii")).hexdigest()[:6]
+
+
+def _approval_int(v: object) -> Optional[int]:
+    return v if type(v) is int else None
+
+
+def approval_parse_request(ann: object, vm_id: str) -> Optional[Dict[str, object]]:
+    """Validate a "request" line against the instance's expected vm_id and decode req_b64.
+    Returns an internal record (keeps req_b64 for signing) or None when anything is off."""
+    if not isinstance(ann, dict) or ann.get("type") != "request":
+        return None
+    rid, nonce, req_b64, req_sha = ann.get("id"), ann.get("nonce"), ann.get("req_b64"), ann.get("req_sha256")
+    if ann.get("vm_id") != vm_id or not isinstance(vm_id, str) or not _APPROVAL_VMID_RE.match(vm_id):
+        return None
+    if not isinstance(rid, str) or not _APPROVAL_ID_RE.match(rid):
+        return None
+    if not isinstance(nonce, str) or not _APPROVAL_NONCE_RE.match(nonce):
+        return None
+    if not isinstance(req_b64, str) or not req_b64 or len(req_b64) > APPROVAL_MAX_REQ_B64 or not _APPROVAL_B64_RE.match(req_b64):
+        return None
+    if not isinstance(req_sha, str) or not _APPROVAL_SHA_RE.match(req_sha):
+        return None
+    if hashlib.sha256(req_b64.encode("ascii")).hexdigest() != req_sha:
+        return None
+    expires_in = ann.get("expires_in")
+    if type(expires_in) is not int or not (0 <= expires_in <= 3600):
+        return None
+    try:
+        req = json.loads(base64.b64decode(req_b64, validate=True).decode("ascii"))
+    except (ValueError, UnicodeError):
+        return None
+    if not isinstance(req, dict) or req.get("v") != 1:
+        return None
+    if req.get("vm_id") != vm_id or req.get("id") != rid or req.get("nonce") != nonce:
+        return None
+    argv_raw = req.get("argv")
+    if not isinstance(argv_raw, list) or not argv_raw or not all(isinstance(a, str) for a in argv_raw):
+        return None
+    if not isinstance(req.get("noninteractive"), bool):
+        return None
+    session_key = req.get("session_key")
+    if not (isinstance(session_key, str) and _APPROVAL_SESSION_RE.match(session_key)):
+        session_key = None
+    truncated = len(argv_raw) > APPROVAL_ARGV_ITEMS_CAP
+    argv: List[str] = []
+    for a in argv_raw[:APPROVAL_ARGV_ITEMS_CAP]:
+        txt, cut = approval_inert(a)
+        truncated = truncated or cut
+        argv.append(txt)
+    cmdline, cut = approval_command_line(argv)
+    truncated = truncated or cut
+    rec: Dict[str, object] = {
+        "id": rid,
+        "nonce": nonce,
+        "vm_id": vm_id,
+        "req_b64": req_b64,
+        "req_sha256": req_sha,
+        "expires_in": expires_in,
+        "noninteractive": req["noninteractive"],
+        "session_key": session_key,
+        "session_short": approval_session_short(vm_id, session_key),
+        "argv": argv,
+        "command_line": cmdline,
+        "truncated": truncated,
+    }
+    for key, cap in (("user", 256), ("runas_user", 256), ("command", APPROVAL_STR_CAP), ("cwd", APPROVAL_STR_CAP),
+                     ("tty", 256), ("agent", 64)):
+        txt, cut = approval_inert(req.get(key), cap)
+        rec[key] = txt
+        if cut:
+            rec["truncated"] = True
+    for key in ("uid", "runas_uid", "pid", "created", "expires"):
+        rec[key] = _approval_int(req.get(key))
+    return rec
+
+
+def make_approval_signer(key_path: str) -> Callable[[bytes], str]:
+    """Signer over the approval key with `ssh-keygen -Y sign` (the key never leaves the file)."""
+    def _sign(message: bytes) -> str:
+        if not is_owned_regular_file(key_path):
+            raise SboxError(f"Sudo approval key missing or unsafe: {key_path}")
+        try:
+            r = subprocess.run(
+                ["ssh-keygen", "-Y", "sign", "-f", key_path, "-n", APPROVAL_NAMESPACE],
+                input=message, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15, check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise SboxError(f"ssh-keygen could not sign the decision: {exc}")
+        sig = r.stdout.decode("ascii", "replace")
+        if r.returncode != 0 or not sig.lstrip().startswith("-----BEGIN SSH SIGNATURE-----"):
+            raise SboxError("ssh-keygen could not sign the decision: " + r.stderr.decode("utf-8", "replace").strip()[:300])
+        return sig
+    return _sign
+
+
+def _approval_iso(ts: float) -> str:
+    return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _approval_uk_time(ts: float) -> str:
+    """HH:MM:SS in UK time (GMT/BST)."""
+    try:
+        import zoneinfo  # Python 3.9+
+        dt = datetime.datetime.fromtimestamp(ts, zoneinfo.ZoneInfo("Europe/London"))
+        return dt.strftime("%H:%M:%S ") + (dt.tzname() or "")
+    except Exception:
+        return time.strftime("%H:%M:%S", time.localtime(ts))
+
+
+class _ApprovalAudit:
+    """Append-only JSON lines at ${STATE_ROOT}/approvals.log (0600), rotated to approvals.log.1 at 1 MiB."""
+
+    def __init__(self, path: str, max_bytes: int = APPROVAL_LOG_MAX_BYTES) -> None:
+        self.path = path
+        self.max_bytes = max_bytes
+        self._lock = threading.Lock()
+
+    def write(self, entry: Dict[str, object]) -> None:
+        line = (json.dumps(entry, ensure_ascii=True, separators=(",", ":")) + "\n").encode("ascii")
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        with self._lock:
+            try:
+                st = os.lstat(self.path)
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    sys.stderr.write(f"approvals: refusing unsafe audit log {self.path}\n")
+                    return
+                if st.st_size + len(line) > self.max_bytes:
+                    os.replace(self.path, self.path + ".1")
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                sys.stderr.write(f"approvals: audit log rotation failed: {exc}\n")
+            try:
+                fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | nofollow, 0o600)
+            except OSError as exc:
+                sys.stderr.write(f"approvals: cannot open audit log: {exc}\n")
+                return
+            try:
+                os.fchmod(fd, 0o600)
+                os.write(fd, line)
+            except OSError as exc:
+                sys.stderr.write(f"approvals: audit log write failed: {exc}\n")
+            finally:
+                os.close(fd)
+
+
+def approval_audit_path() -> str:
+    return os.path.join(get_state_root(), "approvals.log")
+
+
+def _lima_instance_params(instance: str) -> Dict[str, str]:
+    """`param:` values Lima recorded in <LIMA_HOME>/<instance>/lima.yaml (public; from --param)."""
+    path = os.path.join(get_lima_home(), instance, "lima.yaml")
+    if not is_owned_regular_file(path):
+        return {}
+    out: Dict[str, str] = {}
+    in_block = False
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        for raw in fh.read(1 << 20).splitlines():
+            if not in_block:
+                in_block = raw.rstrip() == "param:"
+                continue
+            if not raw.strip() or raw.lstrip().startswith("#"):
+                continue
+            if not raw.startswith((" ", "\t")):
+                break
+            m = re.match(r"^\s+([A-Z][A-Z0-9_]*)\s*:\s*(.*)$", raw)
+            if m:
+                out[m.group(1)] = _unquote_yaml_scalar(m.group(2))
+    return out
+
+
+def approval_expected_vm_id(instance: str) -> Optional[str]:
+    """The vm_id an approve-mode instance was cloned with, or None (old VM, other mode, bad value)."""
+    params = _lima_instance_params(instance)
+    vm_id = params.get("SBOX_VM_ID", "")
+    if params.get("SBOX_SUDO_MODE") != "approve" or not _APPROVAL_VMID_RE.match(vm_id):
+        return None
+    return vm_id
+
+
+def approval_candidates() -> List[Tuple[str, str]]:
+    """Running sbox instances in approve mode, as (instance, expected vm_id)."""
+    if not shutil.which("limactl"):
+        return []
+    try:
+        r = subprocess.run(lima_list_cmd(), capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    found: List[Tuple[str, str]] = []
+    for line in r.stdout.splitlines():
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        name = str(obj.get("name") or obj.get("Name") or "")
+        status = str(obj.get("status") or obj.get("Status") or "")
+        if status != "Running" or name in BASE_NAMES or not NAME_RE.match(name) or not name.startswith("sbox-"):
+            continue
+        vm_id = approval_expected_vm_id(name)
+        if vm_id:
+            found.append((name, vm_id))
+    return found
+
+
+def approval_relay_cmd(instance: str) -> List[str]:
+    """ssh straight to the guest's approval-host socket. Not a broker connection, not a port forward and
+    not a CLI session, so it never counts as activity for idle sleep or session counts. No ControlMaster:
+    it neither owns nor rides the shared master that refresh_control_master() tears down."""
+    ssh_cfg = os.path.join(get_lima_home(), instance, "ssh.config")
+    if not is_owned_regular_file(ssh_cfg):
+        raise SboxError(f"Missing or unsafe Lima ssh.config for '{instance}': {ssh_cfg}")
+    return [
+        "ssh", "-F", ssh_cfg, "-T",
+        "-o", "BatchMode=yes",
+        "-o", "ControlMaster=no",
+        "-o", "ControlPath=none",
+        "-o", "ForwardAgent=no",
+        "-o", "IdentityAgent=none",
+        "-o", "ForwardX11=no",
+        "-o", "ClearAllForwardings=yes",
+        "-o", "ConnectTimeout=10",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=3",
+        f"lima-{instance}",
+        "socat", "-", f"UNIX-CONNECT:{APPROVAL_HOST_SOCK}",
+    ]
+
+
+def approval_notify_macos(title: str, message: str) -> None:
+    """Best-effort, non-blocking macOS notification. Text goes in as argv, never into the script."""
+    if sys.platform != "darwin" or not shutil.which("osascript"):
+        return
+    try:
+        p = subprocess.Popen(
+            ["osascript", "-e", "on run argv", "-e",
+             "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", title, message],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+        )
+    except OSError:
+        return
+
+    def _reap() -> None:
+        try:
+            p.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+
+    threading.Thread(target=_reap, daemon=True).start()
+
+
+class _ApprovalManager:
+    """Approval state for every relay (one per approve-mode instance). Transport-free and thread-safe:
+    relays feed it lines with handle_line() and give it a non-blocking send(bytes) callback, so the
+    broker (asyncio) and the CLI (threads) share it, and tests drive it with fake relays.
+
+    Pending requests are keyed by (instance, id). Windows are keyed by (vm_id, session_key), host side
+    only, and a null session_key never opens or matches one."""
+
+    def __init__(
+        self,
+        sign: Callable[[bytes], str],
+        audit: Optional[_ApprovalAudit] = None,
+        notify: Optional[Callable[[str, Dict[str, object]], None]] = None,
+        on_change: Optional[Callable[[], None]] = None,
+        clock: Callable[[], float] = time.monotonic,
+        wall: Callable[[], float] = time.time,
+        ack_timeout: float = APPROVAL_ACK_TIMEOUT,
+        log: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        self._sign = sign
+        self._audit = audit
+        self._notify = notify
+        self._on_change = on_change
+        self._clock = clock
+        self._wall = wall
+        self._ack_timeout = ack_timeout
+        self._log = log or (lambda msg: sys.stderr.write(f"approvals: {msg}\n"))
+        self._lock = threading.RLock()
+        self._relays: Dict[str, Dict[str, object]] = {}
+        self.pending: Dict[Tuple[str, str], Dict[str, object]] = {}
+        self.windows: Dict[Tuple[str, str], Dict[str, object]] = {}
+        self.recent: "collections.deque[Dict[str, object]]" = collections.deque(maxlen=APPROVAL_RECENT_MAX)
+        self._acks: Dict[Tuple[str, str], Dict[str, object]] = {}
+        self._inflight: Set[Tuple[str, str]] = set()
+        self._decided: "collections.OrderedDict[Tuple[str, str], bool]" = collections.OrderedDict()
+        # Ids the guest said were resolved: never admitted again. A relay's output is hostile (its guest
+        # end runs through the guest user's shell), so it could otherwise resolve id X and re-send X with
+        # other content while a panel still shows (and has armed) X.
+        self._resolved: "collections.OrderedDict[Tuple[str, str], bool]" = collections.OrderedDict()
+        # (nonce, req_sha256) first seen for each id: a re-announcement (relay reconnect) must match it.
+        self._seen: "collections.OrderedDict[Tuple[str, str], Tuple[str, str]]" = collections.OrderedDict()
+        self._boot_ids: Dict[str, str] = {}
+        self.seq = 0
+        self.epoch = uuid.uuid4().hex[:8]
+
+    # -- relay lifecycle ------------------------------------------------------------------
+    def attach(self, instance: str, vm_id: str, send: Callable[[bytes], None]) -> None:
+        with self._lock:
+            self._relays[instance] = {"vm_id": vm_id, "send": send, "hello": False, "signer": None, "timeout": None,
+                                      "boot_id": None}
+        self._changed()
+
+    def detach(self, instance: str) -> None:
+        with self._lock:
+            self._relays.pop(instance, None)
+            for key in [k for k in self.pending if k[0] == instance]:
+                self.pending.pop(key, None)
+            for key, waiter in list(self._acks.items()):
+                if key[0] == instance:
+                    waiter["ok"], waiter["error"] = False, "relay to the VM closed"
+                    waiter["event"].set()  # type: ignore[attr-defined]
+        self._changed()
+
+    def connected(self, instance: str) -> bool:
+        with self._lock:
+            r = self._relays.get(instance)
+            return bool(r and r["hello"])
+
+    def relays(self) -> List[Dict[str, object]]:
+        with self._lock:
+            return [{"instance": i, "vm_id": r["vm_id"], "connected": bool(r["hello"]), "signer": r["signer"]}
+                    for i, r in sorted(self._relays.items())]
+
+    # -- incoming lines -------------------------------------------------------------------
+    def handle_line(self, instance: str, line: bytes) -> bool:
+        """Process one line from the guest. Returns False when the relay must be closed."""
+        if len(line) > APPROVAL_MAX_LINE:
+            self._log(f"{instance}: oversized line dropped")
+            return True
+        try:
+            msg = json.loads(line.decode("utf-8"))
+        except (ValueError, UnicodeError):
+            self._log(f"{instance}: unparsable line dropped")
+            return True
+        if not isinstance(msg, dict):
+            return True
+        with self._lock:
+            relay = self._relays.get(instance)
+        if relay is None:
+            return False
+        typ = msg.get("type")
+        if typ == "hello":
+            if msg.get("proto") != APPROVAL_PROTO or msg.get("vm_id") != relay["vm_id"]:
+                self._log(f"{instance}: hello does not match (proto {msg.get('proto')!r}, vm_id {str(msg.get('vm_id'))[:80]!r}, "
+                          f"expected {relay['vm_id']!r}); closing relay")
+                return False
+            boot = msg.get("boot_id")
+            boot_id = boot if isinstance(boot, str) and _APPROVAL_BOOT_RE.match(boot) else None
+            with self._lock:
+                relay["hello"] = True
+                relay["signer"] = msg.get("signer") is True
+                relay["timeout"] = msg.get("timeout") if type(msg.get("timeout")) is int else None
+                relay["boot_id"] = boot_id
+                # A new boot: drop this VM's windows. (They could not match anyway, since session keys
+                # carry the boot id; the hello is untrusted, so it is only ever used to take windows away.)
+                prev = self._boot_ids.get(instance)
+                if boot_id is not None:
+                    self._boot_ids[instance] = boot_id
+                if prev is not None and boot_id != prev:
+                    for k in [k for k, w in self.windows.items() if w.get("instance") == instance or k[0] == relay["vm_id"]]:
+                        self.windows.pop(k, None)
+            self._changed()
+            return True
+        if typ == "error":
+            err_txt, _ = approval_inert(msg.get("error") if isinstance(msg.get("error"), str) else "", 200)
+            self._log(f"{instance}: the VM refused the relay: {err_txt}")
+            return True
+        if not relay["hello"]:
+            return True
+        if typ == "request":
+            self._on_request(instance, relay, msg)
+        elif typ == "resolved":
+            self._on_resolved(instance, msg)
+        elif typ == "ack":
+            self._on_ack(instance, msg)
+        return True
+
+    def _on_request(self, instance: str, relay: Dict[str, object], msg: Dict[str, object]) -> None:
+        rec = approval_parse_request(msg, str(relay["vm_id"]))
+        if rec is None:
+            self._log(f"{instance}: malformed or mismatched request dropped")
+            return
+        key = (instance, str(rec["id"]))
+        now = self._clock()
+        rec["instance"] = instance
+        rec["deadline"] = now + int(rec["expires_in"])  # type: ignore[call-overload]
+        auto: Optional[Tuple[str, str]] = None
+        ident = (str(rec["nonce"]), str(rec["req_sha256"]))
+        with self._lock:
+            if key in self._decided or key in self._resolved:
+                self._log(f"{instance}: request {key[1]} was already resolved; re-announcement dropped")
+                return
+            seen = self._seen.get(key)
+            if seen is not None and seen != ident:
+                self._log(f"{instance}: request {key[1]} re-announced with different content; dropped")
+                return
+            if key in self.pending or key in self._inflight:
+                if key in self.pending:
+                    self.pending[key]["deadline"] = rec["deadline"]
+                return
+            self._seen[key] = ident
+            while len(self._seen) > 4096:
+                self._seen.popitem(last=False)
+            win = self._active_window(str(rec["vm_id"]), rec["session_key"], now)  # type: ignore[arg-type]
+            if win is not None:
+                auto = ("allow", "window")
+            elif rec["noninteractive"]:
+                auto = ("deny", "noninteractive")
+            elif len(self.pending) >= APPROVAL_MAX_PENDING:
+                self._log(f"{instance}: too many pending requests; {key[1]} left to time out")
+                return
+            else:
+                self.pending[key] = rec
+            if auto is not None:
+                self._inflight.add(key)
+        if auto is None:
+            self._changed()
+            if self._notify is not None:
+                try:
+                    self._notify(instance, self.public_pending(rec))
+                except Exception as exc:
+                    self._log(f"notify failed: {exc}")
+            return
+        ok, err = self._send_decision(instance, rec, auto[0], auto[1], wait_ack=False)
+        if not ok:
+            self._log(f"{instance}: automatic {auto[0]} ({auto[1]}) for {rec['id']} failed: {err}")
+
+    def _on_resolved(self, instance: str, msg: Dict[str, object]) -> None:
+        rid = msg.get("id")
+        outcome = msg.get("outcome")
+        if not isinstance(rid, str) or not _APPROVAL_ID_RE.match(rid) or outcome not in ("allow", "deny", "timeout", "cancelled"):
+            return
+        key = (instance, rid)
+        with self._lock:
+            rec = self.pending.pop(key, None)
+            ours = key in self._inflight or key in self._decided
+            self._resolved[key] = True
+            while len(self._resolved) > 4096:
+                self._resolved.popitem(last=False)
+        if rec is not None and not ours:
+            by = "guest" if outcome in ("timeout", "cancelled") else "another approver"
+            self._record(rec, str(outcome), by, None)
+        self._changed()
+
+    def _on_ack(self, instance: str, msg: Dict[str, object]) -> None:
+        rid = msg.get("id")
+        if not isinstance(rid, str):
+            return
+        ok = msg.get("ok") is True
+        err = msg.get("error")
+        err_txt, _ = approval_inert(err if isinstance(err, str) else "", 200)
+        with self._lock:
+            waiter = self._acks.get((instance, rid))
+            if waiter is not None:
+                waiter["ok"], waiter["error"] = ok, err_txt
+                waiter["event"].set()  # type: ignore[attr-defined]
+        if waiter is None and not ok:
+            self._log(f"{instance}: guest refused decision for {rid or '?'}: {err_txt}")
+
+    # -- decisions ------------------------------------------------------------------------
+    def _active_window(self, vm_id: str, session_key: Optional[str], now: float) -> Optional[Dict[str, object]]:
+        if not session_key:
+            return None
+        win = self.windows.get((vm_id, session_key))
+        if win is None or self._window_expired(win, now):
+            return None
+        return win
+
+    def _window_expired(self, win: Dict[str, object], now: float) -> bool:
+        """Expired by either clock: the monotonic one stops while the Mac sleeps, wall time does not."""
+        return float(win["expires_mono"]) <= now or float(win["expires"]) <= self._wall()  # type: ignore[arg-type]
+
+    def _send_decision(self, instance: str, rec: Dict[str, object], decision: str, decided_by: str,
+                       wait_ack: bool, window_info: Optional[Dict[str, object]] = None) -> Tuple[bool, str]:
+        key = (instance, str(rec["id"]))
+        with self._lock:
+            relay = self._relays.get(instance)
+            self._inflight.add(key)
+        try:
+            if relay is None or not relay["hello"]:
+                return False, f"relay to {instance} is not connected"
+            try:
+                sig = self._sign(approval_decision_message(str(rec["vm_id"]), str(rec["nonce"]), str(rec["req_b64"]), decision))
+            except SboxError as exc:
+                return False, exc.message
+            line = (json.dumps({"type": "decision", "id": rec["id"], "nonce": rec["nonce"], "decision": decision,
+                                "sig": sig}, separators=(",", ":")) + "\n").encode("ascii")
+            waiter: Optional[Dict[str, object]] = None
+            if wait_ack:
+                waiter = {"event": threading.Event(), "ok": None, "error": ""}
+                with self._lock:
+                    self._acks[key] = waiter
+            try:
+                relay["send"](line)  # type: ignore[operator]
+            except Exception as exc:
+                with self._lock:
+                    self._acks.pop(key, None)
+                return False, f"could not send the decision: {exc}"
+            if waiter is not None:
+                got = waiter["event"].wait(self._ack_timeout)  # type: ignore[attr-defined]
+                with self._lock:
+                    self._acks.pop(key, None)
+                if not got:
+                    return False, "the VM did not acknowledge the decision in time"
+                if not waiter["ok"]:
+                    return False, f"the VM refused the decision: {waiter['error']}"
+            with self._lock:
+                self.pending.pop(key, None)
+                self._decided[key] = True
+                while len(self._decided) > 4096:
+                    self._decided.popitem(last=False)
+            self._record(rec, decision, decided_by, window_info)
+            self._changed()
+            return True, ""
+        finally:
+            with self._lock:
+                self._inflight.discard(key)
+
+    def find(self, rid: str) -> Optional[Dict[str, object]]:
+        with self._lock:
+            for (_inst, pid), rec in self.pending.items():
+                if pid == rid:
+                    return rec
+        return None
+
+    def decide(self, rid: str, nonce: str, choice: str, by: str = "user",
+               req_sha256: Optional[str] = None) -> Dict[str, object]:
+        """Apply a human decision: choice deny|once|window. Blocks until the guest acks (or times out).
+        req_sha256, when given, must match the request the approver was shown."""
+        if choice not in ("deny", "once", "window"):
+            return {"ok": False, "error": "decision must be deny, once or window"}
+        if not isinstance(rid, str) or not _APPROVAL_ID_RE.match(rid) or not isinstance(nonce, str) or not _APPROVAL_NONCE_RE.match(nonce):
+            return {"ok": False, "error": "bad id or nonce"}
+        with self._lock:
+            rec = None
+            for (_inst, pid), cand in self.pending.items():
+                if pid == rid and hmac_compare(str(cand["nonce"]), nonce):
+                    rec = cand
+                    break
+            if rec is None:
+                return {"ok": False, "error": f"no pending request {rid} (already decided, expired or cancelled)"}
+            if req_sha256 is not None and not hmac_compare(str(rec["req_sha256"]), str(req_sha256)):
+                return {"ok": False, "error": f"request {rid} is not the one shown (its content changed); nothing was decided"}
+            if rec.get("truncated") and choice != "deny":
+                return {"ok": False, "error": "this request is longer than sbox can show, so it can only be denied"}
+            key = (str(rec["instance"]), rid)
+            if key in self._inflight:
+                return {"ok": False, "error": f"request {rid} is already being decided"}
+            if rec["noninteractive"] and choice != "deny":
+                return {"ok": False, "error": "requests made with sudo -n are never approved by hand; open a window from an interactive request instead"}
+            if choice == "window" and not rec["session_key"]:
+                return {"ok": False, "error": "this request has no ssh session, so it cannot open a window; approve it once instead"}
+            self._inflight.add(key)
+        instance = str(rec["instance"])
+        decision = "deny" if choice == "deny" else "allow"
+        win_info: Optional[Dict[str, object]] = None
+        if choice == "window":
+            win_info = {"session": rec["session_short"], "expires": _approval_iso(self._wall() + APPROVAL_WINDOW_SECONDS)}
+        ok, err = self._send_decision(instance, rec, decision, "user:" + by, True, win_info)
+        if not ok:
+            return {"ok": False, "error": err}
+        result: Dict[str, object] = {"ok": True, "id": rid, "instance": instance, "decision": decision, "window": None}
+        if choice == "window":
+            now = self._clock()
+            win = {"vm_id": rec["vm_id"], "session_key": rec["session_key"], "session_short": rec["session_short"],
+                   "instance": instance, "agent": rec.get("agent", ""), "expires_mono": now + APPROVAL_WINDOW_SECONDS,
+                   "expires": self._wall() + APPROVAL_WINDOW_SECONDS}
+            with self._lock:
+                self.windows[(str(rec["vm_id"]), str(rec["session_key"]))] = win
+                covered = [r for r in self.pending.values()
+                           if r["vm_id"] == rec["vm_id"] and r["session_key"] == rec["session_key"]]
+                for r in covered:
+                    self._inflight.add((str(r["instance"]), str(r["id"])))
+            self._changed()
+            for r in covered:
+                self._send_decision(str(r["instance"]), r, "allow", "window", False)
+            result["window"] = self.public_window(win, now)
+        return result
+
+    def revoke(self, vm_id: str, session_key: str) -> bool:
+        with self._lock:
+            gone = self.windows.pop((vm_id, session_key), None)
+        if gone is not None:
+            self._changed()
+        return gone is not None
+
+    def prune(self) -> None:
+        now = self._clock()
+        changed = False
+        with self._lock:
+            for k in [k for k, w in self.windows.items() if self._window_expired(w, now)]:
+                self.windows.pop(k, None)
+                changed = True
+            for k in [k for k, r in self.pending.items() if float(r["deadline"]) + 10 <= now]:  # type: ignore[arg-type]
+                self.pending.pop(k, None)
+                changed = True
+        if changed:
+            self._changed()
+
+    # -- views ----------------------------------------------------------------------------
+    def public_pending(self, rec: Dict[str, object], now: Optional[float] = None) -> Dict[str, object]:
+        now = self._clock() if now is None else now
+        out = {k: rec.get(k) for k in ("id", "nonce", "req_sha256", "instance", "vm_id", "user", "uid", "runas_user", "runas_uid",
+                                        "command", "argv", "command_line", "truncated", "cwd", "tty", "noninteractive",
+                                        "session_key", "session_short", "agent", "pid", "created", "expires")}
+        out["expires_in"] = max(0, int(float(rec.get("deadline", now)) - now))  # type: ignore[arg-type]
+        return out
+
+    def public_window(self, win: Dict[str, object], now: Optional[float] = None) -> Dict[str, object]:
+        now = self._clock() if now is None else now
+        return {"vm_id": win["vm_id"], "session_key": win["session_key"], "session_short": win["session_short"],
+                "instance": win["instance"], "agent": win["agent"], "expires": int(float(win["expires"])),  # type: ignore[arg-type]
+                "expires_in": max(0, min(int(float(win["expires_mono"]) - now), int(float(win["expires"]) - self._wall())))}  # type: ignore[arg-type]
+
+    def snapshot(self) -> Dict[str, object]:
+        now = self._clock()
+        with self._lock:
+            pending = sorted(self.pending.values(), key=lambda r: float(r["deadline"]))  # type: ignore[arg-type]
+            return {
+                "seq": self.seq,
+                "epoch": self.epoch,
+                "pending": [self.public_pending(r, now) for r in pending],
+                "windows": [self.public_window(w, now) for w in self.windows.values() if not self._window_expired(w, now)],
+                "recent": list(self.recent)[::-1],
+                "relays": self.relays(),
+            }
+
+    # -- internals ------------------------------------------------------------------------
+    def _record(self, rec: Dict[str, object], decision: str, decided_by: str, window: Optional[Dict[str, object]]) -> None:
+        wall = self._wall()
+        entry = {"time": _approval_iso(wall), "vm": rec.get("instance"), "vm_id": rec.get("vm_id"), "id": rec.get("id"),
+                 "argv": rec.get("argv"), "cwd": rec.get("cwd"), "agent": rec.get("agent"),
+                 "session": rec.get("session_short"), "decision": decision, "decided_by": decided_by, "window": window}
+        with self._lock:
+            self.recent.append({"time": int(wall), "instance": rec.get("instance"), "vm_id": rec.get("vm_id"),
+                                "id": rec.get("id"), "command_line": rec.get("command_line"), "agent": rec.get("agent"),
+                                "decision": decision, "decided_by": decided_by, "window": window})
+        if self._audit is not None:
+            self._audit.write(entry)
+
+    def _changed(self) -> None:
+        with self._lock:
+            self.seq += 1
+        if self._on_change is not None:
+            try:
+                self._on_change()
+            except Exception:
+                pass
+
+
+def hmac_compare(a: str, b: str) -> bool:
+    return hmac.compare_digest(a.encode("ascii", "replace"), b.encode("ascii", "replace"))
+
+
+class _DirectApprovals:
+    """CLI fallback when the broker is not running: its own relays (threads), same manager."""
+
+    def __init__(self) -> None:
+        key = approval_key_path()
+        if not is_owned_regular_file(key):
+            die(f"No sudo approval key at {key}; run 'sbox update' or 'sbox refresh' first.")
+        self.changed = threading.Event()
+        self.manager = _ApprovalManager(make_approval_signer(key), audit=_ApprovalAudit(approval_audit_path()),
+                                        on_change=self.changed.set, log=lambda m: None)
+        self.procs: Dict[str, subprocess.Popen] = {}
+        self.instances: List[Tuple[str, str]] = []
+
+    def open(self, wait: float = 6.0) -> None:
+        self.instances = approval_candidates()
+        for inst, vm_id in self.instances:
+            if inst in self.procs and self.procs[inst].poll() is None:
+                continue
+            self._start(inst, vm_id)
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline:
+            live = [i for i in self.procs if self.procs[i].poll() is None]
+            if all(self.manager.connected(i) for i in live):
+                break
+            time.sleep(0.1)
+        time.sleep(0.4)  # pending requests follow the hello
+
+    def _start(self, inst: str, vm_id: str) -> None:
+        try:
+            cmd = approval_relay_cmd(inst)
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    start_new_session=True)
+        except (OSError, SboxError):
+            return
+        lock = threading.Lock()
+
+        def send(data: bytes) -> None:
+            with lock:
+                assert proc.stdin is not None
+                proc.stdin.write(data)
+                proc.stdin.flush()
+
+        self.procs[inst] = proc
+        self.manager.attach(inst, vm_id, send)
+
+        def reader() -> None:
+            assert proc.stdout is not None
+            try:
+                while True:
+                    line = proc.stdout.readline(APPROVAL_MAX_LINE + 1)
+                    if not line or (len(line) > APPROVAL_MAX_LINE and not line.endswith(b"\n")):
+                        break
+                    if not self.manager.handle_line(inst, line):
+                        break
+            except (OSError, ValueError):
+                pass
+            finally:
+                self.manager.detach(inst)
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+
+        threading.Thread(target=reader, daemon=True).start()
+
+    def close(self) -> None:
+        for proc in self.procs.values():
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except (OSError, subprocess.TimeoutExpired):
+                proc.kill()
+        self.procs.clear()
+
+
 _HTTP_TLS_PROBE_PREFIXES = (
     b"GET ",
     b"POST ",
@@ -4000,6 +5198,17 @@ class _SboxBroker:
         self.last_active_ts = time.monotonic()
         self._auth_sync_task: Optional[asyncio.Task[None]] = None
         self._idle_task: Optional[asyncio.Task[None]] = None
+        self._prev_vm_status = ""
+        self._last_idle_check = time.monotonic()
+        # Guest sudo approvals: one relay task per approve-mode instance (see _approval_tick).
+        self.approvals: Optional[_ApprovalManager] = None
+        self._appr_event: Optional[asyncio.Event] = None
+        self._appr_tasks: Dict[str, asyncio.Task[None]] = {}
+        self._appr_backoff: Dict[str, Tuple[int, float]] = {}
+        self._appr_next_scan = 0.0
+        self._appr_waiters = 0
+        self._appr_last_wait = 0.0
+        self._appr_last_notify = 0.0
 
     def _test_upstream_port(self) -> Optional[int]:
         raw = os.environ.get("SBOX_BROKER_TEST_UPSTREAM_PORT", "").strip()
@@ -4270,6 +5479,9 @@ class _SboxBroker:
             _close_writer_graceful(up_writer)
 
     async def _dispatch_rpc(self, method: str, params: Dict[str, object]) -> Dict[str, object]:
+        if method.startswith("approvals."):
+            return await self._dispatch_approvals(method, params)
+
         if method == "status":
             vm_status = await asyncio.to_thread(self._get_vm_status_sync)
             active_cli = await asyncio.to_thread(count_active_cli_sessions)
@@ -4505,45 +5717,213 @@ class _SboxBroker:
             _close_writer_graceful(writer)
 
     async def _idle_loop(self) -> None:
-        prev_vm_status = ""
+        # Ticks every 5 s for the approval relays; the idle reaper itself still runs every 60 s.
         while not self.stop_event.is_set():
             try:
-                await asyncio.wait_for(self.stop_event.wait(), timeout=60.0)
+                await asyncio.wait_for(self.stop_event.wait(), timeout=5.0)
                 break
             except asyncio.TimeoutError:
                 pass
             try:
-                self._prune_forwards()
-                # A Stopped to Running transition seen here means something started the VM outside
-                # the broker; restart the idle timer so a long-stopped VM is not reaped immediately.
-                vm_now = await asyncio.to_thread(self._get_vm_status_sync)
-                if vm_now == "Running" and prev_vm_status != "Running":
-                    self.last_active_ts = time.monotonic()
-                prev_vm_status = vm_now
-                cli_sessions = await asyncio.to_thread(count_active_cli_sessions)
-                if self.active_connections or cli_sessions > 0 or self.forwards:
-                    self.last_active_ts = time.monotonic()
-                    continue
-                if not self.enabled or self.idle_timeout_minutes <= 0:
-                    continue
-                if (time.monotonic() - self.last_active_ts) < (self.idle_timeout_minutes * 60):
-                    continue
-                async with self.wake_lock:
-                    self._prune_forwards()
-                    cli_sessions = await asyncio.to_thread(count_active_cli_sessions)
-                    if self.active_connections or cli_sessions > 0 or self.forwards:
-                        self.last_active_ts = time.monotonic()
-                        continue
-                    if not self.enabled or self.idle_timeout_minutes <= 0:
-                        continue
-                    if (time.monotonic() - self.last_active_ts) < (self.idle_timeout_minutes * 60):
-                        continue
-                    vm_st = await asyncio.to_thread(self._get_vm_status_sync)
-                    if vm_st == "Running" and self._test_upstream_port() is None:
-                        await asyncio.to_thread(self._stop_dev_vm_sync, True)
-                        self.last_active_ts = time.monotonic()
+                await self._approval_tick()
+            except Exception as exc:
+                sys.stderr.write(f"broker: approvals tick error: {exc}\n")
+            if time.monotonic() - self._last_idle_check < 60.0:
+                continue
+            self._last_idle_check = time.monotonic()
+            try:
+                await self._idle_check()
             except Exception as exc:
                 sys.stderr.write(f"broker: idle check error: {exc}\n")
+
+    async def _idle_check(self) -> None:
+        # Activity is broker SSH connections, CLI session locks and port forwards only. The approval
+        # relays are none of these, so they never keep sbox-dev awake.
+        self._prune_forwards()
+        # A Stopped to Running transition seen here means something started the VM outside
+        # the broker; restart the idle timer so a long-stopped VM is not reaped immediately.
+        vm_now = await asyncio.to_thread(self._get_vm_status_sync)
+        if vm_now == "Running" and self._prev_vm_status != "Running":
+            self.last_active_ts = time.monotonic()
+        self._prev_vm_status = vm_now
+        cli_sessions = await asyncio.to_thread(count_active_cli_sessions)
+        if self.active_connections or cli_sessions > 0 or self.forwards:
+            self.last_active_ts = time.monotonic()
+            return
+        if not self.enabled or self.idle_timeout_minutes <= 0:
+            return
+        if (time.monotonic() - self.last_active_ts) < (self.idle_timeout_minutes * 60):
+            return
+        async with self.wake_lock:
+            self._prune_forwards()
+            cli_sessions = await asyncio.to_thread(count_active_cli_sessions)
+            if self.active_connections or cli_sessions > 0 or self.forwards:
+                self.last_active_ts = time.monotonic()
+                return
+            if not self.enabled or self.idle_timeout_minutes <= 0:
+                return
+            if (time.monotonic() - self.last_active_ts) < (self.idle_timeout_minutes * 60):
+                return
+            vm_st = await asyncio.to_thread(self._get_vm_status_sync)
+            if vm_st == "Running" and self._test_upstream_port() is None:
+                await asyncio.to_thread(self._stop_dev_vm_sync, True)
+                self.last_active_ts = time.monotonic()
+
+    # -- guest sudo approvals -----------------------------------------------------------------
+    def _approvals_changed(self) -> None:
+        """Wake approvals.wait long-polls (runs on the event loop)."""
+        old = self._appr_event
+        self._appr_event = asyncio.Event()
+        if old is not None:
+            old.set()
+
+    def _approval_notify(self, instance: str, _rec: Dict[str, object]) -> None:
+        """New interactive request: post a macOS notification only when nothing (no menu bar) is
+        long-polling approvals.wait. Called from a worker thread; never blocks."""
+        now = time.monotonic()
+        if self._appr_waiters > 0 or now - self._appr_last_wait < 35.0 or now - self._appr_last_notify < 10.0:
+            return
+        self._appr_last_notify = now
+        approval_notify_macos(
+            "sbox: sudo request waiting",
+            f"A command in {instance} is asking for root. Run 'sbox approvals' in Terminal to see it, "
+            "then 'sbox approve <id>' or 'sbox deny <id>'.",
+        )
+
+    async def _approval_tick(self) -> None:
+        if self.approvals is None or self._test_upstream_port() is not None:
+            return
+        await asyncio.to_thread(self.approvals.prune)
+        for inst, task in list(self._appr_tasks.items()):
+            if task.done():
+                self._appr_tasks.pop(inst, None)
+        now = time.monotonic()
+        if now < self._appr_next_scan:
+            return
+        self._appr_next_scan = now + 15.0
+        if not is_owned_regular_file(approval_key_path()):
+            return
+        candidates = await asyncio.to_thread(approval_candidates)
+        for inst, vm_id in candidates:
+            if inst in self._appr_tasks:
+                continue
+            _fails, not_before = self._appr_backoff.get(inst, (0, 0.0))
+            if now < not_before:
+                self._appr_next_scan = min(self._appr_next_scan, not_before)
+                continue
+            self._appr_tasks[inst] = asyncio.create_task(self._run_approval_relay(inst, vm_id))
+
+    async def _run_approval_relay(self, inst: str, vm_id: str) -> None:
+        assert self.approvals is not None
+        mgr = self.approvals
+        started = time.monotonic()
+        healthy = False
+        proc: Optional[asyncio.subprocess.Process] = None
+        attached = False
+        try:
+            cmd = await asyncio.to_thread(approval_relay_cmd, inst)
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                limit=APPROVAL_MAX_LINE,
+                start_new_session=True,
+            )
+            loop = asyncio.get_running_loop()
+            stdin = proc.stdin
+
+            def _write(data: bytes) -> None:
+                if stdin is not None and not stdin.is_closing():
+                    stdin.write(data)
+
+            def send(data: bytes) -> None:
+                loop.call_soon_threadsafe(_write, data)
+
+            mgr.attach(inst, vm_id, send)
+            attached = True
+            assert proc.stdout is not None
+            while True:
+                try:
+                    line = await proc.stdout.readline()
+                except (ValueError, asyncio.LimitOverrunError):
+                    sys.stderr.write(f"broker: approvals relay {inst}: oversized line; reconnecting\n")
+                    break
+                if not line:
+                    break
+                keep = await asyncio.to_thread(mgr.handle_line, inst, line)
+                if not healthy and mgr.connected(inst):
+                    healthy = True
+                    sys.stderr.write(f"broker: approvals relay connected to {inst}\n")
+                if not keep:
+                    break
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            sys.stderr.write(f"broker: approvals relay {inst} failed: {exc}\n")
+        finally:
+            if attached:
+                mgr.detach(inst)
+            if proc is not None:
+                await self._terminate_proc(proc)
+            fails = 0 if (healthy and time.monotonic() - started > 30.0) else self._appr_backoff.get(inst, (0, 0.0))[0] + 1
+            delay = 1.0 if fails == 0 else float(min(60, 2 ** min(fails, 6)))
+            self._appr_backoff[inst] = (fails, time.monotonic() + delay)
+            self._appr_next_scan = min(self._appr_next_scan, time.monotonic() + delay)
+
+    async def _stop_approval_relays(self) -> None:
+        tasks = list(self._appr_tasks.values())
+        self._appr_tasks.clear()
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _dispatch_approvals(self, method: str, params: Dict[str, object]) -> Dict[str, object]:
+        mgr = self.approvals
+        if mgr is None:
+            return {"ok": False, "error": "approvals are not available in this broker"}
+        if method == "approvals.list":
+            snap = await asyncio.to_thread(mgr.snapshot)
+            return {"ok": True, **snap}
+        if method == "approvals.wait":
+            since = params.get("since_seq", -1)
+            timeout = params.get("timeout", 25)
+            if type(since) is not int:
+                return {"ok": False, "error": "since_seq must be an integer"}
+            if type(timeout) not in (int, float) or isinstance(timeout, bool):
+                return {"ok": False, "error": "timeout must be a number of seconds"}
+            timeout = max(0.0, min(25.0, float(timeout)))
+            self._appr_waiters += 1
+            try:
+                ev = self._appr_event
+                if mgr.seq == since and ev is not None and timeout > 0:
+                    try:
+                        await asyncio.wait_for(ev.wait(), timeout=timeout)
+                    except asyncio.TimeoutError:
+                        pass
+            finally:
+                self._appr_waiters -= 1
+                self._appr_last_wait = time.monotonic()
+            snap = await asyncio.to_thread(mgr.snapshot)
+            return {"ok": True, **snap}
+        if method == "approvals.decide":
+            rid, nonce, choice = params.get("id"), params.get("nonce"), params.get("decision")
+            by = params.get("by")
+            by_s = by if by in ("cli", "menubar") else "rpc"
+            req_sha = params.get("req_sha256")
+            if not isinstance(rid, str) or not isinstance(nonce, str) or choice not in ("deny", "once", "window"):
+                return {"ok": False, "error": "need string id and nonce, and decision deny, once or window"}
+            if req_sha is not None and not isinstance(req_sha, str):
+                return {"ok": False, "error": "req_sha256 must be a string"}
+            return await asyncio.to_thread(mgr.decide, rid, nonce, str(choice), str(by_s), req_sha)
+        if method == "approvals.revoke":
+            vm_id, session_key = params.get("vm_id"), params.get("session_key")
+            if not isinstance(vm_id, str) or not isinstance(session_key, str):
+                return {"ok": False, "error": "need string vm_id and session_key"}
+            revoked = await asyncio.to_thread(mgr.revoke, vm_id, session_key)
+            return {"ok": True, "revoked": revoked}
+        return {"ok": False, "error": f"Unknown method: {method}"}
 
     def _bind_unix_socket(self) -> socket.socket:
         if len(self.sock_path.encode("utf-8")) >= 104:
@@ -4581,6 +5961,15 @@ class _SboxBroker:
         # Python 3.9 binds asyncio primitives to the active loop at instantiation time.
         self.wake_lock = asyncio.Lock()
         self.stop_event = asyncio.Event()
+        self._appr_event = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        self.approvals = _ApprovalManager(
+            make_approval_signer(approval_key_path()),
+            audit=_ApprovalAudit(os.path.join(self.state_root, "approvals.log")),
+            notify=self._approval_notify,
+            on_change=lambda: loop.call_soon_threadsafe(self._approvals_changed),
+            log=lambda msg: sys.stderr.write(f"broker: approvals: {msg}\n"),
+        )
 
         ok, cfg, err = await asyncio.to_thread(self._reload_config_sync)
         if ok and cfg is not None:
@@ -4590,7 +5979,6 @@ class _SboxBroker:
             sys.stderr.write(f"broker: config.json invalid ({err}); starting in fail-closed OFF state.\n")
 
         unix_sock = self._bind_unix_socket()
-        loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM):
             try:
                 loop.add_signal_handler(sig, self.stop_event.set)
@@ -4607,6 +5995,7 @@ class _SboxBroker:
             if self._idle_task is not None:
                 self._idle_task.cancel()
                 await asyncio.gather(self._idle_task, return_exceptions=True)
+            await self._stop_approval_relays()
             if self._auth_sync_task is not None:
                 self._auth_sync_task.cancel()
                 await asyncio.gather(self._auth_sync_task, return_exceptions=True)
@@ -4621,6 +6010,253 @@ class _SboxBroker:
                     pass
             self._cleanup_unix_socket_file()
         return 0
+
+
+def _fmt_secs(n: object) -> str:
+    v = int(n) if type(n) is int else 0
+    return f"{v // 60}m {v % 60:02d}s" if v >= 60 else f"{v}s"
+
+
+def _approval_request_lines(rec: Dict[str, object], full: bool = False) -> List[str]:
+    """Human rendering of an already-inert pending request (see approval_parse_request)."""
+    agent = rec.get("agent") or "unknown"
+    session = rec.get("session_short") or "none (not from an ssh session, so no window can cover it)"
+    lines = [
+        f"  {rec.get('id')}  {rec.get('instance')}  expires in {_fmt_secs(rec.get('expires_in'))}  "
+        f"agent {agent} (as reported by the guest)  session {session}",
+        f"    as {rec.get('runas_user') or '?'} (uid {rec.get('runas_uid')}): {rec.get('command_line')}",
+        f"    by {rec.get('user')} (uid {rec.get('uid')})  cwd {rec.get('cwd')}  tty {rec.get('tty') or 'none'}",
+    ]
+    if full:
+        lines.append(f"    command {rec.get('command')}")
+        argv = rec.get("argv")
+        if isinstance(argv, list):
+            for i, a in enumerate(argv):
+                lines.append(f"    argv[{i}] {a}")
+        lines.append(f"    vm_id {rec.get('vm_id')}  guest pid {rec.get('pid')}")
+    if rec.get("noninteractive"):
+        lines.append("    noninteractive (sudo -n): answered automatically (allowed only inside a window), never by hand")
+    if rec.get("truncated"):
+        lines.append("    WARNING: this request is longer than sbox will display; what is shown above is cut short, "
+                     "so it can only be denied.")
+    return lines
+
+
+def _print_approvals(snap: Dict[str, object]) -> None:
+    pending = snap.get("pending") or []
+    windows = snap.get("windows") or []
+    recent = snap.get("recent") or []
+    relays = snap.get("relays") or []
+    out = sys.stdout
+    if not relays:
+        out.write("No VM in approve mode is connected (sbox-dev is stopped, or it predates sudo approval).\n")
+    else:
+        names = ", ".join(f"{r.get('instance')}{'' if r.get('connected') else ' (connecting)'}" for r in relays)  # type: ignore[union-attr]
+        out.write(f"Connected to: {names}\n")
+    out.write(f"Pending sudo requests ({len(pending)}):\n")  # type: ignore[arg-type]
+    if not pending:
+        out.write("  none\n")
+    for rec in pending:  # type: ignore[union-attr]
+        out.write("\n".join(_approval_request_lines(rec)) + "\n")
+    if windows:
+        out.write(f"Active windows ({len(windows)}):\n")  # type: ignore[arg-type]
+        for w in windows:  # type: ignore[union-attr]
+            out.write(f"  {w.get('instance')} session {w.get('session_short')} ({w.get('agent') or 'unknown'}) "
+                      f"until {_approval_uk_time(float(w.get('expires') or 0))}, {_fmt_secs(w.get('expires_in'))} left\n")
+    if recent:
+        out.write("Recent decisions:\n")
+        for d in recent:  # type: ignore[union-attr]
+            win = " (15 minute window)" if d.get("window") else ""
+            out.write(f"  {_approval_uk_time(float(d.get('time') or 0))}  {d.get('id')}  {d.get('decision')} "
+                      f"by {d.get('decided_by')}{win}  {d.get('instance')}: {str(d.get('command_line') or '')[:200]}\n")
+    if pending:
+        out.write("Approve with 'sbox approve <id>' (add --window for 15 minutes) or refuse with 'sbox deny <id>'.\n")
+    out.flush()
+
+
+def _approvals_open() -> Tuple[Dict[str, object], Optional[_DirectApprovals]]:
+    """Broker snapshot when the broker is up, else a direct relay (caller must close it)."""
+    resp = broker_rpc("approvals.list", timeout=10.0, max_bytes=APPROVAL_RPC_MAX_BYTES)
+    if resp is not None and resp.get("ok"):
+        resp["source"] = "broker"
+        return resp, None
+    direct = _DirectApprovals()
+    direct.open()
+    snap = direct.manager.snapshot()
+    snap["source"] = "direct"
+    return snap, direct
+
+
+def cmd_approvals(args: List[str]) -> int:
+    as_json = False
+    watch = False
+    for a in args:
+        if a == "--json":
+            as_json = True
+        elif a == "--watch":
+            watch = True
+        elif a in ("-h", "--help"):
+            sys.stdout.write("Usage: sbox approvals [--json] [--watch]\n")
+            return 0
+        else:
+            die(f"Unknown option for approvals: {a}")
+
+    def emit(snap: Dict[str, object]) -> None:
+        if as_json:
+            sys.stdout.write(json.dumps(snap, ensure_ascii=True) + "\n")
+            sys.stdout.flush()
+        else:
+            if watch:
+                sys.stdout.write(f"--- {_approval_uk_time(time.time())} ---\n")
+            _print_approvals(snap)
+
+    snap, direct = _approvals_open()
+    try:
+        emit(snap)
+        if not watch:
+            return 0
+        last = snap.get("seq")
+        if direct is None:
+            while True:
+                r = broker_rpc("approvals.wait", {"since_seq": last, "timeout": 25}, timeout=35.0,
+                               max_bytes=APPROVAL_RPC_MAX_BYTES)
+                if r is None or not r.get("ok"):
+                    sys.stderr.write("sbox broker is not answering; retrying in 2 s\n")
+                    time.sleep(2)
+                    continue
+                if r.get("seq") != last:
+                    r["source"] = "broker"
+                    last = r.get("seq")
+                    emit(r)
+        last_open = time.monotonic()
+        while True:
+            if direct.changed.wait(1.0):
+                direct.changed.clear()
+                s2 = direct.manager.snapshot()
+                if s2.get("seq") != last:
+                    last = s2.get("seq")
+                    s2["source"] = "direct"
+                    emit(s2)
+            if time.monotonic() - last_open > 5:
+                last_open = time.monotonic()
+                direct.open(wait=0.0)
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        if direct is not None:
+            direct.close()
+
+
+def _require_approval_tty(sub: str) -> None:
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        die(f"'sbox {sub}' needs a real terminal (stdin and stdout must be a TTY), so it cannot be scripted or piped.", code=2)
+
+
+def _approval_decide(direct: Optional[_DirectApprovals], rec: Dict[str, object], choice: str) -> Dict[str, object]:
+    # id, nonce and req_sha256 all come from the record this command printed, so the decision applies only
+    # to that exact request.
+    sha = rec.get("req_sha256")
+    sha_s = sha if isinstance(sha, str) else ""
+    if direct is not None:
+        return direct.manager.decide(str(rec["id"]), str(rec["nonce"]), choice, "cli", sha_s or None)
+    params: Dict[str, object] = {"id": rec["id"], "nonce": rec["nonce"], "decision": choice, "by": "cli"}
+    if sha_s:
+        params["req_sha256"] = sha_s
+    r = broker_rpc("approvals.decide", params, timeout=APPROVAL_ACK_TIMEOUT + 20.0)
+    return r if r is not None else {"ok": False, "error": "the sbox broker did not answer"}
+
+
+def _approval_lookup(rid: str) -> Tuple[Dict[str, object], Optional[_DirectApprovals]]:
+    snap, direct = _approvals_open()
+    for rec in snap.get("pending") or []:  # type: ignore[union-attr]
+        if rec.get("id") == rid:
+            return rec, direct
+    if direct is not None:
+        direct.close()
+    die(f"No pending sudo request {rid} (it may have been decided, expired or cancelled). Run 'sbox approvals'.")
+    raise AssertionError("unreachable")
+
+
+def cmd_approve(args: List[str]) -> int:
+    window = False
+    rid = ""
+    for a in args:
+        if a == "--window":
+            window = True
+        elif a in ("-h", "--help"):
+            sys.stdout.write("Usage: sbox approve <id> [--window]\n")
+            return 0
+        elif a.startswith("-") or rid:
+            die(f"Unexpected argument for approve: {a}")
+        else:
+            rid = a
+    if not _APPROVAL_ID_RE.match(rid):
+        die("Usage: sbox approve <id> [--window]  (id is the 8 character id shown by 'sbox approvals')")
+    _require_approval_tty("approve")
+    rec, direct = _approval_lookup(rid)
+    try:
+        if rec.get("noninteractive"):
+            die("This request came from sudo -n, which is never approved by hand: sbox allows it only inside a window.")
+        if rec.get("truncated"):
+            sys.stdout.write("\n".join(_approval_request_lines(rec)) + "\n")
+            die(f"Request {rid} is longer than sbox can show, so you cannot see everything it would run. "
+                f"It can only be denied: 'sbox deny {rid}'.")
+        if window and not rec.get("session_key"):
+            die("This request did not come from an ssh session, so it cannot open a window. Approve it once instead.")
+        if window and direct is not None:
+            die("--window needs the sbox broker (windows live there), and it is not running. Approve once instead.")
+        sys.stdout.write("Sudo request (all text below comes from the VM and is shown with control characters escaped):\n")
+        sys.stdout.write("\n".join(_approval_request_lines(rec, full=True)) + "\n")
+        if window:
+            sys.stdout.write(f"With --window, ANY root command from session {rec.get('session_short')} in {rec.get('instance')} "
+                             "is allowed without asking for the next 15 minutes.\n")
+        try:
+            import termios
+            termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+        except Exception:
+            pass
+        sys.stdout.write(f"Type the request id ({rid}) to approve it, or press Return to cancel: ")
+        sys.stdout.flush()
+        typed = sys.stdin.readline().strip()
+        if typed != rid:
+            sys.stdout.write("Not approved.\n")
+            return 1
+        res = _approval_decide(direct, rec, "window" if window else "once")
+        if not res.get("ok"):
+            die(f"Could not approve {rid}: {res.get('error')}")
+        if window:
+            sys.stdout.write(f"Approved {rid}; session {rec.get('session_short')} may use sudo without asking for 15 minutes.\n")
+        else:
+            sys.stdout.write(f"Approved {rid} once.\n")
+        return 0
+    finally:
+        if direct is not None:
+            direct.close()
+
+
+def cmd_deny(args: List[str]) -> int:
+    rid = ""
+    for a in args:
+        if a in ("-h", "--help"):
+            sys.stdout.write("Usage: sbox deny <id>\n")
+            return 0
+        if a.startswith("-") or rid:
+            die(f"Unexpected argument for deny: {a}")
+        rid = a
+    if not _APPROVAL_ID_RE.match(rid):
+        die("Usage: sbox deny <id>  (id is the 8 character id shown by 'sbox approvals')")
+    _require_approval_tty("deny")
+    rec, direct = _approval_lookup(rid)
+    try:
+        sys.stdout.write("\n".join(_approval_request_lines(rec)) + "\n")
+        res = _approval_decide(direct, rec, "deny")
+        if not res.get("ok"):
+            die(f"Could not deny {rid}: {res.get('error')}")
+        sys.stdout.write(f"Denied {rid}.\n")
+        return 0
+    finally:
+        if direct is not None:
+            direct.close()
 
 
 def cmd_broker(args: List[str]) -> int:
@@ -4751,8 +6387,12 @@ def _replace_base_instance(src: str, final: str, seal_path: str) -> None:
     _drop(stage)
     try:
         _run_checked(["limactl", "clone", "--tty=false", src, stage], capture=True)
-        if lima_instance_status(stage) != "Stopped":
-            raise StepFailedError(f"Staged image '{stage}' is not in a clean Stopped state; keeping existing '{final}'.")
+        st = lima_instance_status(stage)
+        if st != "Stopped":
+            raise StepFailedError(
+                f"Staged image '{stage}' is not in a clean Stopped state (Lima reports {st!r}"
+                f"{_lima_instance_errors(stage)}); keeping existing '{final}'."
+            )
     except BaseException:
         _drop(stage)
         raise
@@ -4818,13 +6458,15 @@ def _ensure_vm_running(inst: str) -> None:
 AGENT_SIGNIN_PROBE_PY = (
     "import json, subprocess, sys\n"
     "signed = []\n"
+    "import os\n"
+    "bindir = os.path.join(os.path.expanduser('~'), '.local', 'bin')\n"
     "for agent in sys.argv[1].split(','):\n"
     "    if agent == 'claude':\n"
-    "        argv = ['/usr/local/bin/claude', 'auth', 'status', '--json']\n"
+    "        argv = [os.path.join(bindir, 'claude'), 'auth', 'status', '--json']\n"
     "    elif agent == 'codex':\n"
-    "        argv = ['/usr/local/bin/codex', 'login', 'status']\n"
+    "        argv = [os.path.join(bindir, 'codex'), 'login', 'status']\n"
     "    elif agent == 'agy':\n"
-    "        argv = ['/usr/local/bin/agy', 'login', '--status']\n"
+    "        argv = [os.path.join(bindir, 'agy'), 'login', '--status']\n"
     "    else:\n"
     "        continue\n"
     "    try:\n"
@@ -4950,10 +6592,12 @@ def cmd_update(args: List[str]) -> Set[str]:
         die(f"Missing audited template: {lima_yaml}")
     if not contract_md.is_file():
         die(f"Missing escalation contract: {contract_md}")
+    guest_files = read_guest_files(skill_dir)
 
     state_root = get_state_root()
     with sbox_lock("base"):
         _cleanup_base_new()
+        guest_src_dir = ""
 
         old_int = signal.getsignal(signal.SIGINT)
         old_term = signal.getsignal(signal.SIGTERM)
@@ -4975,10 +6619,12 @@ def cmd_update(args: List[str]) -> Set[str]:
             yaml_text = prepare_lima_yaml_for_host(lima_yaml.read_text(encoding="utf-8"))
             write_atomic(lima_config, yaml_text, mode=0o600, dir_mode=0o700)
 
+            # The only host-to-guest copy: assets/guest, read-only, on this temporary VM only.
+            guest_src_dir, guest_args = stage_guest_files(guest_files, state_root)
             run_step(
                 "Creating temporary base VM",
                 lambda: _run_checked(
-                    ["limactl", "create", "--tty=false", "--name", "sbox-base-new", "--mount-none", lima_config],
+                    ["limactl", "create", "--tty=false", "--name", "sbox-base-new", "--mount-none", *guest_args, lima_config],
                     capture=True,
                 ),
             )
@@ -5005,10 +6651,12 @@ def cmd_update(args: List[str]) -> Set[str]:
                 'if [[ -z "$bin_path" ]] || [[ ! -x "$bin_path" ]]; then\n'
                 '  echo "ERROR: Agent binary \'$tool\' not found or not executable after install" >&2; exit 1\n'
                 'fi\n'
-                'if [[ "$bin_path" != "/usr/local/bin/$tool" ]]; then\n'
-                '  sudo ln -sf "$bin_path" "/usr/local/bin/$tool"\n'
+                '# Agents live in ~/.local/bin (first on PATH); no guest sudo is needed or available here.\n'
+                'mkdir -p "$HOME/.local/bin"\n'
+                'if [[ "$bin_path" != "$HOME/.local/bin/$tool" ]]; then\n'
+                '  ln -sf "$bin_path" "$HOME/.local/bin/$tool"\n'
                 'fi\n'
-                'test -x "/usr/local/bin/$tool"\n'
+                'test -x "$HOME/.local/bin/$tool"\n'
             )
             for agent in agents_clean.split(","):
                 cmd_str = install_cmds.get(agent)
@@ -5034,11 +6682,11 @@ def cmd_update(args: List[str]) -> Set[str]:
                 run_step(f"Installing {agent}", _install)
 
             ver_py = (
-                "import json, subprocess, sys\n"
+                "import json, os, subprocess, sys\n"
                 "out = {}\n"
                 "for tool in sys.argv[1].split(','):\n"
                 "    try:\n"
-                "        r = subprocess.run([f'/usr/local/bin/{tool}', '--version'], capture_output=True, text=True, timeout=5)\n"
+                "        r = subprocess.run([os.path.expanduser(f'~/.local/bin/{tool}'), '--version'], capture_output=True, text=True, timeout=5)\n"
                 "        ver = (r.stdout or r.stderr or '').strip().splitlines()\n"
                 "        out[tool] = ver[0] if ver else 'unknown'\n"
                 "    except Exception:\n"
@@ -5068,13 +6716,20 @@ def cmd_update(args: List[str]) -> Set[str]:
                 )
                 prep_script = (
                     '[[ -f /etc/agent-sandbox-provisioned ]] || { echo "ERROR: Missing /etc/agent-sandbox-provisioned sentinel in sbox-base-new" >&2; exit 1; }\n'
-                    'sudo apt-get clean\n'
-                    'sudo rm -rf /var/lib/apt/lists/*\n'
-                    'sudo systemctl stop docker || true\n'
-                    'sudo rm -f /var/lib/docker/engine-id /etc/docker/key.json\n'
+                    '# apt indexes are cleaned by first-boot provisioning; Docker is rootless (user-level state).\n'
+                    'systemctl --user stop docker.service >/dev/null 2>&1 || true\n'
+                    'rm -f "$HOME/.local/share/docker/engine-id" "$HOME/.config/docker/key.json"\n'
                 )
                 _run_checked(["limactl", "shell", "--tty=false", "sbox-base-new", "--", "bash", "-euo", "pipefail", "-c", prep_script], capture=True)
+                err = check_guest_build("sbox-base-new", guest_files)
+                if err:
+                    raise StepFailedError(err)
                 _run_checked(["limactl", "stop", "sbox-base-new"], capture=True)
+                # Clones copy the instance config, so the build mount must be gone before sealing.
+                err = drop_guest_build_mount("sbox-base-new", guest_src_dir, [])
+                if err:
+                    raise StepFailedError(err)
+                shutil.rmtree(guest_src_dir, ignore_errors=True)
 
             run_step("Preparing base image", _prep_image)
 
@@ -5153,6 +6808,8 @@ def cmd_update(args: List[str]) -> Set[str]:
             signal.signal(signal.SIGINT, old_int)
             signal.signal(signal.SIGTERM, old_term)
             _cleanup_base_new()
+            if guest_src_dir:
+                shutil.rmtree(guest_src_dir, ignore_errors=True)
 
     sys.stderr.write(f"Sealed clean base 'sbox-base-clean' (for --strict) and 'sbox-base' (for vm-dev) [agents: {agents_clean}].\n")
 
@@ -5889,6 +7546,7 @@ def install_runtime_assets(skill_dir: Path) -> None:
         state_root,
         rt,
         os.path.join(rt, "assets"),
+        os.path.join(rt, "assets", "guest"),
         os.path.join(rt, "references"),
         os.path.join(rt, "scripts"),
     ):
@@ -5896,6 +7554,9 @@ def install_runtime_assets(skill_dir: Path) -> None:
         os.chmod(sub, 0o700)
 
     _install_file_atomic(str(skill_dir / "assets" / "lima-dev.yaml"), os.path.join(rt, "assets", "lima-dev.yaml"), 0o600)
+    read_guest_files(skill_dir)  # dies if any guest component is missing
+    for name in GUEST_FILES:
+        _install_file_atomic(str(skill_dir / "assets" / "guest" / name), os.path.join(rt, "assets", "guest", name), 0o600)
     _install_file_atomic(str(skill_dir / "references" / "escalation-contract.md"), os.path.join(rt, "references", "escalation-contract.md"), 0o600)
     hook_src = skill_dir / "scripts" / "shell-hook.sh"
     if hook_src.is_file():
@@ -6430,7 +8091,7 @@ def cmd_uninstall(args: List[str]) -> None:
 
     managed_vms: List[str] = []
     if shutil.which("limactl"):
-        r = subprocess.run(["limactl", "list", "--json"], capture_output=True, text=True)
+        r = subprocess.run(lima_list_cmd(), capture_output=True, text=True)
         existing_vms = set()
         for line in r.stdout.splitlines():
             line = line.strip()
@@ -6550,7 +8211,7 @@ def cmd_list(args: List[str]) -> None:
 
     cfg = load_config(fail_closed_on_corrupt=False)
     home_real = canonicalize_dir(os.path.expanduser("~"))
-    r = subprocess.run(["limactl", "list", "--json"], capture_output=True, text=True)
+    r = subprocess.run(lima_list_cmd(), capture_output=True, text=True)
     rows: List[Tuple[str, str, str, str, str]] = []
     for line in r.stdout.splitlines():
         line = line.strip()
@@ -6793,7 +8454,10 @@ def cmd_refresh(args: List[str], mode_flag: str) -> None:
                 die("Refusing non-interactive refresh without -y/--yes.")
             sys.stderr.write(
                 f"Refreshing '{DEV_INSTANCE}' from 'sbox-base' will keep host workspace files intact, "
-                "but reset in-VM Docker volumes/images, mise caches, and VM-local state.\n"
+                "but reset mise caches and VM-local state.\n"
+                "Docker images, containers and volumes inside the VM are NOT kept. To keep an image, first run\n"
+                "  sbox exec docker save -o <mounted folder>/image.tar <image>\n"
+                "and afterwards 'sbox exec docker load -i <mounted folder>/image.tar'.\n"
                 f"Rebuild '{DEV_INSTANCE}' now? [y/N]: "
             )
             sys.stderr.flush()
@@ -7536,7 +9200,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import List, Optional, Sequence, Set
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 DEFAULT_STRICT = __DEFAULT_STRICT__
 DEFAULT_CPUS = __DEFAULT_CPUS__
@@ -7548,6 +9212,8 @@ MIN_LIMA_VERSION = __MIN_LIMA_REPR__
 
 LIMA_YAML_CONTENT = __LIMA_YAML_REPR__
 CONTRACT_MD_CONTENT = __CONTRACT_MD_REPR__
+# assets/guest, delivered read-only to the new VM's first boot only (see stage_guest_files)
+GUEST_FILES_CONTENT = __GUEST_FILES_REPR__
 
 NAME_RE = re.compile(__NAME_RE_PATTERN_REPR__)
 BASE_NAMES = __BASE_NAMES_REPR__
@@ -7671,15 +9337,29 @@ def main() -> None:
         subprocess.run(["limactl", "start", "--tty=false", instance_name], check=True)
     else:
         sys.stdout.write(f"Creating Lima sandbox '{instance_name}' (strict={int(strict)})...\\n")
-        subprocess.run(
-            [
-                "limactl", "create", "--tty=false", "--name", instance_name,
-                "--cpus", cpus, "--memory", memory, "--disk", disk,
-                *mount_args, lima_config,
-            ],
-            check=True,
-        )
-        subprocess.run(["limactl", "start", "--tty=false", instance_name], check=True)
+        guest_files = {name: data.encode("utf-8") for name, data in GUEST_FILES_CONTENT.items()}
+        guest_src_dir, guest_args = stage_guest_files(guest_files, state_root)
+        try:
+            subprocess.run(
+                [
+                    "limactl", "create", "--tty=false", "--name", instance_name,
+                    "--cpus", cpus, "--memory", memory, "--disk", disk,
+                    *mount_args, *guest_args, lima_config,
+                ],
+                check=True,
+            )
+            subprocess.run(["limactl", "start", "--tty=false", instance_name], check=True)
+            err = check_guest_build(instance_name, guest_files)
+            if err:
+                die(err)
+            # Drop the read-only build mount (keeping the workspace mounts), then boot for use.
+            subprocess.run(["limactl", "stop", "--tty=false", instance_name], check=True)
+            err = drop_guest_build_mount(instance_name, guest_src_dir, [m for m in mount_args if m != "--mount-only"])
+            if err:
+                die(err)
+            subprocess.run(["limactl", "start", "--tty=false", instance_name], check=True)
+        finally:
+            shutil.rmtree(guest_src_dir, ignore_errors=True)
 
     refresh_control_master(instance_name)
 
@@ -7726,6 +9406,11 @@ if __name__ == "__main__":
 '''
 
 _BOOTSTRAP_SHARED_FUNCS = (
+    lima_list_cmd,
+    stage_guest_files,
+    check_guest_build,
+    drop_guest_build_mount,
+    get_state_root,
     canonicalize_dir,
     validate_name,
     guard_not_base,
@@ -7758,6 +9443,8 @@ def render_bootstrap_script(
 ) -> str:
     lima_yaml_content = lima_yaml.read_text(encoding="utf-8")
     contract_md_content = contract_md.read_text(encoding="utf-8")
+    guest_files = read_guest_files(lima_yaml.parent.parent)
+    guest_content = {name: guest_files[name].decode("utf-8") for name in GUEST_FILES}
     shared_helpers = "\n\n".join(inspect.getsource(fn).rstrip() for fn in _BOOTSTRAP_SHARED_FUNCS)
     out = BOOTSTRAP_TEMPLATE
     replacements = {
@@ -7771,6 +9458,7 @@ def render_bootstrap_script(
         "__DEFAULT_WORKSPACES__": repr(list(workspaces)),
         "__LIMA_YAML_REPR__": repr(lima_yaml_content),
         "__CONTRACT_MD_REPR__": repr(contract_md_content),
+        "__GUEST_FILES_REPR__": repr(guest_content),
         "__NAME_RE_PATTERN_REPR__": repr(NAME_RE.pattern),
         "__BASE_NAMES_REPR__": repr(BASE_NAMES),
         "__DEV_INSTANCE_REPR__": repr(DEV_INSTANCE),
@@ -8344,6 +10032,12 @@ def main() -> int:
         return cmd_gate(sub_args)
     elif subcmd == "_broker":
         return cmd_broker(sub_args)
+    elif subcmd == "approvals":
+        return cmd_approvals(sub_args)
+    elif subcmd == "approve":
+        return cmd_approve(sub_args)
+    elif subcmd == "deny":
+        return cmd_deny(sub_args)
     else:
         die(f"Unknown subcommand: {subcmd} (run 'sbox --help' for usage)")
     return 0

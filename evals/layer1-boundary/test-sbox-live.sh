@@ -44,7 +44,7 @@ cleanup() {
   if command -v limactl >/dev/null 2>&1 && [[ -d "$TMP_LIMA" ]]; then
     local vm_names
     vm_names="$(
-      LIMA_HOME="$TMP_LIMA" limactl list --json 2>/dev/null | python3 -c '
+      LIMA_HOME="$TMP_LIMA" limactl list --format '{"name":{{json .Name}},"status":{{json .Status}}}' 2>/dev/null | python3 -c '
 import json, sys
 for line in sys.stdin:
     line = line.strip()
@@ -87,7 +87,7 @@ run_sbox_in() {
   (
     cd "$cwd"
     HOME="$TMP_HOME" AGENT_SANDBOX_STATE_ROOT="$TMP_STATE" LIMA_HOME="$TMP_LIMA" SBOX_NO_LAUNCHD=1 \
-      "$SBOX_BIN" "$@" </dev/null
+      SBOX_SUDO_TIMEOUT="${SBOX_SUDO_TIMEOUT:-10}" "$SBOX_BIN" "$@" </dev/null
   )
 }
 
@@ -121,7 +121,7 @@ else
 fi
 
 BASE_STATUS="$(
-  LIMA_HOME="$TMP_LIMA" limactl list --json 2>/dev/null | python3 -c '
+  LIMA_HOME="$TMP_LIMA" limactl list --format '{"name":{{json .Name}},"status":{{json .Status}}}' 2>/dev/null | python3 -c '
 import json, sys
 for line in sys.stdin:
     line = line.strip()
@@ -173,7 +173,7 @@ if LIMA_HOME="$TMP_LIMA" limactl shell --tty=false sbox-dev -- bash -euo pipefai
   printf "mirrored-live-edit\n" > "$HOME/scattered/project-alpha/.live-sync-test.txt"
   test -f /etc/agent-sandbox-provisioned
   for tool in claude codex agy; do
-    test -x "/usr/local/bin/$tool"
+    test -x "$HOME/.local/bin/$tool"
   done
   [[ "$(df -T /tmp | awk "NR==2 {print \$2}")" == "ext4" ]]
   [[ "$(stat -c "%a" /tmp)" == "1777" ]]
@@ -192,9 +192,69 @@ else
   fail "Live edit in mirrored guest dir did not sync to host"
 fi
 
+# 2b. Guest sudo approval (this script signs as the Mac with the host approval key) and rootless Docker
+APPROVAL_KEY="$TMP_STATE/approval/host_ed25519"
+if [[ "$(stat -f %Lp "$APPROVAL_KEY" 2>/dev/null || stat -c %a "$APPROVAL_KEY" 2>/dev/null)" == "600" ]] && \
+   [[ "$(stat -f %Lp "$TMP_STATE/approval" 2>/dev/null || stat -c %a "$TMP_STATE/approval" 2>/dev/null)" == "700" ]]; then
+  pass "Host approval key exists (0600 in a 0700 dir)"
+else
+  fail "Host approval key missing or with loose permissions: $APPROVAL_KEY"
+fi
+if LIMA_HOME="$TMP_LIMA" "$SCRIPT_DIR/test-sudo-approval.sh" sbox-dev "$APPROVAL_KEY"; then
+  pass "test-sudo-approval.sh passed for sbox-dev"
+else
+  fail "test-sudo-approval.sh failed for sbox-dev"
+fi
+# The Mac side for real: broker relay, sbox approvals/approve/deny on a pty, relay restart, no broker
+CLI_BROKER_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
+run_sbox config --broker-port "$CLI_BROKER_PORT" --no-restart >/dev/null
+if HOME="$TMP_HOME" AGENT_SANDBOX_STATE_ROOT="$TMP_STATE" LIMA_HOME="$TMP_LIMA" SBOX_NO_LAUNCHD=1 \
+   "$SCRIPT_DIR/test-sudo-approval.sh" sbox-dev "$APPROVAL_KEY" --cli "$SBOX_BIN"; then
+  pass "sbox approvals/approve/deny and the broker relay work against sbox-dev"
+else
+  fail "sbox approvals/approve/deny or the broker relay failed against sbox-dev"
+fi
+
+# 2c. uid 0 passthrough: Lima's boot scripts (sudo -iu as root) and graceful stop work with the plugin,
+#     and approval still works after a stop/start
+if run_sbox stop >/dev/null && run_sbox ensure >/dev/null && \
+   run_sbox verify sbox-dev --expected-mount "$DEFAULT_WS_REAL" --expected-mount "$SCATTERED_REAL" >/dev/null; then
+  pass "Graceful stop and start of sbox-dev with the approval plugin (Lima boot scripts ran as root)"
+else
+  fail "sbox-dev stop/start or verify failed with the approval plugin"
+fi
+if LIMA_HOME="$TMP_LIMA" "$SCRIPT_DIR/test-sudo-approval.sh" sbox-dev "$APPROVAL_KEY" --quick; then
+  pass "Guest sudo approval still works after stop/start"
+else
+  fail "Guest sudo approval failed after stop/start"
+fi
+
+# 2d. Mirror symlink race: a symlink planted where a mirror directory will be created is never followed
+RACE_WS="$TMP_HOME/race/proj"
+mkdir -p "$RACE_WS"
+RACE_REAL="$(realpath "$RACE_WS")"
+LIMA_HOME="$TMP_LIMA" limactl shell --tty=false sbox-dev -- bash -c 'ln -sfn /etc "$HOME/race"'
+run_sbox mount -- "$RACE_REAL" --restart >/dev/null 2>&1 || true
+if LIMA_HOME="$TMP_LIMA" limactl shell --tty=false sbox-dev -- bash -euo pipefail -c '
+  [[ -L "$HOME/race" ]]
+  [[ ! -e /etc/proj ]]
+  ! findmnt -rn -o TARGET | grep -qE "^/etc(/|$)"
+'; then
+  pass "Mirror helper did not follow a planted symlink (no /etc/proj, no mount under /etc)"
+else
+  fail "Mirror helper followed a planted symlink"
+fi
+LIMA_HOME="$TMP_LIMA" limactl shell --tty=false sbox-dev -- bash -c 'rm -f "$HOME/race"' || true
+if run_sbox unmount -- "$RACE_REAL" --restart >/dev/null && \
+   run_sbox verify sbox-dev --expected-mount "$DEFAULT_WS_REAL" --expected-mount "$SCATTERED_REAL" >/dev/null; then
+  pass "Removed the race mount; sbox-dev verifies again"
+else
+  fail "Could not restore sbox-dev after the mirror race test"
+fi
+
 # 3. Guest sshd -T hardening & pre-seeded remote IDE settings
 if LIMA_HOME="$TMP_LIMA" limactl shell --tty=false sbox-dev -- bash -euo pipefail -c '
-  sshd_t="$(sudo /usr/sbin/sshd -T)"
+  sshd_t="$(socat -t 10 -u UNIX-CONNECT:/run/sbox-status.sock STDOUT | sed -n "/^--- sshd$/,/^--- end$/p")"
   for directive in \
     "allowtcpforwarding local" \
     "allowstreamlocalforwarding no" \
@@ -395,6 +455,10 @@ if run_sbox --strict exec bash -euo pipefail -c '
     echo "Unexpected credential in --strict VM" >&2
     exit 1
   fi
+  # Strict mode is "open": sudo works without a Mac prompt, and staging needed no sudo.
+  socat -t 10 -u UNIX-CONNECT:/run/sbox-status.sock STDOUT | grep -qx "sudo_mode=open"
+  sudo -n true
+  [[ "$(stat -c %U /workspace-rw)" == "$(id -un)" ]]
   echo "strict-committed" >> README.md
   git add README.md
   git commit -q -m "agent local commit"

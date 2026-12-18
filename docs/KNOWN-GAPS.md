@@ -43,3 +43,12 @@ Fix ideas: document it in the threat model; a host-side scan (for example in `sb
 Found 18/12/2026 (REVIEW.md V1). `hostLoopback: false` blocks the host and the Lima gateway from the host side, but other LAN addresses are dropped only by the in-guest nftables table. The agent user has passwordless sudo and is in the `docker` group, so it can flush that table.
 
 Fix: branch 2 removes sudo and the `docker` group from the agent user and moves Docker to rootless mode; a host-side block is being assessed.
+
+## Host checks and the approval relay pass through the guest user's shell
+
+Found 18/12/2026 (sudo approval review, finding 9). Two host-side paths reach root-owned guest sockets by running a command over ssh as the guest user, so the guest user's login shell (and its rc files, `PATH` and anything else it controls) sits in the middle:
+
+- `verify_instance` reads `/run/sbox-status.sock` with `socat` through that shell. The socket and its report are root-owned, but once an agent has run in the VM it can make the shell return any text it likes, so a passing verify after agent use proves nothing about the nft guard, sshd settings, sudo mode or signer. It can be trusted only while no agent has yet run as the guest user in that VM.
+- The approval relay (`ssh ... socat - UNIX-CONNECT:/run/sbox/approval-host.sock`) also starts through that shell, so every line it delivers is hostile. sbox treats it that way: decisions are signed over the guest daemon's own pending request (an altered or invented request can never be approved), relay text is rendered inert, an id the guest has resolved is never admitted again, a re-announced id must keep its nonce and hash, and the menu bar arms Allow only for the exact record (id, nonce and hash) on screen. A hostile relay can still show fabricated prompts, hide real ones, or cut the relay so requests time out (deny). Approval availability cannot be guaranteed against the guest user.
+
+Fix ideas: reach these sockets through a dedicated guest account whose home, shell and `authorized_keys` are root-owned (with a forced command), so neither path runs anything the agent user controls.

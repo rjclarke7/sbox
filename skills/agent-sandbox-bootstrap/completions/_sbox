@@ -31,6 +31,9 @@ _sbox() {
     'mounts:List default workspace and mounted directories'
     'config:View or update sbox configuration'
     'ui:Manage the macOS Menu Bar app (SboxMenu.app)'
+    'approvals:List pending guest sudo requests, windows and recent decisions'
+    'approve:Approve a pending guest sudo request (real terminal only)'
+    'deny:Refuse a pending guest sudo request (real terminal only)'
     'forward:Forward guest ports to host 127.0.0.1 or manage broker forwards'
     'setup:Interactive one-shot setup (install + update + login + sbox-dev)'
     'update:Build/rebuild and seal base sandboxes'
@@ -119,6 +122,23 @@ _sbox() {
       _arguments \
         '--json[Output JSON]' \
         '(-h --help)'{-h,--help}'[Show help]'
+      ;;
+    approvals)
+      _arguments \
+        '--json[Output JSON]' \
+        '--watch[Keep watching for changes]' \
+        '(-h --help)'{-h,--help}'[Show help]'
+      ;;
+    approve)
+      _arguments \
+        '--window[Also allow the same session for 15 minutes]' \
+        '(-h --help)'{-h,--help}'[Show help]' \
+        '1:request id:'
+      ;;
+    deny)
+      _arguments \
+        '(-h --help)'{-h,--help}'[Show help]' \
+        '1:request id:'
       ;;
     agents)
       if (( CURRENT == cmd_idx + 1 )); then

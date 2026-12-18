@@ -136,6 +136,8 @@ skills/agent-sandbox-bootstrap/scripts/sbox export-script --out /tmp/sbox-bootst
 | `sbox mount [dir]` / `sbox unmount [dir]` | Add or remove a host folder from `sbox-dev`. If `sbox-dev` is running this restarts it, which **ends every session in it**: `--restart` does so without asking, `--no-restart` saves nothing and exits (code 25) so you can retry later. `sbox mounts` lists all |
 | `sbox config [opts]` | View or update `--default-workspace`, `--idle-timeout`, `--cpus`, `--memory`, `--disk`, or `--broker-port` (`--json` supported) |
 | `sbox ui [start\|stop\|rebuild\|status]` | Manage the native SwiftUI Menu Bar app (`SboxMenu.app`) |
+| `sbox approvals [--json] [--watch]` | List guest `sudo` requests waiting for your Mac, active 15 minute windows and the last 10 decisions (works without the broker by connecting to the VM itself) |
+| `sbox approve <id> [--window]` / `sbox deny <id>` | Approve (after retyping the id) or refuse a pending guest `sudo` request. Real terminal only, never from a script or the guest. `--window` also allows any root command from that session for 15 minutes |
 | `sbox claude` / `sbox agy` / `sbox codex` | Launch an agent inside `sbox-dev` *(requires CWD inside a mounted folder; trailing args pass verbatim)* |
 | `sbox` *(or `sbox shell`)* | Open an interactive shell inside `sbox-dev` *(at mirrored CWD, or `~/sbox-workspace` when outside mounted dirs)* |
 | `sbox --host <claude\|agy\|codex> ...` | One-shot unsandboxed run on your Mac without turning off global sandboxing |
@@ -211,6 +213,7 @@ Shows what will be removed and asks to confirm before deleting tracked `sbox` VM
 ## 🗂️ Repository Layout & Verification
 
 - `skills/agent-sandbox-bootstrap/`: Canonical cross-harness Agent Skill (`SKILL.md`, `scripts/sbox`, `scripts/shell-hook.sh`, `menubar/`, `completions/`, `assets/lima-dev.yaml`, and security references)
+- `skills/agent-sandbox-bootstrap/assets/guest/`: Guest programs kept out of `lima-dev.yaml` (Lima copies that file into every instance): the sudo approval plugin source (`sbox_approval.c`), `sbox-approvald.py`, `sbox-status.sh`, `sbox-sudo-failsafe.sh` and the host-home mirror helper `sbox-apply-mounts.py`. Only `sbox update` delivers them, as a read-only mount on the temporary base VM; first-boot provisioning checks each file against the sha256 passed in `SBOX_GUEST_SHA256` and bakes it into `/usr/local/share/sbox/guest`, and the mount is removed before the base is sealed. Clones inherit the baked copy, and per-boot provisioning reinstalls from it after re-checking its `SHA256SUMS` (on a mismatch sudo is denied and the boot fails). Exported bootstrap scripts carry the same files and deliver them the same way.
 - `Formula/sbox.rb`: Homebrew formula template (synced automatically to `rjclarke7/homebrew-tap` on tagged releases via `.github/workflows/release.yml`)
 - `.github/workflows/`: Apple Silicon Layer 0 CI (`ci.yml`) and automated GitHub Release + Homebrew tap sync (`release.yml`)
 - `plugin.json` & `.claude-plugin/`: Native plugin manifests for Antigravity and Claude Code
