@@ -206,3 +206,13 @@ Config to drive it: the existing `enabled_agents`, plus `preferred_terminal`, an
 4. KNOWN-GAPS items plus D3, D4, M2: make "am I sandboxed?" obvious everywhere.
 5. Docs pass: D1, D2, D7 first, then the rest.
 6. Menu bar: M1, M3, M7 (correctness and safety), then the agent-neutral redesign (M4 to M6).
+
+## 6. In-guest validation, 18/12/2026
+
+An agent inside `sbox-dev` ran a read-only validation (report: `~/sbox-workspace/sbox-sandbox-validation-2026-12-18.md`, outside the repo). It confirmed the host-side controls hold: `hostLoopback: false`, gvisor-tap-vsock networking, no agent forwarding, the single writable share, no host credentials in the guest, and private ranges dropped from the guest and from containers (including `--network host`). No escape was attempted. New findings:
+
+| ID | Finding | Severity | Plan |
+|---|---|---|---|
+| V1 | LAN egress (for example `192.168.1.0/24`) is blocked only by the in-guest nftables table. The agent user has passwordless sudo and is in the `docker` group, so it can flush the table. Not exercised live. | High | Branch 2: remove sudo and the `docker` group, rootless Docker. Also assess a host-side block (gvproxy or macOS `pf`) so LAN isolation does not rest on the guest. |
+| V2 | The writable share is a host directory, so a symlink planted from the guest (for example `-> /etc/passwd` or `-> ~/.aws/credentials`) is followed by any host process that reads it. The guest itself gains nothing (it resolves links in its own filesystem), but host tools and, above all, agents that run on the host (KNOWN-GAPS 1 and 2) can be pointed at host secrets. sbox's own host code does not walk the share: strict staging and patch export run in the guest, and `--out` already refuses symlinked paths. | Medium | Branch 3 docs: state it in the threat model. Consider a host-side check that lists symlinks in mounted folders that resolve outside them. |
+| V3 | The host was on macOS 27.2.1; the report cites a Virtualization out-of-bounds read fixed in 27.3 (CVE-2026-132355, not verified here). | Medium (host patching) | Update macOS. Branch 3 docs: tell users to keep macOS current; optionally have `sbox doctor` show the macOS version. |
