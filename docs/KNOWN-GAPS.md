@@ -31,3 +31,15 @@ The rc block checks `[ -f "$_asb_hook" ] && [ -O "$_asb_hook" ] && [ ! -L "$_asb
 `cmd_install` already writes `shell-hook.sh` before editing rc files (`scripts/sbox` lines 5840 then 5843), so install ordering is fine; the later 21:10 timestamp seen on the hook file came from the post-update resync at line 5038. Nothing tests that ordering, though.
 
 Fix ideas: in the rc block, print a one-line warning to stderr when the hook file is missing or fails the owner/symlink checks, rather than skipping silently; add a layer 0 test that pins install ordering and the warning.
+
+## Guest-controlled symlinks in mounted folders are followed on the host
+
+Found 18/12/2026 by in-guest validation (REVIEW.md V2). Every mount is a host directory shared over VirtioFS, so a symlink written from the guest is an ordinary host symlink. Any host process that opens it reads the link target on the Mac. The guest cannot use this to read host files itself, but it can plant bait for host-side readers: an agent run on the host in that folder (see gap 1 and gap 2), an editor or indexer, or a person running `cat`.
+
+Fix ideas: document it in the threat model; a host-side scan (for example in `sbox doctor`, or after a session ends) that lists links in mounts whose targets resolve outside every mount; keep host-run agents out of mounted folders (gap 2).
+
+## LAN isolation depends on a guest-side firewall that guest root can remove
+
+Found 18/12/2026 (REVIEW.md V1). `hostLoopback: false` blocks the host and the Lima gateway from the host side, but other LAN addresses are dropped only by the in-guest nftables table. The agent user has passwordless sudo and is in the `docker` group, so it can flush that table.
+
+Fix: branch 2 removes sudo and the `docker` group from the agent user and moves Docker to rootless mode; a host-side block is being assessed.

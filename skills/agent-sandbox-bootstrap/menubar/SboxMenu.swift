@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Darwin
 import Foundation
 import SwiftUI
@@ -132,6 +133,17 @@ struct CommandResult: Sendable {
     }
 }
 
+enum FolderLauncher: String, Sendable {
+    case claude
+    case claudeDesktop
+    case codex
+    case agy
+    case agyDesktop
+    case shell
+    case strict
+
+}
+
 enum TerminalAction: Sendable {
     case shell(directory: String?)
     case agent(name: String, directory: String?)
@@ -184,11 +196,6 @@ enum TerminalAction: Sendable {
             return nil
         }
     }
-}
-
-enum ActivePage: Sendable {
-    case main
-    case settings
 }
 
 // MARK: - Broker Supervisor
@@ -332,9 +339,54 @@ final class SboxAppDelegate: NSObject, NSApplicationDelegate {
     private var sigtermSource: DispatchSourceSignal?
     private var sigintSource: DispatchSourceSignal?
 
+    /// Set when termination must not prompt: a signal from launchd or `sbox ui stop`, or logout and shutdown.
+    private var skipQuitConfirmation = false
+    private var powerOffObserver: NSObjectProtocol?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         installSignalHandlers()
+        powerOffObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willPowerOffNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.skipQuitConfirmation = true
+            }
+        }
         BrokerSupervisor.shared.startIfNeeded()
+    }
+
+    /// The single quit confirmation, covering the pane's Quit row, ⌘Q, the app menu and AppleScript quit.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if skipQuitConfirmation || Self.isSystemQuitAppleEvent() {
+            return .terminateNow
+        }
+        guard let viewModel = SboxViewModel.current,
+              (viewModel.status?.totalActiveSessions ?? 0) > 0 else {
+            return .terminateNow
+        }
+        Task { @MainActor in
+            let confirmed = await viewModel.confirmQuitIfNeeded()
+            NSApp.reply(toApplicationShouldTerminate: confirmed)
+        }
+        return .terminateLater
+    }
+
+    /// True when the quit Apple event comes from logout, restart or shutdown.
+    private static func isSystemQuitAppleEvent() -> Bool {
+        guard let event = NSAppleEventManager.shared().currentAppleEvent,
+              event.eventClass == AEEventClass(kCoreEventClass),
+              event.eventID == AEEventID(kAEQuitApplication),
+              let reason = event.attributeDescriptor(forKeyword: AEKeyword(kAEQuitReason)) else {
+            return false
+        }
+        let systemReasons: Set<OSType> = [
+            OSType(kAELogOut), OSType(kAEReallyLogOut),
+            OSType(kAEShowRestartDialog), OSType(kAERestart),
+            OSType(kAEShowShutdownDialog), OSType(kAEShutDown),
+        ]
+        return systemReasons.contains(reason.enumCodeValue) || systemReasons.contains(reason.typeCodeValue)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -344,7 +396,8 @@ final class SboxAppDelegate: NSObject, NSApplicationDelegate {
     private func installSignalHandlers() {
         signal(SIGTERM, SIG_IGN)
         let termSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
-        termSrc.setEventHandler {
+        termSrc.setEventHandler { [weak self] in
+            self?.skipQuitConfirmation = true
             BrokerSupervisor.shared.stopAndWait(timeout: 2.0)
             NSApp.terminate(nil)
         }
@@ -353,7 +406,8 @@ final class SboxAppDelegate: NSObject, NSApplicationDelegate {
 
         signal(SIGINT, SIG_IGN)
         let intSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
-        intSrc.setEventHandler {
+        intSrc.setEventHandler { [weak self] in
+            self?.skipQuitConfirmation = true
             BrokerSupervisor.shared.stopAndWait(timeout: 2.0)
             NSApp.terminate(nil)
         }
@@ -362,6 +416,8 @@ final class SboxAppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+// The snapshot harness (menubar/snapshot) compiles this file with -D SBOX_SNAPSHOT and supplies its own entry point.
+#if !SBOX_SNAPSHOT
 @main
 struct SboxMenuApp: App {
     @NSApplicationDelegateAdaptor(SboxAppDelegate.self) private var appDelegate
@@ -408,12 +464,16 @@ struct SboxMenuApp: App {
         return canvas
     }
 }
+#endif
 
 // MARK: - ViewModel
 
 @MainActor
 final class SboxViewModel: ObservableObject {
     nonisolated static let canonicalAgentOrder = ["claude", "codex", "agy"]
+
+    /// The app's single view model, so the app delegate can check sessions before quitting.
+    static weak var current: SboxViewModel?
 
     @Published var status: SboxStatus?
     @Published var isBusy: Bool = false
@@ -423,7 +483,11 @@ final class SboxViewModel: ObservableObject {
     @Published var cliRemoved: Bool = false
     @Published var toastMessage: String?
     @Published var portInput: String = ""
-    @Published var activePage: ActivePage = .main
+    @Published private(set) var recentFolders: [String] = []
+    /// The folder every launch module acts on, as last chosen in the pane. Use `currentFolder` to read it.
+    @Published private(set) var storedCurrentFolder: String?
+    /// The launcher used most recently; its module is drawn with the accent colour.
+    @Published private(set) var lastLauncher: FolderLauncher?
 
     // Draft Settings State (uses @Published instead of SwiftUI State for CommandLineTools compatibility)
     @Published var draftAgents: Set<String> = ["claude", "codex", "agy"]
@@ -434,6 +498,11 @@ final class SboxViewModel: ObservableObject {
     @Published private(set) var consecutiveStatusFailures: Int = 0
     @Published private(set) var lastStatusSuccess: Date?
 
+    /// The folder row the arrow keys have moved to (shown only while the folder list has keyboard focus).
+    @Published var folderKeyboardHighlight: String?
+    /// Snapshot harness only: draws the keyboard highlight without real keyboard focus.
+    private(set) var forcesFolderKeyboardHighlight = false
+
     private var pollingTask: Task<Void, Never>?
     private var backgroundRefreshTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
@@ -441,8 +510,8 @@ final class SboxViewModel: ObservableObject {
     private var firstBrokenSeenAt: Date?
     private var hasEditedAgents: Bool = false
     private var hasEditedResources: Bool = false
-    private var isPresentingModal: Bool = false
-    private var resetPageOnNextOpen: Bool = false
+    private var isPaneKey: Bool = false
+    private var isSettingsOpen: Bool = false
 
     var enabled: Bool {
         status?.enabled ?? false
@@ -479,17 +548,26 @@ final class SboxViewModel: ObservableObject {
         return formatter.string(from: lastStatusSuccess)
     }
 
-    var orderedEnabledAgents: [String] {
-        let enabledSet = Set(status?.enabledAgents ?? [])
-        return Self.canonicalAgentOrder.filter { enabledSet.contains($0) }
+    nonisolated static func agentDisplayName(_ agent: String) -> String {
+        switch agent {
+        case "agy":
+            return "Antigravity CLI"
+        case "claude":
+            return "Claude Code"
+        case "codex":
+            return "Codex CLI"
+        default:
+            return agent
+        }
     }
 
-    nonisolated static func agentDisplayName(_ agent: String) -> String {
+    /// The name of an agent's desktop app, as it appears in /Applications.
+    nonisolated static func desktopAppName(_ agent: String) -> String {
         switch agent {
         case "agy":
             return "Antigravity"
         case "claude":
-            return "Claude Code"
+            return "Claude"
         case "codex":
             return "Codex"
         default:
@@ -499,13 +577,67 @@ final class SboxViewModel: ObservableObject {
 
     nonisolated static let antigravityAppPath = "/Applications/Antigravity.app"
 
-    var antigravityDesktopAvailable: Bool {
-        (status?.enabledAgents.contains("agy") ?? false)
-            && FileManager.default.fileExists(atPath: Self.antigravityAppPath)
+    @Published private(set) var antigravityDesktopInstalled: Bool = false
+
+    nonisolated static let claudeDesktopAppPath = "/Applications/Claude.app"
+    nonisolated static let claudeDesktopMinimumVersion = [2, 110, 0]
+    nonisolated static let recentFoldersDefaultsKey = "recentFolders"
+    nonisolated static let currentFolderDefaultsKey = "currentFolder"
+    nonisolated static let lastLauncherDefaultsKey = "lastLauncher"
+    nonisolated static let recentFoldersStoredLimit = 10
+
+    @Published private(set) var claudeDesktopInstalled: Bool = false
+    /// True only when the installed version parses and is lower than the minimum.
+    @Published private(set) var claudeDesktopNeedsUpdate: Bool = false
+
+    /// Re-reads which desktop apps are installed and Claude Desktop's version. Called when the
+    /// pane or Settings opens, not on every render.
+    func refreshDesktopAppInfo() {
+        let fm = FileManager.default
+        let antigravity = fm.fileExists(atPath: Self.antigravityAppPath)
+        let claude = fm.fileExists(atPath: Self.claudeDesktopAppPath)
+        let needsUpdate = claude && Self.claudeDesktopVersionIsTooOld()
+        if antigravity != antigravityDesktopInstalled { antigravityDesktopInstalled = antigravity }
+        if claude != claudeDesktopInstalled { claudeDesktopInstalled = claude }
+        if needsUpdate != claudeDesktopNeedsUpdate { claudeDesktopNeedsUpdate = needsUpdate }
     }
 
-    var formattedEnabledAgents: String {
-        Self.formatAgentList(status?.enabledAgents ?? [])
+    /// The VM name to show in the UI.
+    var vmName: String {
+        guard let name = status?.vmName, !name.isEmpty else { return "sbox-dev" }
+        return name
+    }
+
+    /// True when launch modules and the folder picker can act: status is known and the CLI is still installed.
+    var canControlSandbox: Bool {
+        status != nil && !cliRemoved
+    }
+
+    func isAgentEnabled(_ agent: String) -> Bool {
+        status?.enabledAgents.contains(agent) ?? false
+    }
+
+    nonisolated private static func claudeDesktopVersionIsTooOld() -> Bool {
+        let plist = "\(Self.claudeDesktopAppPath)/Contents/Info.plist"
+        guard let info = NSDictionary(contentsOfFile: plist),
+              let version = info["CFBundleShortVersionString"] as? String,
+              let parts = Self.parseVersion(version) else { return false }
+        return Self.compareVersions(parts, Self.claudeDesktopMinimumVersion) < 0
+    }
+
+    nonisolated static func parseVersion(_ version: String) -> [Int]? {
+        let parts = version.split(separator: ".", omittingEmptySubsequences: false).map { Int($0) }
+        guard !parts.isEmpty, parts.allSatisfy({ $0 != nil }) else { return nil }
+        return parts.compactMap { $0 }
+    }
+
+    nonisolated static func compareVersions(_ lhs: [Int], _ rhs: [Int]) -> Int {
+        for i in 0..<max(lhs.count, rhs.count) {
+            let l = i < lhs.count ? lhs[i] : 0
+            let r = i < rhs.count ? rhs[i] : 0
+            if l != r { return l < r ? -1 : 1 }
+        }
+        return 0
     }
 
     var orderedDraftAgents: [String] {
@@ -515,11 +647,6 @@ final class SboxViewModel: ObservableObject {
     var hasAgentChanges: Bool {
         let current = Set(status?.enabledAgents ?? Self.canonicalAgentOrder)
         return draftAgents != current
-    }
-
-    var hasNewlyAddedAgents: Bool {
-        let current = Set(status?.enabledAgents ?? Self.canonicalAgentOrder)
-        return !draftAgents.subtracting(current).isEmpty
     }
 
     var maxHostCpus: Int {
@@ -545,6 +672,11 @@ final class SboxViewModel: ObservableObject {
     }
 
     init() {
+        recentFolders = Self.loadRecentFolders()
+        storedCurrentFolder = UserDefaults.standard.string(forKey: Self.currentFolderDefaultsKey)
+        Self.current = self
+        refreshDesktopAppInfo()
+        lastLauncher = UserDefaults.standard.string(forKey: Self.lastLauncherDefaultsKey).flatMap(FolderLauncher.init(rawValue:))
         BrokerSupervisor.shared.startIfNeeded()
         Task { [weak self] in
             await self?.refresh(silent: true)
@@ -552,30 +684,39 @@ final class SboxViewModel: ObservableObject {
         startBackgroundRefresh()
     }
 
-    // MARK: Formatting & Bounds Helpers
-
-    nonisolated static func formatAgentList(_ agents: [String]) -> String {
-        let knownSet = Set(agents)
-        var ordered = canonicalAgentOrder.filter { knownSet.contains($0) }
-        for agent in agents where !canonicalAgentOrder.contains(agent) && !ordered.contains(agent) {
-            ordered.append(agent)
-        }
-
-        let displayNames = ordered.map { agent -> String in
-            agent == "claude" ? "Claude" : agentDisplayName(agent)
-        }
-
-        switch displayNames.count {
-        case 0:
-            return ""
-        case 1:
-            return displayNames[0]
-        case 2:
-            return "\(displayNames[0]) & \(displayNames[1])"
-        default:
-            return displayNames.dropLast().joined(separator: ", ") + " & " + displayNames[displayNames.count - 1]
+    #if SBOX_SNAPSHOT
+    /// Snapshot harness only (never in the app build): a view model built from fixture state.
+    /// It does not start the broker, poll, read UserDefaults or run the sbox CLI.
+    init(
+        snapshotStatus: SboxStatus?,
+        statusFailures: Int = 0,
+        lastStatusSuccess: Date? = nil,
+        recentFolders: [String] = [],
+        currentFolder: String? = nil,
+        lastLauncher: FolderLauncher? = nil,
+        claudeDesktopInstalled: Bool = false,
+        claudeDesktopNeedsUpdate: Bool = false,
+        antigravityDesktopInstalled: Bool = false,
+        folderKeyboardHighlight: String? = nil
+    ) {
+        status = snapshotStatus
+        self.folderKeyboardHighlight = folderKeyboardHighlight
+        forcesFolderKeyboardHighlight = folderKeyboardHighlight != nil
+        consecutiveStatusFailures = statusFailures
+        self.lastStatusSuccess = lastStatusSuccess
+        self.recentFolders = recentFolders
+        storedCurrentFolder = currentFolder
+        self.lastLauncher = lastLauncher
+        self.claudeDesktopInstalled = claudeDesktopInstalled
+        self.claudeDesktopNeedsUpdate = claudeDesktopNeedsUpdate
+        self.antigravityDesktopInstalled = antigravityDesktopInstalled
+        if let snapshotStatus {
+            syncDrafts(from: snapshotStatus)
         }
     }
+    #endif
+
+    // MARK: Formatting & Bounds Helpers
 
     private func clampedCpu(_ value: Int) -> Int {
         min(maxHostCpus, max(1, value))
@@ -610,40 +751,50 @@ final class SboxViewModel: ObservableObject {
         }
     }
 
-    // MARK: Navigation & Window Lifecycle
+    // MARK: Settings Window & Polling Lifecycle
 
     func openSettings() {
-        if let status {
-            syncDrafts(from: status)
-        }
-        activePage = .settings
+        SettingsWindowController.shared.show(viewModel: self)
     }
 
-    func backToMain(resetAgents: Bool = false) {
-        if resetAgents {
-            hasEditedAgents = false
+    /// Called by the Settings window just before it is shown.
+    func settingsWillOpen() {
+        if !isSettingsOpen, let status {
+            syncDrafts(from: status)
         }
+        isSettingsOpen = true
+        refreshDesktopAppInfo()
+        updatePolling()
+    }
+
+    /// Called when the Settings window closes: unapplied agent and resource edits are discarded.
+    func settingsDidClose() {
+        isSettingsOpen = false
+        hasEditedAgents = false
         hasEditedResources = false
         if let status {
             syncDrafts(from: status)
         }
-        activePage = .main
+        updatePolling()
     }
 
     func handleWindowBecomeKey() {
-        if resetPageOnNextOpen {
-            resetPageOnNextOpen = false
-            backToMain(resetAgents: true)
-        }
-        startPolling()
+        isPaneKey = true
+        refreshDesktopAppInfo()
+        updatePolling()
     }
 
     func handleWindowResignKey() {
-        stopPolling()
-        if isPresentingModal {
-            resetPageOnNextOpen = true
+        isPaneKey = false
+        updatePolling()
+    }
+
+    /// Polls quickly while the pane or the Settings window is open; otherwise the slow background refresh runs.
+    private func updatePolling() {
+        if isPaneKey || isSettingsOpen {
+            startPolling()
         } else {
-            backToMain(resetAgents: true)
+            stopPolling()
         }
     }
 
@@ -960,13 +1111,14 @@ final class SboxViewModel: ObservableObject {
         }
     }
 
+    @discardableResult
     private func runSimpleAction(
         _ arguments: [String],
         label: String,
         transition: String? = nil,
         successToast: String,
         failureFallback: String
-    ) async {
+    ) async -> Bool {
         errorMessage = nil
         if let transition {
             transitionLabel = transition
@@ -976,13 +1128,15 @@ final class SboxViewModel: ObservableObject {
                 transitionLabel = nil
             }
         }
-        guard let res = await invokeSbox(arguments, label: label) else { return }
-        if res.exitCode == 0 {
+        guard let res = await invokeSbox(arguments, label: label) else { return false }
+        let succeeded = res.exitCode == 0
+        if succeeded {
             showToast(successToast)
         } else {
             errorMessage = extractErrorMessage(from: res, fallback: failureFallback)
         }
         await refresh(silent: true, waitIfInFlight: true)
+        return succeeded
     }
 
     // MARK: Global Toggle & Lifecycle
@@ -1003,7 +1157,7 @@ final class SboxViewModel: ObservableObject {
         if sessions > 0 {
             let confirmed = await confirmFloatingAlert(
                 title: "Turn off sbox?",
-                message: "\(sessions) active session(s) connected. Turning sbox OFF will stop sbox-dev and disconnect them.",
+                message: "\(Self.sessionPhrase(sessions)) connected. Turning off sbox stops sbox-dev and ends terminal sessions in the VM.",
                 confirmTitle: "Turn Off",
                 destructive: true
             )
@@ -1047,14 +1201,112 @@ final class SboxViewModel: ObservableObject {
             prompt: "Mount",
             message: "Choose a folder to mount into sbox-dev"
         ) else { return }
-        await performMountChange(subcommand: "mount", path: folderURL.path, verb: "mount")
+        guard let path = Self.normalisedAbsolutePath(folderURL.path) else {
+            errorMessage = "Invalid folder path."
+            return
+        }
+        if isMounted(path) {
+            showToast("Already mounted: \(URL(fileURLWithPath: path).lastPathComponent)")
+            return
+        }
+        await mountWithSingleConfirmation(path)
+    }
+
+    /// Plural-aware "N active terminal session(s)".
+    private static func sessionPhrase(_ count: Int) -> String {
+        count == 1 ? "1 active terminal session" : "\(count) active terminal sessions"
+    }
+
+    /// Mounts a folder after exactly one confirmation that covers both the access it grants and,
+    /// when sbox-dev is running, the restart. A fresh status read supplies the live session count;
+    /// if that read fails, the cached state is used and the count is treated as unknown.
+    @discardableResult
+    private func mountWithSingleConfirmation(_ path: String) async -> Bool {
+        errorMessage = nil
+        let folderName = URL(fileURLWithPath: path).lastPathComponent
+
+        let before = lastStatusSuccess
+        await refresh(silent: true, waitIfInFlight: true)
+        let isFresh = lastStatusSuccess != nil && lastStatusSuccess != before
+        if isFresh, isMounted(path) {
+            showToast("Already mounted: \(folderName)")
+            return true
+        }
+        let isRunning = status?.vmStatus == "Running"
+        let sessions: Int? = isFresh ? (status?.totalActiveSessions ?? 0) : nil
+        // A stale status cannot rule out a running VM, so warn about the restart anyway.
+        let warnsRestart = isRunning || !isFresh
+
+        var message = "This gives agents in \(vmName) read and write access to the folder."
+        if warnsRestart {
+            let lead = isRunning
+                ? "This restarts \(vmName) (about 10 seconds)"
+                : "If \(vmName) is running, this restarts it (about 10 seconds)"
+            switch sessions {
+            case .some(let count) where count > 0:
+                message += " \(lead) and ends \(Self.sessionPhrase(count))."
+            case .some:
+                message += " \(lead). No terminal sessions are connected."
+            case .none:
+                message += " \(lead) and ends any terminal sessions in the VM."
+            }
+        }
+        let confirmed = await confirmFloatingAlert(
+            title: "Mount \(Self.displayPath(path)) in \(vmName)?",
+            message: message,
+            confirmTitle: warnsRestart ? "Mount and Restart" : "Mount",
+            destructive: warnsRestart && (sessions ?? 1) > 0
+        )
+        guard confirmed else { return false }
+
+        // Only a VM known to be running gets --restart up front: --restart would also start a stopped VM.
+        let restartUpFront = isFresh && isRunning
+        if warnsRestart { transitionLabel = "Restarting sandbox…" }
+        defer { transitionLabel = nil }
+        guard var res = await invokeSbox(
+            ["mount", "--", path, restartUpFront ? "--restart" : "--no-restart", "--json"],
+            label: restartUpFront ? "Restarting sbox-dev…" : "Mounting folder…"
+        ) else { return false }
+
+        if res.exitCode == 25 {
+            // sbox-dev turned out to be running. The restart was already covered by the dialog,
+            // unless the fresh status said it was stopped (a start in between), so ask only then.
+            if !warnsRestart {
+                let prompt = try? JSONDecoder().decode(RestartPromptResponse.self, from: res.stdout)
+                let count = prompt?.activeSessions ?? 1
+                let again = await confirmFloatingAlert(
+                    title: "\(vmName) has just started",
+                    message: "Mounting \(folderName) now restarts \(vmName). Restarting takes about 10 seconds and ends \(count > 0 ? Self.sessionPhrase(count) : "terminal sessions in the VM").",
+                    confirmTitle: "Mount and Restart",
+                    destructive: count > 0
+                )
+                guard again else { return false }
+            }
+            transitionLabel = "Restarting sandbox…"
+            guard let retry = await invokeSbox(
+                ["mount", "--", path, "--restart", "--json"],
+                label: "Restarting sbox-dev…"
+            ) else { return false }
+            res = retry
+        }
+
+        if res.exitCode == 0 {
+            let parsed = try? JSONDecoder().decode(MountActionResponse.self, from: res.stdout)
+            showToast(parsed?.status == "already_mounted" ? "Already mounted: \(folderName)" : "Mounted \(folderName)")
+            await refresh(silent: true, waitIfInFlight: true)
+            return true
+        }
+        errorMessage = extractErrorMessage(from: res, fallback: "Failed to mount \(folderName).")
+        await refresh(silent: true, waitIfInFlight: true)
+        return false
     }
 
     func unmountFolderFlow(_ path: String) async {
         await performMountChange(subcommand: "unmount", path: path, verb: "unmount")
     }
 
-    private func performMountChange(subcommand: String, path: String, verb: String) async {
+    @discardableResult
+    private func performMountChange(subcommand: String, path: String, verb: String) async -> Bool {
         errorMessage = nil
         let folderName = URL(fileURLWithPath: path).lastPathComponent
         let capVerb = verb.prefix(1).uppercased() + verb.dropFirst()
@@ -1067,7 +1319,7 @@ final class SboxViewModel: ObservableObject {
         )
         guard let res else {
             transitionLabel = nil
-            return
+            return false
         }
 
         if res.exitCode == 0 {
@@ -1079,7 +1331,7 @@ final class SboxViewModel: ObservableObject {
             }
             await refresh(silent: true, waitIfInFlight: true)
             transitionLabel = nil
-            return
+            return true
         }
 
         transitionLabel = nil
@@ -1089,22 +1341,25 @@ final class SboxViewModel: ObservableObject {
             let sessions = prompt?.activeSessions ?? (status?.totalActiveSessions ?? 1)
             let confirmed = await confirmFloatingAlert(
                 title: "Restart sbox-dev to \(verb) folder?",
-                message: "\(sessions) active session(s) connected to sbox-dev. Restarting (~8s) will briefly disconnect them.",
-                confirmTitle: "Restart & \(capVerb)"
+                message: sessions > 0
+                    ? "\(Self.sessionPhrase(sessions)) connected to sbox-dev. Restarting takes about 10 seconds and ends terminal sessions in the VM."
+                    : "sbox-dev is running and must restart to \(verb) the folder. Restarting takes about 10 seconds and ends terminal sessions in the VM.",
+                confirmTitle: "\(capVerb) and Restart",
+                destructive: true
             )
-            guard confirmed else { return }
+            guard confirmed else { return false }
 
-            await runSimpleAction(
+            return await runSimpleAction(
                 [subcommand, "--", path, "--restart", "--json"],
                 label: "Restarting sbox-dev…",
                 transition: "Restarting sandbox…",
                 successToast: "\(pastVerb) \(folderName)",
                 failureFallback: "Failed to \(verb) \(folderName)."
             )
-            return
         }
 
         errorMessage = extractErrorMessage(from: res, fallback: "Failed to \(verb) \(folderName).")
+        return false
     }
 
     // MARK: Settings & Configuration
@@ -1117,6 +1372,11 @@ final class SboxViewModel: ObservableObject {
         }
         hasEditedAgents = false
         openInTerminal(.setAgents(agents))
+    }
+
+    func revertAgentChanges() {
+        hasEditedAgents = false
+        draftAgents = Set(status?.enabledAgents ?? Self.canonicalAgentOrder)
     }
 
     func setIdleTimeout(_ minutes: Int) async {
@@ -1134,12 +1394,22 @@ final class SboxViewModel: ObservableObject {
             prompt: "Choose",
             message: "Choose a default workspace folder for sbox-dev"
         ) else { return }
+        await setDefaultWorkspace(folderURL.path)
+    }
 
+    /// Makes an already mounted folder the default workspace, with the same restart handling.
+    func useAsDefaultWorkspace(_ path: String) async {
+        errorMessage = nil
+        await setDefaultWorkspace(path)
+    }
+
+    private func setDefaultWorkspace(_ path: String) async {
+        let name = URL(fileURLWithPath: path).lastPathComponent
         await performConfigUpdate(
-            baseArguments: ["config", "--default-workspace", folderURL.path],
+            baseArguments: ["config", "--default-workspace", path],
             label: "Updating default folder…",
             restartTitle: "Restart sbox-dev to change default folder?",
-            successToast: "Updated default folder to \(folderURL.lastPathComponent)",
+            successToast: "Updated default folder to \(name)",
             failureFallback: "Failed to update default workspace."
         )
     }
@@ -1166,6 +1436,14 @@ final class SboxViewModel: ObservableObject {
         }
     }
 
+    /// Discards unapplied CPU, memory and disk edits.
+    func revertResourceChanges() {
+        hasEditedResources = false
+        if let status {
+            syncDrafts(from: status)
+        }
+    }
+
     @discardableResult
     private func performConfigUpdate(
         baseArguments: [String],
@@ -1189,12 +1467,12 @@ final class SboxViewModel: ObservableObject {
             let prompt = try? JSONDecoder().decode(RestartPromptResponse.self, from: res.stdout)
             let sessions = prompt?.activeSessions ?? (status?.totalActiveSessions ?? 1)
             let sessionLine = sessions > 0
-                ? "\(sessions) active session(s) connected to sbox-dev. Restarting (~8s) will briefly disconnect them."
-                : "sbox-dev is currently running and must restart (~8s) to apply these changes."
+                ? "\(Self.sessionPhrase(sessions)) connected to sbox-dev. Restarting takes about 10 seconds and ends terminal sessions in the VM."
+                : "sbox-dev is running and must restart to apply these changes. Restarting takes about 10 seconds and ends terminal sessions in the VM."
             let confirmed = await confirmFloatingAlert(
                 title: restartTitle,
                 message: sessionLine,
-                confirmTitle: "Restart & Apply"
+                confirmTitle: "Apply and Restart"
             )
             guard confirmed else { return false }
 
@@ -1218,11 +1496,13 @@ final class SboxViewModel: ObservableObject {
         return false
     }
 
-    func newStrictSandboxFlow() async {
+    /// Strict sandboxes copy a host folder into their own VM; the folder is never mounted into sbox-dev.
+    func newStrictSandboxFlow(startingIn folder: String? = nil) async {
         errorMessage = nil
         guard let folderURL = await chooseFolderPanel(
             prompt: "Create",
-            message: "Choose a repository folder for a read-only Strict Sandbox"
+            message: "Choose a repository folder for a read-only Strict Sandbox",
+            startingIn: folder
         ) else { return }
         openInTerminal(.strictCreate(folderPath: folderURL.path))
     }
@@ -1255,14 +1535,9 @@ final class SboxViewModel: ObservableObject {
         }
     }
 
+    /// Opens `sbox uninstall` in Terminal. The CLI lists exactly what it removes (including any exported
+    /// patches) and asks [y/N] itself, so there is no second confirmation here.
     func uninstallSboxFlow() async {
-        let confirmed = await confirmFloatingAlert(
-            title: "Uninstall sbox?",
-            message: "This stops and deletes sbox VMs, removes the SSH broker and shell hooks, and uninstalls sbox. Your host workspace folders are not touched.",
-            confirmTitle: "Uninstall",
-            destructive: true
-        )
-        guard confirmed else { return }
         openInTerminal(.uninstall)
     }
 
@@ -1335,7 +1610,229 @@ final class SboxViewModel: ObservableObject {
         NSWorkspace.shared.open(url)
     }
 
-    // MARK: Quick Actions & Strict VMs
+    // MARK: Folder Launchers
+
+    /// Returns a standardised absolute path, or nil if the input is not absolute.
+    nonisolated static func normalisedAbsolutePath(_ path: String) -> String? {
+        guard path.hasPrefix("/") else { return nil }
+        return URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
+    }
+
+    nonisolated static func displayPath(_ path: String) -> String {
+        let home = NSHomeDirectory()
+        if path == home { return "~" }
+        if path.hasPrefix(home + "/") { return "~" + path.dropFirst(home.count) }
+        return path
+    }
+
+    nonisolated static func loadRecentFolders() -> [String] {
+        let stored = UserDefaults.standard.stringArray(forKey: recentFoldersDefaultsKey) ?? []
+        return stored.filter { path in
+            var isDir: ObjCBool = false
+            return path.hasPrefix("/")
+                && FileManager.default.fileExists(atPath: path, isDirectory: &isDir)
+                && isDir.boolValue
+        }
+    }
+
+    func isMounted(_ path: String) -> Bool {
+        guard let folder = Self.normalisedAbsolutePath(path) else { return false }
+        for mount in status?.mounts ?? [] {
+            guard let root = Self.normalisedAbsolutePath(mount) else { continue }
+            if folder == root { return true }
+            let prefix = root.hasSuffix("/") ? root : root + "/"
+            if folder.hasPrefix(prefix) { return true }
+        }
+        return false
+    }
+
+    /// Mounted folders for the pane's folder list: the default workspace first, then the other mounts.
+    var mountedFoldersForMenu: [(path: String, isDefault: Bool)] {
+        guard let status else { return [] }
+        let defaultPath = status.defaultWorkspace
+        var entries: [(path: String, isDefault: Bool)] = []
+        var seen = Set<String>()
+        let ordered = [defaultPath] + status.mounts.filter { $0 != defaultPath }
+        for path in ordered where status.mounts.contains(path) && seen.insert(path).inserted {
+            entries.append((path, path == defaultPath))
+        }
+        return entries
+    }
+
+    nonisolated static func isExistingDirectory(_ path: String) -> Bool {
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
+    }
+
+    /// The folder the launch modules act on. Falls back to the default workspace when the chosen
+    /// folder no longer exists or is no longer mounted.
+    var currentFolder: String? {
+        if let stored = storedCurrentFolder,
+           Self.isExistingDirectory(stored),
+           status == nil || isMounted(stored) {
+            return stored
+        }
+        if let workspace = status?.defaultWorkspace, !workspace.isEmpty {
+            return workspace
+        }
+        return storedCurrentFolder
+    }
+
+    /// The current folder's name, shortened in the middle so the Folder pop-up keeps a sensible width.
+    var currentFolderName: String {
+        guard let folder = currentFolder, !folder.isEmpty else { return "None" }
+        let name = URL(fileURLWithPath: folder).lastPathComponent
+        guard name.count > 28 else { return name }
+        return "\(name.prefix(13))…\(name.suffix(13))"
+    }
+
+    func isCurrentFolder(_ path: String) -> Bool {
+        guard let current = currentFolder else { return false }
+        return Self.normalisedAbsolutePath(current) == Self.normalisedAbsolutePath(path)
+    }
+
+    private func recordRecentFolder(_ path: String) {
+        var recents = Self.loadRecentFolders().filter { $0 != path }
+        recents.insert(path, at: 0)
+        recents = Array(recents.prefix(Self.recentFoldersStoredLimit))
+        recentFolders = recents
+        UserDefaults.standard.set(recents, forKey: Self.recentFoldersDefaultsKey)
+    }
+
+    private func setCurrentFolder(_ path: String) {
+        storedCurrentFolder = path
+        UserDefaults.standard.set(path, forKey: Self.currentFolderDefaultsKey)
+        recordRecentFolder(path)
+    }
+
+    private func recordLauncher(_ launcher: FolderLauncher) {
+        lastLauncher = launcher
+        UserDefaults.standard.set(launcher.rawValue, forKey: Self.lastLauncherDefaultsKey)
+    }
+
+    /// Makes a folder the pane's current folder. A nil folder shows the folder chooser first.
+    /// An unmounted folder is mounted after confirmation, and only becomes current if the mount succeeds.
+    func selectFolderFlow(_ folder: String?) async {
+        errorMessage = nil
+        guard status != nil else {
+            errorMessage = "sbox status is unavailable. Try again in a moment."
+            return
+        }
+        var chosen = folder
+        if chosen == nil {
+            guard let url = await chooseFolderPanel(
+                prompt: "Choose",
+                message: "Choose a folder for agents and shells to open in"
+            ) else { return }
+            chosen = url.path
+        }
+        guard let chosen, let path = Self.normalisedAbsolutePath(chosen) else {
+            errorMessage = "Invalid folder path."
+            return
+        }
+        guard Self.isExistingDirectory(path) else {
+            errorMessage = "Folder not found: \(Self.displayPath(path))"
+            return
+        }
+
+        if !isMounted(path) {
+            guard await mountWithSingleConfirmation(path) else { return }
+        }
+
+        setCurrentFolder(path)
+    }
+
+    /// Opens a launcher. Folder launchers use the current folder, which was mounted when it was chosen,
+    /// so launching never prompts to mount.
+    func launch(_ launcher: FolderLauncher) {
+        errorMessage = nil
+        guard status != nil else {
+            errorMessage = "sbox status is unavailable. Try again in a moment."
+            return
+        }
+        switch launcher {
+        case .agyDesktop:
+            recordLauncher(launcher)
+            openAntigravity()
+        case .strict:
+            recordLauncher(launcher)
+            Task { await newStrictSandboxFlow(startingIn: currentFolder) }
+        case .claude:
+            guard let path = mountedLaunchFolder() else { return }
+            record(launcher, folder: path)
+            openInTerminal(.agent(name: "claude", directory: path))
+        case .codex:
+            guard let path = mountedLaunchFolder() else { return }
+            record(launcher, folder: path)
+            openInTerminal(.agent(name: "codex", directory: path))
+        case .agy:
+            guard let path = mountedLaunchFolder() else { return }
+            record(launcher, folder: path)
+            openInTerminal(.agent(name: "agy", directory: path))
+        case .shell:
+            guard let path = mountedLaunchFolder() else { return }
+            record(launcher, folder: path)
+            openInTerminal(.shell(directory: path))
+        case .claudeDesktop:
+            if claudeDesktopNeedsUpdate {
+                errorMessage = "Needs the Claude app, version 2.110 or later."
+                return
+            }
+            guard let path = mountedLaunchFolder() else { return }
+            record(launcher, folder: path)
+            openClaudeDesktop(folder: path)
+        }
+    }
+
+    /// The current folder if it exists and is mounted in the VM; otherwise sets an error and returns nil.
+    private func mountedLaunchFolder() -> String? {
+        guard let folder = currentFolder, let path = Self.normalisedAbsolutePath(folder) else {
+            errorMessage = "Choose a folder first."
+            return nil
+        }
+        guard Self.isExistingDirectory(path) else {
+            errorMessage = "Folder not found: \(Self.displayPath(path))"
+            return nil
+        }
+        guard isMounted(path) else {
+            errorMessage = "\(Self.displayPath(path)) is not mounted in \(vmName). Choose it from the Folder menu to mount it."
+            return nil
+        }
+        return path
+    }
+
+    private func record(_ launcher: FolderLauncher, folder: String) {
+        recordRecentFolder(folder)
+        recordLauncher(launcher)
+    }
+
+    func openClaudeDesktop(folder: String) {
+        guard Self.normalisedAbsolutePath(folder) != nil else {
+            errorMessage = "Invalid folder path."
+            return
+        }
+        guard FileManager.default.fileExists(atPath: Self.claudeDesktopAppPath) else {
+            errorMessage = "Claude.app not found in /Applications."
+            return
+        }
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~/")
+        let encodedFolder = folder.addingPercentEncoding(withAllowedCharacters: allowed) ?? folder
+        var components = URLComponents()
+        components.scheme = "claude"
+        components.host = "code"
+        components.path = "/new"
+        components.percentEncodedQueryItems = [
+            URLQueryItem(name: "ssh_host", value: "sbox"),
+            URLQueryItem(name: "ssh_folder", value: encodedFolder),
+        ]
+        guard let url = components.url else {
+            errorMessage = "Failed to build the Claude Desktop link."
+            return
+        }
+        showToast("Opening Claude (SSH: sbox)…")
+        NSWorkspace.shared.open(url)
+    }
 
     func openAntigravity() {
         let appPath = Self.antigravityAppPath
@@ -1356,18 +1853,21 @@ final class SboxViewModel: ObservableObject {
         }
     }
 
-    func quitFlow() async {
-        let sessions = status?.totalActiveSessions ?? 0
-        if sessions > 0 {
-            let confirmed = await confirmFloatingAlert(
-                title: "Quit sbox?",
-                message: "\(sessions) active session(s) are connected. Quitting stops the SSH broker (host sbox) and disconnects them.",
-                confirmTitle: "Quit",
-                destructive: true
-            )
-            guard confirmed else { return }
-        }
+    /// Quits through NSApp.terminate, so applicationShouldTerminate asks about sessions exactly once.
+    func quit() {
         NSApp.terminate(nil)
+    }
+
+    /// Asks before quitting while sessions are connected. Uses the latest polled count.
+    func confirmQuitIfNeeded() async -> Bool {
+        let sessions = status?.totalActiveSessions ?? 0
+        guard sessions > 0 else { return true }
+        return await confirmFloatingAlert(
+            title: "Quit sbox?",
+            message: "\(Self.sessionPhrase(sessions)) connected. Quitting stops the SSH broker (host sbox) and disconnects them.",
+            confirmTitle: "Quit",
+            destructive: true
+        )
     }
 
     func revealInFinder(_ path: String) {
@@ -1445,7 +1945,7 @@ final class SboxViewModel: ObservableObject {
         \(cdLine)\(quotedCmd)
         _rc=$?
         if [ "$_rc" -ne 0 ]; then
-          printf '\\n[sbox exited with code %s — press Enter to close] ' "$_rc"
+          printf '\\n[sbox exited with code %s. Press Enter to close.] ' "$_rc"
           read -r _dummy
         fi
         """
@@ -1489,8 +1989,6 @@ final class SboxViewModel: ObservableObject {
         confirmTitle: String,
         destructive: Bool = false
     ) async -> Bool {
-        isPresentingModal = true
-        defer { isPresentingModal = false }
         return await withCheckedContinuation { continuation in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
@@ -1514,8 +2012,6 @@ final class SboxViewModel: ObservableObject {
     }
 
     private func infoFloatingAlert(title: String, message: String, style: NSAlert.Style) async {
-        isPresentingModal = true
-        defer { isPresentingModal = false }
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
@@ -1533,9 +2029,7 @@ final class SboxViewModel: ObservableObject {
         }
     }
 
-    private func chooseFolderPanel(prompt: String, message: String) async -> URL? {
-        isPresentingModal = true
-        defer { isPresentingModal = false }
+    private func chooseFolderPanel(prompt: String, message: String, startingIn folder: String? = nil) async -> URL? {
         return await withCheckedContinuation { continuation in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
@@ -1548,6 +2042,9 @@ final class SboxViewModel: ObservableObject {
                     panel.canCreateDirectories = false
                     panel.prompt = prompt
                     panel.message = message
+                    if let folder, Self.isExistingDirectory(folder) {
+                        panel.directoryURL = URL(fileURLWithPath: folder, isDirectory: true)
+                    }
                     let response = panel.runModal()
                     continuation.resume(returning: response == .OK ? panel.url : nil)
                 }
@@ -1583,751 +2080,78 @@ final class SboxViewModel: ObservableObject {
     }
 }
 
-// MARK: - Root Popover Container
+// MARK: - Root Pane Container
 
 struct SboxPopoverView: View {
     @ObservedObject var viewModel: SboxViewModel
 
     var body: some View {
-        Group {
-            switch viewModel.activePage {
-            case .main:
-                SboxMainView(viewModel: viewModel)
-            case .settings:
-                SboxSettingsView(viewModel: viewModel)
-            }
-        }
-        .background(
-            WindowKeyObserver(
-                onBecomeKey: { viewModel.handleWindowBecomeKey() },
-                onResignKey: { viewModel.handleWindowResignKey() }
+        SboxControlPaneView(viewModel: viewModel)
+            .background(
+                WindowKeyObserver(
+                    onBecomeKey: { viewModel.handleWindowBecomeKey() },
+                    onResignKey: { viewModel.handleWindowResignKey() }
+                )
+                .frame(width: 0, height: 0)
             )
-            .frame(width: 0, height: 0)
-        )
     }
 }
 
-// MARK: - Main Control Center View
+// MARK: - Shared Presentation Helpers
 
-private struct SboxMainView: View {
-    @ObservedObject var viewModel: SboxViewModel
-
-    private var status: SboxStatus? { viewModel.status }
-
-    private var headerCircleColor: Color {
-        if viewModel.transitionLabel != nil || viewModel.isTransientBroken {
-            return .accentColor
-        }
-        if viewModel.isStatusDegraded { return .orange }
-        guard let status else { return .secondary }
-        if !status.enabled { return .secondary }
-        if viewModel.isBrokenConfirmed { return .orange }
-        return .green
-    }
-
-    private var headerCircleIcon: String {
-        if viewModel.isStatusDegraded && viewModel.transitionLabel == nil { return "exclamationmark.triangle.fill" }
-        guard let status else { return "lock.fill" }
-        if !status.enabled { return "lock.open.fill" }
-        if viewModel.isBrokenConfirmed { return "exclamationmark.triangle.fill" }
-        return "lock.fill"
-    }
-
-    private var headerTitle: String {
-        if let transition = viewModel.transitionLabel {
-            return transition
-        }
-        if viewModel.isTransientBroken {
-            return "Updating sandbox…"
-        }
-        if viewModel.isStatusDegraded {
-            return "Status unavailable"
-        }
-        guard let status else { return "Checking sandbox…" }
-        return status.enabled ? "New agent sessions: sandboxed" : "Agents run directly on your Mac"
-    }
-
-    private var headerSubtitle: String {
-        if viewModel.transitionLabel != nil {
-            return "Please wait…"
-        }
-        if viewModel.isTransientBroken {
-            return "VM updating…"
-        }
-        if viewModel.isStatusDegraded {
-            return "Last checked \(viewModel.lastCheckedText)"
-        }
-        guard let status else { return "Connecting…" }
-        if !status.enabled {
-            return "Sandbox off · VM \(status.vmStatus.lowercased())"
-        }
-        if viewModel.isBrokenConfirmed {
-            return "VM needs attention"
-        }
-        if status.vmStatus == "Running" {
+extension SboxViewModel {
+    /// One line describing sbox-dev, shared by the pane's status module and the Virtual Machine settings.
+    var vmStateDescription: String {
+        if isTransientBroken { return "Updating…" }
+        if isBrokenConfirmed { return "Needs attention" }
+        guard let status else { return isStatusDegraded ? "Unknown" : "Checking…" }
+        switch status.vmStatus {
+        case "Running":
             let count = status.totalActiveSessions
-            return count > 0
-                ? "VM active · \(count) session\(count == 1 ? "" : "s")"
-                : "VM active"
-        }
-        if status.vmStatus == "Stopped" || status.vmStatus == "Absent" || status.vmStatus == "NotCreated" {
-            return "VM sleeping (auto-wakes)"
-        }
-        return "VM \(status.vmStatus.lowercased())"
-    }
-
-    private var headerSubtitleColor: Color {
-        if viewModel.transitionLabel != nil || viewModel.isTransientBroken {
-            return .secondary
-        }
-        if viewModel.isStatusDegraded || viewModel.isBrokenConfirmed {
-            return .orange
-        }
-        return .secondary
-    }
-
-    private var extraMounts: [String] {
-        guard let status else { return [] }
-        return status.mounts.filter { $0 != status.defaultWorkspace }
-    }
-
-    private var activeForwardsBadge: String? {
-        let count = status?.forwards.count ?? 0
-        guard count > 0 else { return nil }
-        return count == 1 ? "1 port" : "\(count) ports"
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            headerSection
-
-            if viewModel.cliRemoved {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("The sbox command was removed (for example by brew uninstall), but its VMs, SSH host, shell hooks and this app are still installed.")
-                        .font(.caption)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Button("Finish Uninstalling sbox…") {
-                        Task { await viewModel.uninstallSboxFlow() }
-                    }
-                    .accessibilityLabel("Finish uninstalling sbox")
-                }
-                .padding(8)
-                .background(Color.orange.opacity(0.15))
-                .cornerRadius(6)
-            }
-
-            if let err = viewModel.errorMessage {
-                StatusBannerView(text: err, isError: true) {
-                    viewModel.errorMessage = nil
-                }
-            } else if let toast = viewModel.toastMessage {
-                StatusBannerView(text: toast, isError: false)
-            }
-
-            Divider()
-            quickActionsSection
-
-            Divider()
-            agentHarnessesSection
-
-            Divider()
-            workspacesSection
-
-            if let strictVMs = status?.strictVms, !strictVMs.isEmpty {
-                Divider()
-                strictSection(strictVMs)
-            }
-
-            Divider()
-            controlsSection
-
-            Divider()
-            footerSection
-        }
-        .padding(12)
-        .frame(width: 328)
-    }
-
-    // MARK: Sections
-
-    private var headerSection: some View {
-        HStack(alignment: .center, spacing: 10) {
-            ZStack {
-                Circle()
-                    .fill(headerCircleColor)
-                    .frame(width: 28, height: 28)
-                Image(systemName: headerCircleIcon)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(.white)
-            }
-
-            VStack(alignment: .leading, spacing: 1) {
-                Text(headerTitle)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(.primary)
-                    .lineLimit(2)
-
-                Text(headerSubtitle)
-                    .font(.system(size: 11))
-                    .foregroundColor(headerSubtitleColor)
-                    .lineLimit(1)
-            }
-
-            Spacer(minLength: 4)
-
-            if viewModel.isBusy {
-                ProgressView()
-                    .controlSize(.small)
-                    .help(viewModel.busyLabel ?? "Working…")
-            }
-
-            if viewModel.isStatusDegraded && viewModel.transitionLabel == nil {
-                Button("Retry") {
-                    Task { await viewModel.refresh(silent: false) }
-                }
-                .controlSize(.small)
-            }
-
-            Toggle("", isOn: Binding(
-                get: { viewModel.enabled },
-                set: { newValue in
-                    Task { await viewModel.setGlobalEnabled(newValue) }
-                }
-            ))
-            .labelsHidden()
-            .toggleStyle(.switch)
-            .controlSize(.small)
-            .disabled(viewModel.isBusy || status == nil)
+            guard count > 0 else { return "Running" }
+            return "Running · \(count) session\(count == 1 ? "" : "s")"
+        case "Stopped", "Absent", "NotCreated":
+            return status.enabled ? "Sleeping, wakes when you connect" : "Stopped"
+        default:
+            return status.vmStatus
         }
     }
 
-    private var quickActionsSection: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            PopoverSectionTitle("Quick Actions")
-
-            ForEach(viewModel.orderedEnabledAgents, id: \.self) { agent in
-                HoverMenuRow(title: "Open \(SboxViewModel.agentDisplayName(agent)) in Terminal", icon: "terminal") {
-                    viewModel.openInTerminal(.agent(name: agent, directory: status?.defaultWorkspace))
-                }
-                .disabled(!viewModel.enabled)
-            }
-
-            if viewModel.antigravityDesktopAvailable {
-                HoverMenuRow(title: "Open Antigravity Desktop", icon: "macwindow.badge.plus") {
-                    viewModel.openAntigravity()
-                }
-                .disabled(!viewModel.enabled)
-            }
-
-            HoverMenuRow(title: "Open Sandbox Shell", icon: "terminal") {
-                viewModel.openInTerminal(.shell(directory: status?.defaultWorkspace))
-            }
-            .disabled(!viewModel.enabled)
-
-            HoverMenuRow(title: "New Strict Sandbox…", icon: "lock.shield") {
-                Task { await viewModel.newStrictSandboxFlow() }
-            }
-            .disabled(viewModel.isBusy)
-        }
+    var vmNeedsAttention: Bool {
+        isBrokenConfirmed
     }
 
-    private var agentHarnessesSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            PopoverSectionTitle("Agent Harnesses")
-
-            VStack(alignment: .leading, spacing: 6) {
-                Toggle("Claude Code (claude)", isOn: viewModel.agentBinding("claude"))
-                    .toggleStyle(.checkbox)
-                    .disabled(viewModel.isBusy || status == nil)
-
-                Toggle("Codex CLI (codex)", isOn: viewModel.agentBinding("codex"))
-                    .toggleStyle(.checkbox)
-                    .disabled(viewModel.isBusy || status == nil)
-
-                Toggle("Antigravity (agy)", isOn: viewModel.agentBinding("agy"))
-                    .toggleStyle(.checkbox)
-                    .disabled(viewModel.isBusy || status == nil)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 2)
-
-            if viewModel.hasAgentChanges {
-                if viewModel.draftAgents.isEmpty {
-                    Text("Select at least one agent.")
-                        .font(.system(size: 11))
-                        .foregroundColor(.orange)
-                        .padding(.horizontal, 8)
-                } else {
-                    VStack(alignment: .leading, spacing: 6) {
-                        if viewModel.hasNewlyAddedAgents {
-                            Text("Newly checked agents will install into base and open sign-in in Terminal.")
-                                .font(.system(size: 11))
-                                .foregroundColor(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        HStack {
-                            Spacer()
-                            Button("Apply Changes…") {
-                                viewModel.applyAgentChanges()
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                            .disabled(viewModel.isBusy)
-                        }
-                    }
-                    .padding(.top, 2)
-                }
-            }
-        }
-    }
-
-    private var workspacesSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            PopoverSectionTitle("Workspaces")
-
-            if let defaultWS = status?.defaultWorkspace {
-                HStack(spacing: 6) {
-                    Image(systemName: "folder.fill")
-                        .foregroundColor(.accentColor)
-                        .font(.system(size: 12))
-                        .frame(width: 16)
-                    Text(abbreviatePath(defaultWS))
-                        .font(.system(size: 13))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Text("Default")
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary)
-                    Spacer(minLength: 4)
-                    HoverIconButton(icon: "arrow.right.circle", helpText: "Reveal in Finder") {
-                        viewModel.revealInFinder(defaultWS)
-                    }
-                }
-            }
-
-            ForEach(extraMounts, id: \.self) { mountPath in
-                HStack(spacing: 6) {
-                    Image(systemName: "folder")
-                        .foregroundColor(.secondary)
-                        .font(.system(size: 12))
-                        .frame(width: 16)
-                    Text(abbreviatePath(mountPath))
-                        .font(.system(size: 13))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer(minLength: 4)
-                    HoverIconButton(icon: "arrow.right.circle", helpText: "Reveal in Finder") {
-                        viewModel.revealInFinder(mountPath)
-                    }
-                    HoverIconButton(icon: "eject", helpText: "Unmount folder") {
-                        Task { await viewModel.unmountFolderFlow(mountPath) }
-                    }
-                    .disabled(viewModel.isBusy)
-                }
-            }
-
-            HoverMenuRow(
-                title: "Mount Folder…",
-                icon: "folder.badge.plus",
-                iconColor: .accentColor,
-                font: .system(size: 13, weight: .medium)
-            ) {
-                Task { await viewModel.mountFolderFlow() }
-            }
-            .disabled(viewModel.isBusy)
-        }
-    }
-
-    private func strictSection(_ vms: [StrictVM]) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            PopoverSectionTitle("Strict Sandboxes")
-            ForEach(vms) { vm in
-                HStack(spacing: 6) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(vm.name)
-                            .font(.system(size: 13, weight: .medium))
-                            .lineLimit(1)
-                        Text("\(vm.status) · \(abbreviatePath(vm.workspace))")
-                            .font(.system(size: 11))
-                            .foregroundColor(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                    Spacer()
-                    HoverTextButton(
-                        title: "Patch…",
-                        helpText: "Export Patch in Terminal"
-                    ) {
-                        viewModel.openInTerminal(.strictExportPatch(name: vm.name))
-                    }
-
-                    HoverIconButton(
-                        icon: "trash",
-                        tint: .red,
-                        helpText: "Destroy Strict Sandbox"
-                    ) {
-                        Task { await viewModel.destroyStrictVM(vm) }
-                    }
-                    .disabled(viewModel.isBusy)
-                }
-            }
-        }
-    }
-
-    private var controlsSection: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            if status?.vmStatus == "Running" {
-                HoverMenuRow(title: "Sleep VM", icon: "moon") {
-                    Task { await viewModel.sleepVM() }
-                }
-                .disabled(viewModel.isBusy || !viewModel.enabled)
-            } else {
-                HoverMenuRow(title: "Wake VM", icon: "bolt") {
-                    Task { await viewModel.wakeVM() }
-                }
-                .disabled(viewModel.isBusy || !viewModel.enabled)
-            }
-
-            HoverMenuRow(
-                title: "Manage & Settings…",
-                icon: "gearshape",
-                trailingText: activeForwardsBadge,
-                showWarningDot: status?.staleImage == true,
-                showChevron: true
-            ) {
-                viewModel.openSettings()
-            }
-        }
-    }
-
-    private var footerSection: some View {
-        HStack {
-            Text("v\(status?.sboxVersion ?? "0.3.1")")
-                .font(.system(size: 11))
-                .foregroundColor(.secondary)
-            Spacer()
-            HoverTextButton(
-                title: "Quit sbox (stops SSH host)",
-                helpText: "Quits Menu Bar and background SSH broker"
-            ) {
-                Task { await viewModel.quitFlow() }
-            }
+    /// The installed desktop app's icon for an agent, or nil when there is no app to show.
+    func desktopAppIcon(for agent: String) -> NSImage? {
+        switch agent {
+        case "claude":
+            return claudeDesktopInstalled ? AppIcons.icon(forApp: Self.claudeDesktopAppPath) : nil
+        case "agy":
+            return antigravityDesktopInstalled ? AppIcons.icon(forApp: Self.antigravityAppPath) : nil
+        default:
+            return nil
         }
     }
 }
 
-// MARK: - Manage & Settings Subview (Control Center Drill-Down)
+/// App icons read from /Applications, once per path.
+@MainActor
+enum AppIcons {
+    private static var cache: [String: NSImage] = [:]
 
-private struct SboxSettingsView: View {
-    @ObservedObject var viewModel: SboxViewModel
+    #if SBOX_SNAPSHOT
+    /// Snapshot harness only: stand-in icons for apps that are not installed where it runs.
+    static var snapshotIcons: [String: NSImage] = [:]
+    #endif
 
-    private var status: SboxStatus? { viewModel.status }
-
-    private var currentIdleTimeout: Int {
-        status?.idleTimeoutMinutes ?? 45
-    }
-
-    private var presetIdleTimeouts: [Int] {
-        [15, 30, 45, 60, 0]
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            topNavigationBar
-            Divider()
-
-            VStack(alignment: .leading, spacing: 10) {
-                if let err = viewModel.errorMessage {
-                    StatusBannerView(text: err, isError: true) {
-                        viewModel.errorMessage = nil
-                    }
-                } else if let toast = viewModel.toastMessage {
-                    StatusBannerView(text: toast, isError: false)
-                }
-
-                portForwardingSection
-
-                Divider()
-                vmAndWorkspaceSection
-
-                Divider()
-                maintenanceSection
-            }
-            .padding(12)
-        }
-        .frame(width: 328)
-    }
-
-    private var topNavigationBar: some View {
-        HStack(spacing: 8) {
-            HoverBackButton {
-                viewModel.backToMain()
-            }
-
-            Spacer()
-
-            Text("Manage & Settings")
-                .font(.system(size: 13, weight: .semibold))
-
-            Spacer()
-
-            if viewModel.isBusy {
-                ProgressView()
-                    .controlSize(.small)
-                    .help(viewModel.busyLabel ?? "Working…")
-            } else {
-                Color.clear
-                    .frame(width: 44, height: 16)
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-    }
-
-    private var portForwardingSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            PopoverSectionTitle("Port Forwarding")
-
-            if let forwards = status?.forwards, !forwards.isEmpty {
-                ForEach(forwards) { fwd in
-                    HStack(spacing: 6) {
-                        Image(systemName: "network")
-                            .font(.system(size: 12))
-                            .foregroundColor(.secondary)
-                            .frame(width: 16)
-                        Text("localhost:\(fwd.hostPort) → \(fwd.guestPort)")
-                            .font(.system(size: 13).monospacedDigit())
-                        Spacer()
-                        HoverIconButton(icon: "globe", helpText: "Open in Browser") {
-                            viewModel.openPortInBrowser(fwd.hostPort)
-                        }
-                        HoverIconButton(icon: "xmark.circle", helpText: "Stop Forward") {
-                            Task { await viewModel.removePortForward(fwd.hostPort) }
-                        }
-                        .disabled(viewModel.isBusy)
-                    }
-                }
-            }
-
-            HStack(spacing: 6) {
-                TextField("Port (3000 or 8080:3000)", text: $viewModel.portInput)
-                    .textFieldStyle(.roundedBorder)
-                    .controlSize(.small)
-                    .onSubmit {
-                        Task { await viewModel.addPortForward() }
-                    }
-                    .disabled(viewModel.isBusy || !viewModel.enabled)
-
-                Button("Add") {
-                    Task { await viewModel.addPortForward() }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(viewModel.isBusy || !viewModel.enabled)
-            }
-        }
-    }
-
-    private var vmAndWorkspaceSection: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            PopoverSectionTitle("VM & Workspace")
-
-            HStack(spacing: 6) {
-                Text("Default Folder")
-                    .font(.system(size: 13))
-                    .foregroundColor(.primary)
-                Spacer(minLength: 6)
-                Text(abbreviatePath(status?.defaultWorkspace ?? "~/sbox-workspace"))
-                    .font(.system(size: 12))
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Button("Change…") {
-                    Task { await viewModel.changeDefaultWorkspaceFlow() }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(viewModel.isBusy)
-            }
-
-            HStack(spacing: 6) {
-                Text("Idle Auto-Sleep")
-                    .font(.system(size: 13))
-                    .foregroundColor(.primary)
-                Spacer(minLength: 6)
-                Picker("", selection: viewModel.idleTimeoutBinding) {
-                    Text("15 min").tag(15)
-                    Text("30 min").tag(30)
-                    Text("45 min").tag(45)
-                    Text("60 min").tag(60)
-                    Text("Never").tag(0)
-                    if !presetIdleTimeouts.contains(currentIdleTimeout) {
-                        Text("\(currentIdleTimeout) min").tag(currentIdleTimeout)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.menu)
-                .controlSize(.small)
-                .fixedSize()
-                .disabled(viewModel.isBusy || status == nil)
-            }
-
-            HStack(spacing: 6) {
-                Text("CPUs")
-                    .font(.system(size: 13))
-                    .foregroundColor(.primary)
-                Spacer(minLength: 6)
-                Text("\(viewModel.draftCpus)")
-                    .font(.system(size: 13).monospacedDigit())
-                    .foregroundColor(.secondary)
-                Stepper(
-                    "",
-                    value: viewModel.draftCpusBinding,
-                    in: 1...viewModel.maxHostCpus
-                )
-                .labelsHidden()
-                .controlSize(.small)
-                .disabled(viewModel.isBusy || status == nil)
-            }
-
-            HStack(spacing: 6) {
-                Text("Memory")
-                    .font(.system(size: 13))
-                    .foregroundColor(.primary)
-                Spacer(minLength: 6)
-                Text("\(viewModel.draftMemoryGib) GiB")
-                    .font(.system(size: 13).monospacedDigit())
-                    .foregroundColor(.secondary)
-                Stepper(
-                    "",
-                    value: viewModel.draftMemoryBinding,
-                    in: 2...viewModel.maxVmMemoryGib
-                )
-                .labelsHidden()
-                .controlSize(.small)
-                .disabled(viewModel.isBusy || status == nil)
-            }
-
-            HStack(spacing: 6) {
-                Text("Disk")
-                    .font(.system(size: 13))
-                    .foregroundColor(.primary)
-                Spacer(minLength: 6)
-                Text("\(viewModel.draftDiskGib) GiB")
-                    .font(.system(size: 13).monospacedDigit())
-                    .foregroundColor(.secondary)
-                Stepper(
-                    "",
-                    value: viewModel.draftDiskBinding,
-                    in: viewModel.minVmDiskGib...2000,
-                    step: 10
-                )
-                .labelsHidden()
-                .controlSize(.small)
-                .disabled(viewModel.isBusy || status == nil)
-            }
-
-            if viewModel.hasResourceChanges {
-                HStack {
-                    Spacer()
-                    Button("Apply Resources") {
-                        Task { await viewModel.applyResourceChanges() }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(viewModel.isBusy)
-                }
-                .padding(.top, 2)
-            }
-        }
-    }
-
-    private var maintenanceSection: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            PopoverSectionTitle("Maintenance")
-
-            HoverMenuRow(title: "Sign In Agents", icon: "person.badge.key") {
-                viewModel.openInTerminal(.login)
-            }
-
-            HoverMenuRow(
-                title: "Update Base Image",
-                icon: "arrow.down.circle",
-                trailingText: status?.staleImage == true ? "Update available" : nil,
-                trailingColor: .orange
-            ) {
-                viewModel.openInTerminal(.update)
-            }
-
-            HoverMenuRow(title: "Rebuild sbox-dev", icon: "arrow.clockwise") {
-                viewModel.openInTerminal(.refresh)
-            }
-
-            HoverMenuRow(title: "Verify Security Boundaries", icon: "checkmark.shield") {
-                Task { await viewModel.verifySecurityBoundaries() }
-            }
-            .disabled(viewModel.isBusy)
-
-            HoverMenuRow(
-                title: "Uninstall sbox…",
-                icon: "trash",
-                titleColor: .red,
-                iconColor: .red
-            ) {
-                Task { await viewModel.uninstallSboxFlow() }
-            }
-            .disabled(viewModel.isBusy)
-        }
-    }
-}
-
-// MARK: - Shared UI Components
-
-private struct PopoverSectionTitle: View {
-    let title: String
-
-    init(_ title: String) {
-        self.title = title
-    }
-
-    var body: some View {
-        Text(title)
-            .font(.system(size: 11, weight: .semibold))
-            .foregroundColor(.secondary)
-    }
-}
-
-private func abbreviatePath(_ path: String) -> String {
-    let home = SboxViewModel.homeDirectory
-    if path == home { return "~" }
-    if path.hasPrefix(home + "/") {
-        return "~" + String(path.dropFirst(home.count))
-    }
-    return path
-}
-
-private struct StatusBannerView: View {
-    let text: String
-    let isError: Bool
-    var onDismiss: (() -> Void)? = nil
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 6) {
-            Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                .font(.system(size: 11))
-                .foregroundColor(isError ? .red : .green)
-            Text(text)
-                .font(.system(size: 11))
-                .foregroundColor(isError ? .red : .primary)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 4)
-            if let onDismiss {
-                HoverIconButton(icon: "xmark", helpText: "Dismiss", action: onDismiss)
-            }
-        }
-        .padding(7)
-        .background((isError ? Color.red : Color.green).opacity(0.1))
-        .cornerRadius(6)
+    static func icon(forApp path: String) -> NSImage {
+        #if SBOX_SNAPSHOT
+        if let icon = snapshotIcons[path] { return icon }
+        #endif
+        if let cached = cache[path] { return cached }
+        let icon = NSWorkspace.shared.icon(forFile: path)
+        cache[path] = icon
+        return icon
     }
 }
 
@@ -2336,16 +2160,985 @@ private final class HoverState: ObservableObject {
     @Published var isHovered = false
 }
 
-private struct HoverMenuRow: View {
+/// An agent's look, shared by the pane and Settings: its app icon when the app is installed,
+/// otherwise a tinted circle with a monogram. CLI uses carry a small Terminal badge.
+private struct AgentIcon: View {
+    let agent: String
+    let appIcon: NSImage?
+    var showsTerminalBadge: Bool = false
+    var size: CGFloat = 26
+    var isDimmed: Bool = false
+
+    private var monogram: String {
+        switch agent {
+        case "claude": return "Cl"
+        case "codex": return "Cx"
+        case "agy": return "Ag"
+        default: return String(agent.prefix(2)).capitalized
+        }
+    }
+
+    private var tint: Color {
+        switch agent {
+        case "claude": return .orange
+        case "codex": return .indigo
+        default: return .blue
+        }
+    }
+
+    var body: some View {
+        ZStack(alignment: .bottomTrailing) {
+            Group {
+                if let appIcon {
+                    // App icons carry a transparent margin; scale up so the artwork matches a monogram.
+                    Image(nsImage: appIcon)
+                        .resizable()
+                        .interpolation(.high)
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: size * 1.18, height: size * 1.18)
+                } else {
+                    // With a badge, the letters sit up and left so the badge does not cover them.
+                    Text(monogram)
+                        .font(.system(size: size * 0.4, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.white)
+                        .offset(x: showsTerminalBadge ? -size * 0.08 : 0, y: showsTerminalBadge ? -size * 0.08 : 0)
+                        .frame(width: size, height: size)
+                        .background(Circle().fill(tint.gradient))
+                }
+            }
+            .frame(width: size, height: size)
+
+            if showsTerminalBadge {
+                // Terminal's own look: a light prompt on a dark tile, in both appearances,
+                // ringed in the window colour so it separates from the icon underneath.
+                Text(verbatim: ">_")
+                    .font(.system(size: size * 0.27, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.white)
+                    .frame(width: size * 0.56, height: size * 0.46)
+                    .background(
+                        RoundedRectangle(cornerRadius: size * 0.1, style: .continuous)
+                            .fill(Color(white: 0.16))
+                    )
+                    .padding(1.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: size * 0.1 + 1.5, style: .continuous)
+                            .fill(Color(nsColor: .windowBackgroundColor))
+                    )
+                    .offset(x: size * 0.24, y: size * 0.16)
+            }
+        }
+        .opacity(isDimmed ? 0.4 : 1)
+        .accessibilityHidden(true)
+    }
+}
+
+// MARK: - Control Centre Pane
+
+/// The pane's spacing follows Control Centre: 12 pt outer margins, 8 pt between modules,
+/// 12 pt between groups, and 10 pt inside a module.
+private enum PaneMetrics {
+    static let width: CGFloat = 360
+    static let margin: CGFloat = 12
+    static let moduleSpacing: CGFloat = 8
+    static let groupSpacing: CGFloat = 12
+    static let moduleInset: CGFloat = 10
+    static let moduleRadius: CGFloat = 12
+    static let iconDiameter: CGFloat = 26
+    static let statusIconDiameter: CGFloat = 32
+}
+
+/// The pane's content. Internal (not private) so the snapshot harness can render it without the
+/// window observer, which would start polling.
+struct SboxControlPaneView: View {
+    @ObservedObject var viewModel: SboxViewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: PaneMetrics.groupSpacing) {
+            StatusModule(viewModel: viewModel)
+            PaneNoticesView(viewModel: viewModel)
+            FolderListModule(viewModel: viewModel)
+            LaunchModuleGrid(viewModel: viewModel)
+            PaneFooterRows(viewModel: viewModel)
+        }
+        .padding(PaneMetrics.margin)
+        .frame(width: PaneMetrics.width)
+    }
+}
+
+/// A Control Centre module: a rounded rectangle on the pane's material. The fill is a hierarchical
+/// style, so it is darker than the material in Light Mode and lighter in Dark Mode.
+private struct ModuleBackground: ViewModifier {
+    var isPressed: Bool = false
+
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: PaneMetrics.moduleRadius, style: .continuous)
+        return content
+            .background(shape.fill(isPressed ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.quaternary)))
+            .overlay {
+                if contrast == .increased {
+                    shape.strokeBorder(Color(nsColor: .separatorColor))
+                }
+            }
+    }
+}
+
+private extension View {
+    func moduleBackground(isPressed: Bool = false) -> some View {
+        modifier(ModuleBackground(isPressed: isPressed))
+    }
+}
+
+/// The round glyph at the leading edge of a module. A tint fills the circle, as Control Centre
+/// does for a control that is on.
+private struct ModuleIcon: View {
+    let systemImage: String
+    var tint: Color?
+    var diameter: CGFloat = PaneMetrics.iconDiameter
+    /// Overrides the environment's enabled state, for labels inside a disabled button.
+    var isDimmed: Bool?
+
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    private var glyphStyle: AnyShapeStyle {
+        if tint != nil { return AnyShapeStyle(Color(nsColor: .alternateSelectedControlTextColor)) }
+        return (isDimmed ?? !isEnabled) ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.primary)
+    }
+
+    var body: some View {
+        Image(systemName: systemImage)
+            .font(.system(size: diameter * 0.5, weight: .medium))
+            .foregroundStyle(glyphStyle)
+            .frame(width: diameter, height: diameter)
+            .background(Circle().fill(tint.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.quaternary)))
+            .overlay {
+                if contrast == .increased && tint == nil {
+                    Circle().strokeBorder(Color(nsColor: .separatorColor))
+                }
+            }
+            .accessibilityHidden(true)
+    }
+}
+
+/// A module's title and subtitle, in Control Centre's type ramp. Only the title dims when the
+/// module is unavailable, so the reason underneath stays readable.
+private struct ModuleText: View {
     let title: String
-    let icon: String
-    var titleColor: Color = .primary
-    var iconColor: Color = .secondary
-    var font: Font = .system(size: 13)
-    var trailingText: String? = nil
-    var trailingColor: Color = .secondary
-    var showWarningDot: Bool = false
-    var showChevron: Bool = false
+    let subtitle: String
+    var subtitleIsWarning: Bool = false
+    var subtitleTruncation: Text.TruncationMode = .tail
+    /// Overrides the environment's enabled state, for labels inside a disabled button.
+    var isDimmed: Bool?
+
+    @Environment(\.isEnabled) private var isEnabled
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(title)
+                .font(.callout.weight(.semibold))
+                .foregroundStyle((isDimmed ?? !isEnabled) ? AnyShapeStyle(.secondary) : AnyShapeStyle(.primary))
+                .truncationMode(.tail)
+            if !subtitle.isEmpty {
+                Text(subtitle)
+                    .font(.subheadline)
+                    .foregroundStyle(subtitleIsWarning ? AnyShapeStyle(Color.orange) : AnyShapeStyle(.secondary))
+                    .truncationMode(subtitleTruncation)
+            }
+        }
+        .lineLimit(1)
+    }
+}
+
+private struct PaneSectionLabel: View {
+    let title: String
+
+    var body: some View {
+        Text(title)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .padding(.leading, 4)
+            .accessibilityAddTraits(.isHeader)
+    }
+}
+
+// MARK: Status Module
+
+/// sbox on or off, and the state of sbox-dev. This module is where VM management will grow.
+private struct StatusModule: View {
+    @ObservedObject var viewModel: SboxViewModel
+
+    private var status: SboxStatus? { viewModel.status }
+
+    private var isWorking: Bool {
+        viewModel.isBusy || viewModel.transitionLabel != nil
+    }
+
+    private var vmRunning: Bool {
+        status?.vmStatus == "Running"
+    }
+
+    /// Sleep when running; Wake when sbox is on and sbox-dev sleeps; Start when sbox is off.
+    private var vmActionTitle: String {
+        if vmRunning { return "Sleep" }
+        return viewModel.enabled ? "Wake" : "Start"
+    }
+
+    private var subtitle: String {
+        if let transition = viewModel.transitionLabel {
+            return transition
+        }
+        if viewModel.isBusy, let label = viewModel.busyLabel {
+            return label
+        }
+        if viewModel.isTransientBroken {
+            return "Updating \(viewModel.vmName)…"
+        }
+        if viewModel.isStatusDegraded {
+            return "Not responding"
+        }
+        guard let status else { return "Checking status…" }
+        if !status.enabled {
+            return "Agents run directly on your Mac"
+        }
+        if viewModel.isBrokenConfirmed {
+            return "\(viewModel.vmName) needs attention"
+        }
+        return "New agent sessions are sandboxed"
+    }
+
+    /// Only a confirmed broken VM is shown in orange here; "not responding" has its own notice.
+    private var subtitleIsWarning: Bool {
+        viewModel.transitionLabel == nil && !viewModel.isTransientBroken && viewModel.isBrokenConfirmed
+    }
+
+    private var symbol: (name: String, tint: Color?) {
+        if viewModel.transitionLabel != nil || viewModel.isTransientBroken {
+            return ("arrow.triangle.2.circlepath", .accentColor)
+        }
+        if viewModel.isBrokenConfirmed {
+            return ("exclamationmark.triangle.fill", .orange)
+        }
+        if viewModel.isStatusDegraded {
+            return ("questionmark", nil)
+        }
+        guard let status else { return ("lock.fill", nil) }
+        return status.enabled ? ("lock.fill", .green) : ("lock.open.fill", nil)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: PaneMetrics.moduleInset) {
+                ModuleIcon(systemImage: symbol.name, tint: symbol.tint, diameter: PaneMetrics.statusIconDiameter)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("sbox")
+                        .font(.headline)
+                    Text(subtitle)
+                        .font(.subheadline)
+                        .foregroundStyle(subtitleIsWarning ? Color.orange : Color.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+
+                Spacer(minLength: 8)
+
+                if isWorking {
+                    ProgressView()
+                        .controlSize(.small)
+                        .help(viewModel.busyLabel ?? "Working…")
+                }
+
+                Toggle("Sandboxing", isOn: Binding(
+                    get: { viewModel.enabled },
+                    set: { newValue in
+                        Task { await viewModel.setGlobalEnabled(newValue) }
+                    }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .disabled(viewModel.isBusy || !viewModel.canControlSandbox)
+                .help(viewModel.enabled
+                      ? "Turn off sandboxing. New agent sessions then run directly on your Mac."
+                      : "Turn on sandboxing. New agent sessions then run in \(viewModel.vmName).")
+            }
+            .padding(PaneMetrics.moduleInset)
+
+            Divider()
+                .padding(.leading, PaneMetrics.moduleInset * 2 + PaneMetrics.statusIconDiameter)
+                .padding(.trailing, PaneMetrics.moduleInset)
+
+            HStack(spacing: PaneMetrics.moduleInset) {
+                ModuleIcon(systemImage: "server.rack", diameter: PaneMetrics.iconDiameter)
+                    .frame(width: PaneMetrics.statusIconDiameter)
+
+                ModuleText(
+                    title: viewModel.vmName,
+                    subtitle: viewModel.vmStateDescription,
+                    subtitleIsWarning: viewModel.vmNeedsAttention
+                )
+
+                Spacer(minLength: 8)
+
+                Button(vmActionTitle) {
+                    Task {
+                        if vmRunning {
+                            await viewModel.sleepVM()
+                        } else {
+                            await viewModel.wakeVM()
+                        }
+                    }
+                }
+                .controlSize(.small)
+                .disabled(viewModel.isBusy || !viewModel.canControlSandbox)
+                .accessibilityLabel("\(vmActionTitle) \(viewModel.vmName)")
+                .help(vmRunning
+                      ? "Stop \(viewModel.vmName) now. It wakes when you next connect."
+                      : "Start \(viewModel.vmName) now")
+            }
+            .padding(.horizontal, PaneMetrics.moduleInset)
+            .padding(.vertical, 8)
+        }
+        .moduleBackground()
+    }
+}
+
+// MARK: Notices
+
+private struct PaneNoticesView: View {
+    @ObservedObject var viewModel: SboxViewModel
+
+    var body: some View {
+        if viewModel.cliRemoved {
+            NoticeBox(systemImage: "exclamationmark.triangle.fill", tint: .orange) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("The sbox command was removed (for example by brew uninstall), but its VMs, SSH host, shell hooks and this app are still installed.")
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Finish Uninstalling sbox…") {
+                        Task { await viewModel.uninstallSboxFlow() }
+                    }
+                    .controlSize(.small)
+                }
+            }
+        }
+
+        if viewModel.isStatusDegraded && viewModel.transitionLabel == nil {
+            NoticeBox(systemImage: "exclamationmark.triangle.fill", tint: .orange) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text("sbox is not responding. Last checked \(viewModel.lastCheckedText).")
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Button("Retry") {
+                        Task { await viewModel.refresh(silent: false) }
+                    }
+                    .controlSize(.small)
+                }
+            }
+        }
+
+        MessageNotice(viewModel: viewModel)
+    }
+}
+
+/// The pane's current error (dismissable) or confirmation message.
+private struct MessageNotice: View {
+    @ObservedObject var viewModel: SboxViewModel
+
+    var body: some View {
+        if let error = viewModel.errorMessage {
+            NoticeBox(systemImage: "exclamationmark.octagon.fill", tint: .red) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(error)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Button {
+                        viewModel.errorMessage = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Dismiss")
+                    .accessibilityLabel("Dismiss")
+                }
+            }
+        } else if let toast = viewModel.toastMessage {
+            NoticeBox(systemImage: "checkmark.circle.fill", tint: .green) {
+                Text(toast)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
+private struct NoticeBox<Content: View>: View {
+    let systemImage: String
+    let tint: Color
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: systemImage)
+                .foregroundStyle(tint)
+                .accessibilityHidden(true)
+            content
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .font(.callout)
+        .padding(PaneMetrics.moduleInset)
+        .moduleBackground()
+    }
+}
+
+// MARK: Folders Module
+
+/// The folders mounted in sbox-dev, as a single-selection list in the style of Control Centre's
+/// Wi-Fi networks. The selected folder is where new agent sessions and shells start.
+/// The folder list draws its own row highlight, so the system focus ring around the list is hidden
+/// where SwiftUI allows it (macOS 14 and later). On macOS 13 the ring stays, which is still accessible.
+private struct NoFocusRing: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(macOS 14.0, *) {
+            content.focusEffectDisabled()
+        } else {
+            content
+        }
+    }
+}
+
+private struct FolderListModule: View {
+    @ObservedObject var viewModel: SboxViewModel
+
+    private static let rowHeight: CGFloat = 40
+    private static let maxListHeight: CGFloat = 180
+
+    @FocusState private var listFocused: Bool
+
+    private var folders: [(path: String, isDefault: Bool)] {
+        viewModel.mountedFoldersForMenu
+    }
+
+    private var isDisabled: Bool {
+        viewModel.isBusy || !viewModel.canControlSandbox || !viewModel.enabled
+    }
+
+    /// Shrinks to fit a short list; about four and a half rows when longer, so the scroll shows.
+    private var listHeight: CGFloat {
+        min(CGFloat(max(folders.count, 1)) * Self.rowHeight, Self.maxListHeight)
+    }
+
+    private var showsKeyboardHighlight: Bool {
+        (listFocused || viewModel.forcesFolderKeyboardHighlight) && !isDisabled
+    }
+
+    /// The first press highlights the current folder (or the first row); later presses move by one row.
+    private func moveHighlight(_ direction: MoveCommandDirection) {
+        let paths = folders.map(\.path)
+        guard !paths.isEmpty, !isDisabled else { return }
+        let next: String
+        if let current = viewModel.folderKeyboardHighlight, let index = paths.firstIndex(of: current) {
+            switch direction {
+            case .up: next = paths[max(index - 1, 0)]
+            case .down: next = paths[min(index + 1, paths.count - 1)]
+            default: return
+            }
+        } else {
+            guard direction == .up || direction == .down else { return }
+            next = paths.first(where: { viewModel.isCurrentFolder($0) }) ?? paths[0]
+        }
+        guard next != viewModel.folderKeyboardHighlight else { return }
+        viewModel.folderKeyboardHighlight = next
+        if NSWorkspace.shared.isVoiceOverEnabled {
+            let name = URL(fileURLWithPath: next).lastPathComponent
+            let suffix = viewModel.isCurrentFolder(next) ? ", selected" : ""
+            NSAccessibility.post(
+                element: NSApp.keyWindow as Any,
+                notification: .announcementRequested,
+                userInfo: [.announcement: name + suffix, .priority: NSAccessibilityPriorityLevel.high.rawValue]
+            )
+        }
+    }
+
+    private func chooseHighlighted() {
+        guard !isDisabled, let path = viewModel.folderKeyboardHighlight,
+              folders.contains(where: { $0.path == path }) else { return }
+        Task { await viewModel.selectFolderFlow(path) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline) {
+                PaneSectionLabel(title: "Folders in \(viewModel.vmName)")
+                Spacer(minLength: 8)
+                if !folders.isEmpty {
+                    Text("\(folders.count)")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .padding(.trailing, 4)
+                        .accessibilityLabel("\(folders.count) folder\(folders.count == 1 ? "" : "s")")
+                }
+            }
+
+            VStack(spacing: 0) {
+                ScrollViewReader { proxy in
+                ScrollView(.vertical) {
+                    LazyVStack(spacing: 0) {
+                        if folders.isEmpty {
+                            Text(viewModel.status == nil ? "Folders appear when sbox responds" : "No folders are mounted")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, minHeight: Self.rowHeight)
+                        }
+                        ForEach(folders, id: \.path) { entry in
+                            FolderRow(
+                                viewModel: viewModel,
+                                path: entry.path,
+                                isDefault: entry.isDefault,
+                                isSelected: viewModel.isCurrentFolder(entry.path),
+                                isKeyboardHighlighted: showsKeyboardHighlight
+                                    && viewModel.folderKeyboardHighlight == entry.path
+                            )
+                            .frame(height: Self.rowHeight)
+                            .id(entry.path)
+                        }
+                    }
+                    .padding(.horizontal, 4)
+                }
+                .frame(height: listHeight)
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("Folders in \(viewModel.vmName)")
+                // Wi-Fi style keyboard use: Up and Down move a highlight, Return or Space chooses it.
+                // Only plain keys are handled, so ⌘, and ⌘Q still reach the menu. VoiceOver users
+                // keep the row buttons themselves (VO-Space), and hear the highlighted folder announced.
+                .focusable(!isDisabled && !folders.isEmpty)
+                .focused($listFocused)
+                .modifier(NoFocusRing())
+                .onMoveCommand { direction in
+                    moveHighlight(direction)
+                }
+                .onCommand(#selector(NSResponder.insertNewline(_:))) {
+                    chooseHighlighted()
+                }
+                .background {
+                    if listFocused {
+                        Button("") { chooseHighlighted() }
+                            .keyboardShortcut(.space, modifiers: [])
+                            .opacity(0)
+                            .frame(width: 0, height: 0)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .onChange(of: viewModel.folderKeyboardHighlight) { path in
+                    guard let path else { return }
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        proxy.scrollTo(path)
+                    }
+                }
+                .onChange(of: listFocused) { focused in
+                    if !focused { viewModel.folderKeyboardHighlight = nil }
+                }
+                }
+
+                Divider()
+                    .padding(.horizontal, PaneMetrics.moduleInset)
+
+                PaneMenuRow(title: "Add Folder…", systemImage: "plus") {
+                    Task { await viewModel.selectFolderFlow(nil) }
+                }
+                .help("Choose a folder to mount in \(viewModel.vmName). New sessions then start there.")
+                .padding(4)
+            }
+            .padding(.vertical, 4)
+            .moduleBackground()
+            .disabled(isDisabled)
+        }
+    }
+}
+
+/// One folder: a Wi-Fi style row. The selected folder gets the accent circle and a checkmark.
+private struct FolderRow: View {
+    @ObservedObject var viewModel: SboxViewModel
+    let path: String
+    let isDefault: Bool
+    let isSelected: Bool
+    var isKeyboardHighlighted: Bool = false
+
+    @Environment(\.isEnabled) private var isEnabled
+    @StateObject private var hover = HoverState()
+
+    private var highlightFill: AnyShapeStyle {
+        guard isEnabled else { return AnyShapeStyle(Color.clear) }
+        // Same fill as hover, as in the Wi-Fi list.
+        return isKeyboardHighlighted || hover.isHovered ? AnyShapeStyle(.quaternary) : AnyShapeStyle(Color.clear)
+    }
+
+    private var name: String {
+        URL(fileURLWithPath: path).lastPathComponent
+    }
+
+    private var location: String {
+        "in \(SboxViewModel.displayPath(URL(fileURLWithPath: path).deletingLastPathComponent().path))"
+    }
+
+    var body: some View {
+        Button {
+            Task { await viewModel.selectFolderFlow(path) }
+        } label: {
+            HStack(spacing: 8) {
+                ModuleIcon(systemImage: "folder.fill", tint: isSelected && isEnabled ? .accentColor : nil)
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 6) {
+                        Text(name)
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(isEnabled ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        if isDefault {
+                            Text("Default")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(.quaternary))
+                        }
+                    }
+                    Text(location)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer(minLength: 8)
+                if isSelected {
+                    Image(systemName: "checkmark")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(isEnabled ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.tertiary))
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.horizontal, 6)
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(highlightFill)
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { hover.isHovered = $0 }
+        .help("New agent sessions and shells start in \(SboxViewModel.displayPath(path))")
+        .accessibilityLabel(isDefault ? "\(name), default folder" : name)
+        .accessibilityValue(SboxViewModel.displayPath(path))
+        .accessibilityHint(isSelected ? "" : "Start new sessions in this folder")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .contextMenu {
+            Button("Show in Finder") {
+                viewModel.revealInFinder(path)
+            }
+            Button("Use as Default") {
+                Task { await viewModel.useAsDefaultWorkspace(path) }
+            }
+            .disabled(isDefault || viewModel.isBusy)
+            if !isDefault {
+                Divider()
+                Button("Remove from \(viewModel.vmName)") {
+                    Task { await viewModel.unmountFolderFlow(path) }
+                }
+                .disabled(viewModel.isBusy)
+            }
+        }
+    }
+}
+
+// MARK: Launch Modules
+
+/// What a launch module shows at its leading edge.
+private enum LaunchIcon {
+    case agent(String, appIcon: NSImage?, terminalBadge: Bool)
+    case symbol(String)
+}
+
+private struct LaunchModule: Identifiable {
+    let id: String
+    let caption: String
+    /// The module's second line: how it opens, or briefly why it cannot.
+    let detail: String
+    let icon: LaunchIcon
+    let accessibilityLabel: String
+    let help: String
+    let isAvailable: Bool
+    let action: () -> Void
+}
+
+/// Why one module cannot open: `help` for the tooltip and VoiceOver, `short` for its second line.
+private struct LaunchBlocker {
+    let help: String
+    let short: String
+}
+
+/// The launchers. Only agents installed in sbox-dev get a row, and only installed desktop apps
+/// get a tile; an agent without its app gets a full-width Terminal tile.
+private struct LaunchModuleGrid: View {
+    @ObservedObject var viewModel: SboxViewModel
+
+    private var folderShown: String {
+        viewModel.currentFolder.map(SboxViewModel.displayPath) ?? "the current folder"
+    }
+
+    /// Why no module can act right now, whether or not sandboxing is on.
+    private var appBlocker: String? {
+        if viewModel.cliRemoved { return "The sbox command is not installed" }
+        if viewModel.status == nil { return "sbox status is unavailable" }
+        if viewModel.isBusy || viewModel.transitionLabel != nil { return viewModel.busyLabel ?? "Please wait" }
+        return nil
+    }
+
+    /// Why modules that run in sbox-dev cannot launch right now, or nil when sbox is ready.
+    private var globalBlocker: String? {
+        if let blocker = appBlocker { return blocker }
+        if !viewModel.enabled { return "Turn on sandboxing to launch" }
+        return nil
+    }
+
+    private func module(
+        _ launcher: FolderLauncher,
+        id: String,
+        caption: String,
+        readyDetail: String,
+        icon: LaunchIcon,
+        accessibilityLabel: String,
+        readyHelp: String,
+        blocker: LaunchBlocker? = nil,
+        needsSandboxOn: Bool = true
+    ) -> LaunchModule {
+        let general = needsSandboxOn ? globalBlocker : appBlocker
+        let reason = general ?? blocker?.help
+        return LaunchModule(
+            id: id,
+            caption: caption,
+            detail: blocker?.short ?? readyDetail,
+            icon: icon,
+            accessibilityLabel: accessibilityLabel,
+            help: reason ?? readyHelp,
+            isAvailable: reason == nil,
+            action: { viewModel.launch(launcher) }
+        )
+    }
+
+    private func cliModule(_ launcher: FolderLauncher, agent: String) -> LaunchModule {
+        let name = SboxViewModel.agentDisplayName(agent)
+        return module(launcher, id: agent, caption: name, readyDetail: "Terminal",
+                      icon: .agent(agent, appIcon: viewModel.desktopAppIcon(for: agent), terminalBadge: true),
+                      accessibilityLabel: "Open \(name) in Terminal",
+                      readyHelp: "Open \(name) in Terminal in \(folderShown)")
+    }
+
+    /// The desktop app tile, or nil when the app is not installed or not supported.
+    private func appModule(for agent: String) -> LaunchModule? {
+        let name = SboxViewModel.desktopAppName(agent)
+        switch agent {
+        case "claude" where viewModel.claudeDesktopInstalled:
+            let blocker = viewModel.claudeDesktopNeedsUpdate
+                ? LaunchBlocker(help: "Needs the Claude app, version 2.110 or later", short: "Update required")
+                : nil
+            return module(.claudeDesktop, id: "claudeDesktop", caption: name, readyDetail: "App",
+                          icon: .agent(agent, appIcon: viewModel.desktopAppIcon(for: agent), terminalBadge: false),
+                          accessibilityLabel: "Open the \(name) app",
+                          readyHelp: "Open the \(name) app over SSH in \(folderShown)",
+                          blocker: blocker)
+        case "agy" where viewModel.antigravityDesktopInstalled:
+            return module(.agyDesktop, id: "agyDesktop", caption: name, readyDetail: "App",
+                          icon: .agent(agent, appIcon: viewModel.desktopAppIcon(for: agent), terminalBadge: false),
+                          accessibilityLabel: "Open the \(name) app",
+                          readyHelp: "Open the \(name) app over SSH. Choose the folder in \(name).")
+        default:
+            return nil
+        }
+    }
+
+    private static let cliLaunchers: [String: FolderLauncher] = ["claude": .claude, "codex": .codex, "agy": .agy]
+
+    /// One row per agent installed in sbox-dev: its Terminal tile, then its app tile if any.
+    private var agentRows: [[LaunchModule]] {
+        SboxViewModel.canonicalAgentOrder
+            .filter { viewModel.isAgentEnabled($0) }
+            .compactMap { agent in
+                guard let launcher = Self.cliLaunchers[agent] else { return nil }
+                return [cliModule(launcher, agent: agent)] + [appModule(for: agent)].compactMap { $0 }
+            }
+    }
+
+    private var sandboxRow: [LaunchModule] {
+        [
+            module(.shell, id: "shell", caption: "Shell", readyDetail: "In \(viewModel.vmName)",
+                   icon: .symbol("apple.terminal.fill"),
+                   accessibilityLabel: "Open a shell in \(viewModel.vmName)",
+                   readyHelp: "Open a shell in \(viewModel.vmName) in \(folderShown)"),
+            module(.strict, id: "strict", caption: "Strict Sandbox", readyDetail: "Read-only copy",
+                   icon: .symbol("lock.shield.fill"),
+                   accessibilityLabel: "New strict sandbox",
+                   readyHelp: "Choose a repository folder for a read-only strict sandbox. Nothing is mounted into \(viewModel.vmName).",
+                   needsSandboxOn: false),
+        ]
+    }
+
+    /// Ties the launchers to the selected folder.
+    private var agentsTitle: String {
+        guard viewModel.currentFolder != nil else { return "Open in sbox" }
+        return "Open in \u{2018}\(viewModel.currentFolderName)\u{2019}"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: PaneMetrics.groupSpacing) {
+            VStack(alignment: .leading, spacing: 6) {
+                PaneSectionLabel(title: agentsTitle)
+                agentsContent
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                PaneSectionLabel(title: "Sandbox")
+                moduleRow(sandboxRow)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var agentsContent: some View {
+        if viewModel.status != nil && !viewModel.enabled {
+            TurnOnPrompt(viewModel: viewModel)
+        } else if viewModel.status == nil {
+            PaneHint(text: "Agents appear when sbox responds")
+        } else if agentRows.isEmpty {
+            PaneHint(text: "No agents are installed. Choose them in Settings.")
+        } else {
+            VStack(spacing: PaneMetrics.moduleSpacing) {
+                ForEach(Array(agentRows.enumerated()), id: \.offset) { _, row in
+                    moduleRow(row)
+                }
+            }
+        }
+    }
+
+    private func moduleRow(_ row: [LaunchModule]) -> some View {
+        HStack(spacing: PaneMetrics.moduleSpacing) {
+            ForEach(row) { item in
+                Button(action: item.action) {
+                    HStack(spacing: 8) {
+                        iconView(item)
+                        ModuleText(title: item.caption, subtitle: item.detail, isDimmed: !item.isAvailable)
+                        Spacer(minLength: 0)
+                    }
+                }
+                .buttonStyle(ModuleButtonStyle())
+                .disabled(!item.isAvailable)
+                .frame(maxWidth: .infinity)
+                .accessibilityLabel(item.accessibilityLabel)
+                .accessibilityHint(item.isAvailable ? "" : item.help)
+                .help(item.help)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func iconView(_ item: LaunchModule) -> some View {
+        switch item.icon {
+        case let .agent(agent, appIcon, terminalBadge):
+            AgentIcon(agent: agent, appIcon: appIcon, showsTerminalBadge: terminalBadge,
+                      size: PaneMetrics.iconDiameter, isDimmed: !item.isAvailable)
+        case let .symbol(name):
+            ModuleIcon(systemImage: name, isDimmed: !item.isAvailable)
+        }
+    }
+}
+
+/// A one-line secondary hint in place of a group's content.
+private struct PaneHint: View {
+    let text: String
+
+    var body: some View {
+        Label(text, systemImage: "info.circle")
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(PaneMetrics.moduleInset)
+            .moduleBackground()
+    }
+}
+
+/// Shown instead of the agent tiles while sandboxing is off.
+private struct TurnOnPrompt: View {
+    @ObservedObject var viewModel: SboxViewModel
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Label("Turn on sandboxing to launch agents", systemImage: "info.circle")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 8)
+            Button("Turn On") {
+                Task { await viewModel.setGlobalEnabled(true) }
+            }
+            .controlSize(.small)
+            .disabled(viewModel.isBusy || !viewModel.canControlSandbox)
+            .help("Turn on sandboxing. New agent sessions then run in \(viewModel.vmName).")
+        }
+        .padding(PaneMetrics.moduleInset)
+        .moduleBackground()
+    }
+}
+
+/// A launch module: a real Button (keyboard focus, accessibility, disabled state) drawn as a
+/// Control Centre module that darkens while pressed. The label draws its own unavailable state,
+/// so the environment's disabled dimming is not applied on top of it.
+private struct ModuleButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .environment(\.isEnabled, true)
+            .padding(.horizontal, PaneMetrics.moduleInset)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(RoundedRectangle(cornerRadius: PaneMetrics.moduleRadius, style: .continuous))
+            .moduleBackground(isPressed: configuration.isPressed)
+    }
+}
+
+// MARK: Footer Rows
+
+/// Menu-style rows, as at the foot of the Wi-Fi and Bluetooth menus.
+private struct PaneFooterRows: View {
+    @ObservedObject var viewModel: SboxViewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Divider()
+                .padding(.horizontal, PaneMetrics.moduleInset)
+                .padding(.bottom, 4)
+
+            PaneMenuRow(
+                title: "Settings…",
+                shortcut: "⌘,",
+                badge: viewModel.status?.staleImage == true ? "Update available" : nil
+            ) {
+                viewModel.openSettings()
+            }
+            .keyboardShortcut(",", modifiers: .command)
+
+            PaneMenuRow(title: "Quit sbox", shortcut: "⌘Q") {
+                viewModel.quit()
+            }
+            .keyboardShortcut("q", modifiers: .command)
+            .help("Quits the menu bar app and stops the Host sbox SSH broker")
+        }
+    }
+}
+
+private struct PaneMenuRow: View {
+    let title: String
+    var systemImage: String?
+    var shortcut: String?
+    var badge: String?
     let action: () -> Void
 
     @Environment(\.isEnabled) private var isEnabled
@@ -2354,125 +3147,897 @@ private struct HoverMenuRow: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 8) {
-                Image(systemName: icon)
-                    .font(.system(size: 13))
-                    .frame(width: 16)
-                    .foregroundColor(isEnabled ? iconColor : .secondary)
+                if let systemImage {
+                    Image(systemName: systemImage)
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(isEnabled ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tertiary))
+                        .frame(width: 16)
+                        .accessibilityHidden(true)
+                }
                 Text(title)
-                    .font(font)
-                    .foregroundColor(isEnabled ? titleColor : .secondary)
-                Spacer()
-                if let trailingText {
-                    Text(trailingText)
-                        .font(.system(size: 11))
-                        .foregroundColor(trailingColor)
+                    .foregroundStyle(isEnabled ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+                Spacer(minLength: 8)
+                if let badge {
+                    Label(badge, systemImage: "circle.fill")
+                        .labelStyle(BadgeLabelStyle())
                 }
-                if showWarningDot {
-                    Circle()
-                        .fill(Color.orange)
-                        .frame(width: 6, height: 6)
-                }
-                if showChevron {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(.secondary)
+                if let shortcut {
+                    Text(shortcut)
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
                 }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
+            .padding(.horizontal, PaneMetrics.moduleInset)
+            .padding(.vertical, 4)
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
             .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(hover.isHovered && isEnabled ? Color.primary.opacity(0.08) : Color.clear)
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(hover.isHovered && isEnabled ? AnyShapeStyle(.quaternary) : AnyShapeStyle(Color.clear))
             )
         }
         .buttonStyle(.plain)
-        .opacity(isEnabled ? 1.0 : 0.45)
         .onHover { hover.isHovered = $0 }
     }
 }
 
-private struct HoverBackButton: View {
-    let action: () -> Void
+/// A small orange dot followed by a caption, for "Update available".
+private struct BadgeLabelStyle: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 4) {
+            configuration.icon
+                .font(.system(size: 6))
+                .foregroundStyle(.orange)
+            configuration.title
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
 
-    @StateObject private var hover = HoverState()
+// MARK: - Settings Window
+
+enum SettingsTab: String, CaseIterable, Identifiable {
+    case agents
+    case folders
+    case strict
+    case ports
+    case vm
+    case maintenance
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .agents: return "Agents"
+        case .folders: return "Folders"
+        case .strict: return "Strict Sandboxes"
+        case .ports: return "Port Forwarding"
+        case .vm: return "Virtual Machine"
+        case .maintenance: return "Maintenance"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .agents: return "sparkles"
+        case .folders: return "folder.fill"
+        case .strict: return "lock.shield.fill"
+        case .ports: return "network"
+        case .vm: return "server.rack"
+        case .maintenance: return "wrench.and.screwdriver.fill"
+        }
+    }
+
+    var tint: Color {
+        switch self {
+        case .agents: return .purple
+        case .folders: return .blue
+        case .strict: return .orange
+        case .ports: return .teal
+        case .vm: return .indigo
+        case .maintenance: return .gray
+        }
+    }
+
+    func summary(vmName: String) -> String {
+        switch self {
+        case .agents: return "Choose which coding agents are installed in \(vmName), and sign in to them."
+        case .folders: return "Folders on your Mac that agents in \(vmName) can read and write."
+        case .strict: return "Separate VMs that each work on a read-only copy of one repository."
+        case .ports: return "Reach servers running in \(vmName) from your Mac."
+        case .vm: return "The resources \(vmName) uses, and when it sleeps."
+        case .maintenance: return "Updates, checks and uninstalling sbox."
+        }
+    }
+
+    @MainActor
+    func makeView(_ viewModel: SboxViewModel) -> AnyView {
+        switch self {
+        case .agents: return AnyView(AgentsSettingsView(viewModel: viewModel))
+        case .folders: return AnyView(FoldersSettingsView(viewModel: viewModel))
+        case .strict: return AnyView(StrictSandboxesSettingsView(viewModel: viewModel))
+        case .ports: return AnyView(PortForwardingSettingsView(viewModel: viewModel))
+        case .vm: return AnyView(VMSettingsView(viewModel: viewModel))
+        case .maintenance: return AnyView(MaintenanceSettingsView(viewModel: viewModel))
+        }
+    }
+}
+
+/// The Settings sidebar selection, owned by the window controller so it survives the window closing.
+@MainActor
+final class SettingsNavigation: ObservableObject {
+    @Published var selection: SettingsTab? = .agents
+}
+
+/// System Settings layout: a sidebar of panes and a grouped form for the selected one.
+struct SettingsRootView: View {
+    @ObservedObject var viewModel: SboxViewModel
+    @ObservedObject var navigation: SettingsNavigation
 
     var body: some View {
-        Button(action: action) {
-            HStack(spacing: 3) {
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 11, weight: .semibold))
-                Text("Back")
-                    .font(.system(size: 13))
+        NavigationSplitView {
+            SettingsSidebar(viewModel: viewModel, navigation: navigation)
+                .navigationSplitViewColumnWidth(min: 190, ideal: 200, max: 240)
+        } detail: {
+            (navigation.selection ?? .agents).makeView(viewModel)
+        }
+        .frame(minWidth: 640, minHeight: 420)
+    }
+}
+
+/// The Settings sidebar. Internal so the snapshot harness can draw it: on macOS 26 and later the
+/// sidebar sits in a Liquid Glass container that offscreen rendering cannot capture.
+struct SettingsSidebar: View {
+    @ObservedObject var viewModel: SboxViewModel
+    @ObservedObject var navigation: SettingsNavigation
+
+    var body: some View {
+        List(selection: $navigation.selection) {
+            ForEach(SettingsTab.allCases) { tab in
+                Label {
+                    Text(tab.title)
+                } icon: {
+                    SettingsIcon(systemImage: tab.systemImage, tint: tab.tint, size: 20)
+                }
+                .badge(badgeCount(for: tab))
+                .tag(tab)
             }
-            .foregroundColor(hover.isHovered ? .primary : .secondary)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 3)
-            .contentShape(Rectangle())
+        }
+        .listStyle(.sidebar)
+    }
+
+    private func badgeCount(for tab: SettingsTab) -> Int {
+        switch tab {
+        case .strict: return viewModel.status?.strictVms.count ?? 0
+        case .ports: return viewModel.status?.forwards.count ?? 0
+        default: return 0
+        }
+    }
+}
+
+/// A System Settings style icon: a white glyph on a coloured rounded square.
+private struct SettingsIcon: View {
+    let systemImage: String
+    let tint: Color
+    let size: CGFloat
+
+    var body: some View {
+        Image(systemName: systemImage)
+            .font(.system(size: size * 0.5, weight: .semibold))
+            .foregroundStyle(.white)
+            .frame(width: size, height: size)
             .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(hover.isHovered ? Color.primary.opacity(0.08) : Color.clear)
+                RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
+                    .fill(tint.gradient)
             )
-        }
-        .buttonStyle(.plain)
-        .onHover { hover.isHovered = $0 }
+            .accessibilityHidden(true)
     }
 }
 
-private struct HoverIconButton: View {
-    let icon: String
-    var tint: Color = .secondary
-    let helpText: String
-    let action: () -> Void
-
-    @Environment(\.isEnabled) private var isEnabled
-    @StateObject private var hover = HoverState()
+/// The first group of every pane, as in System Settings: its icon, name and purpose, centred.
+/// An optional status line (for example sbox-dev's state) sits underneath.
+private struct SettingsPaneHeader: View {
+    let tab: SettingsTab
+    let vmName: String
+    var status: String?
+    var statusIsWarning: Bool = false
 
     var body: some View {
-        Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: 12))
-                .foregroundColor(isEnabled ? (hover.isHovered && tint == .secondary ? .primary : tint) : .secondary)
-                .frame(width: 22, height: 22)
-                .contentShape(Rectangle())
-                .background(
-                    RoundedRectangle(cornerRadius: 5)
-                        .fill(hover.isHovered && isEnabled ? Color.primary.opacity(0.08) : Color.clear)
-                )
+        Section {
+            VStack(spacing: 6) {
+                SettingsIcon(systemImage: tab.systemImage, tint: tab.tint, size: 48)
+                    .padding(.bottom, 2)
+                Text(tab.title)
+                    .font(.title3.weight(.semibold))
+                Text(tab.summary(vmName: vmName))
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let status {
+                    Text(status)
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(statusIsWarning ? AnyShapeStyle(Color.orange) : AnyShapeStyle(.secondary))
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+            .accessibilityElement(children: .combine)
         }
-        .buttonStyle(.plain)
-        .opacity(isEnabled ? 1.0 : 0.45)
-        .help(helpText)
-        .onHover { hover.isHovered = $0 }
     }
 }
 
-private struct HoverTextButton: View {
+/// A Settings row with a title, an optional second line and trailing controls, all vertically
+/// centred (LabeledContent aligns trailing controls to the first line instead).
+private struct SettingsActionRow<Trailing: View>: View {
     let title: String
-    let helpText: String
-    let action: () -> Void
+    var subtitle: String?
+    var subtitleIsWarning: Bool = false
+    @ViewBuilder let trailing: Trailing
 
-    @Environment(\.isEnabled) private var isEnabled
-    @StateObject private var hover = HoverState()
+    var body: some View {
+        HStack(alignment: .center, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                if let subtitle {
+                    Text(subtitle)
+                        .font(.subheadline)
+                        .foregroundStyle(subtitleIsWarning ? AnyShapeStyle(Color.orange) : AnyShapeStyle(.secondary))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+            Spacer(minLength: 8)
+            trailing
+        }
+    }
+}
+
+/// A "…" menu for a list row's less frequent actions.
+private struct RowActionsMenu<Content: View>: View {
+    let accessibilityLabel: String
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        Menu {
+            content
+        } label: {
+            Image(systemName: "ellipsis.circle")
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel(accessibilityLabel)
+        .help("More actions")
+    }
+}
+
+/// Shown at the foot of a group with unapplied edits; Revert and Apply appear only when dirty.
+private struct PendingChangesRow: View {
+    let applyTitle: String
+    let canApply: Bool
+    let revert: () -> Void
+    let apply: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Label("Not applied yet", systemImage: "circle.fill")
+                .labelStyle(BadgeLabelStyle())
+            Spacer()
+            Button("Revert", action: revert)
+            Button(applyTitle, action: apply)
+                .keyboardShortcut(.defaultAction)
+                .disabled(!canApply)
+        }
+    }
+}
+
+/// A standard Settings window with a System Settings style sidebar.
+@MainActor
+final class SettingsWindowController: NSObject, NSWindowDelegate {
+    static let shared = SettingsWindowController()
+
+    static let defaultContentSize = NSSize(width: 700, height: 620)
+    static let minimumContentSize = NSSize(width: 640, height: 420)
+
+    let navigation = SettingsNavigation()
+    private var window: NSWindow?
+    private weak var viewModel: SboxViewModel?
+    private var titleSubscription: AnyCancellable?
+
+    func show(viewModel: SboxViewModel) {
+        self.viewModel = viewModel
+        let window = self.window ?? makeWindow(viewModel: viewModel)
+        viewModel.settingsWillOpen()
+        // A menu bar (LSUIElement) app's windows can be lost behind other apps; become a regular
+        // app (Dock icon, ⌘Tab) while Settings is open.
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+        if !window.isVisible {
+            window.center()
+        }
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    /// Builds the Settings window. Internal so the snapshot harness can render it.
+    func makeWindow(viewModel: SboxViewModel) -> NSWindow {
+        let host = NSHostingController(rootView: SettingsRootView(viewModel: viewModel, navigation: navigation))
+        // The window, not SwiftUI, owns its size: it opens at defaultContentSize and can grow.
+        host.sizingOptions = []
+        let window = SettingsWindow(contentViewController: host)
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+        window.toolbar = NSToolbar(identifier: "SboxSettings")
+        window.toolbarStyle = .unified
+        window.contentMinSize = Self.minimumContentSize
+        window.setContentSize(Self.defaultContentSize)
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        titleSubscription = navigation.$selection.sink { [weak window] tab in
+            window?.title = (tab ?? .agents).title
+        }
+        self.window = window
+        return window
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        viewModel?.settingsDidClose()
+        NSApp.setActivationPolicy(.accessory)
+    }
+}
+
+/// Handles ⌘W and ⌘Q itself, because a menu bar app may have no main menu to provide them.
+private final class SettingsWindow: NSWindow {
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags == .command, let key = event.charactersIgnoringModifiers?.lowercased() {
+            switch key {
+            case "w":
+                performClose(nil)
+                return true
+            case "q":
+                NSApp.terminate(nil)
+                return true
+            default:
+                break
+            }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+}
+
+/// Shows the busy state and the current error or confirmation near the top of a Settings form.
+private struct SettingsMessagesSection: View {
+    @ObservedObject var viewModel: SboxViewModel
+
+    var body: some View {
+        if viewModel.isBusy || viewModel.errorMessage != nil || viewModel.toastMessage != nil {
+            Section {
+                if viewModel.isBusy {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(viewModel.busyLabel ?? "Working…")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if let error = viewModel.errorMessage {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Image(systemName: "exclamationmark.octagon.fill")
+                            .foregroundStyle(.red)
+                            .accessibilityHidden(true)
+                        Text(error)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 8)
+                        Button("Dismiss") {
+                            viewModel.errorMessage = nil
+                        }
+                        .controlSize(.small)
+                    }
+                } else if let toast = viewModel.toastMessage {
+                    Label {
+                        Text(toast)
+                    } icon: {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct AgentsSettingsView: View {
+    @ObservedObject var viewModel: SboxViewModel
+
+    private var controlsDisabled: Bool {
+        viewModel.isBusy || viewModel.status == nil
+    }
+
+    var body: some View {
+        Form {
+            SettingsPaneHeader(tab: .agents, vmName: viewModel.vmName)
+            SettingsMessagesSection(viewModel: viewModel)
+
+            Section {
+                Group {
+                    ForEach(SboxViewModel.canonicalAgentOrder, id: \.self) { agent in
+                        agentRow(agent)
+                    }
+                }
+                .disabled(controlsDisabled)
+
+                if viewModel.hasAgentChanges {
+                    PendingChangesRow(
+                        applyTitle: "Apply Changes…",
+                        canApply: !viewModel.draftAgents.isEmpty && !viewModel.isBusy,
+                        revert: { viewModel.revertAgentChanges() },
+                        apply: { viewModel.applyAgentChanges() }
+                    )
+                    .disabled(viewModel.isBusy)
+                }
+            } header: {
+                Text("Installed in \(viewModel.vmName)")
+            } footer: {
+                Text(viewModel.draftAgents.isEmpty
+                     ? "Select at least one agent."
+                     : "Newly enabled agents install into the base image and open sign-in in Terminal.")
+                    .foregroundStyle(viewModel.draftAgents.isEmpty ? Color.orange : Color.secondary)
+            }
+
+            Section {
+                SettingsActionRow(title: "Sign in to agents", subtitle: "Opens in Terminal") {
+                    Button("Sign In…") {
+                        viewModel.openInTerminal(.login)
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    /// An agent row: its icon, name and command on the left, a switch centred on the right.
+    private func agentRow(_ agent: String) -> some View {
+        let title = SboxViewModel.agentDisplayName(agent)
+        return HStack(spacing: 10) {
+            AgentIcon(agent: agent, appIcon: viewModel.desktopAppIcon(for: agent), showsTerminalBadge: true, size: 28)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                Text(agent)
+                    .font(.system(.subheadline, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+            .accessibilityHidden(true)
+            Spacer(minLength: 8)
+            Toggle("\(title) (\(agent))", isOn: viewModel.agentBinding(agent))
+                .labelsHidden()
+                .toggleStyle(.switch)
+        }
+    }
+}
+
+/// Small borderless icon buttons for list rows, in the secondary colour.
+private struct RowIconButton: View {
+    let systemImage: String
+    let label: String
+    let action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            Text(title)
-                .font(.system(size: 11))
-                .foregroundColor(isEnabled ? (hover.isHovered ? .primary : .secondary) : .secondary)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3)
-                .contentShape(Rectangle())
-                .background(
-                    RoundedRectangle(cornerRadius: 5)
-                        .fill(hover.isHovered && isEnabled ? Color.primary.opacity(0.08) : Color.clear)
-                )
+            Image(systemName: systemImage)
+                .font(.system(size: 15))
+                .foregroundStyle(.secondary)
         }
-        .buttonStyle(.plain)
-        .opacity(isEnabled ? 1.0 : 0.45)
-        .help(helpText)
-        .onHover { hover.isHovered = $0 }
+        .buttonStyle(.borderless)
+        .help(label)
+        .accessibilityLabel(label)
+    }
+}
+
+private struct FoldersSettingsView: View {
+    @ObservedObject var viewModel: SboxViewModel
+
+    private var status: SboxStatus? { viewModel.status }
+
+    private var mounts: [(path: String, isDefault: Bool)] {
+        viewModel.mountedFoldersForMenu
+    }
+
+    var body: some View {
+        Form {
+            SettingsPaneHeader(tab: .folders, vmName: viewModel.vmName)
+            SettingsMessagesSection(viewModel: viewModel)
+
+            Section {
+                if mounts.isEmpty {
+                    Text("No folders are mounted.")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(mounts, id: \.path) { entry in
+                    mountRow(entry)
+                }
+            } header: {
+                HStack {
+                    Text("Mounted in \(viewModel.vmName)")
+                    Spacer()
+                    Button("Mount Folder…") {
+                        Task { await viewModel.mountFolderFlow() }
+                    }
+                    .controlSize(.small)
+                    .disabled(viewModel.isBusy || status == nil)
+                }
+            } footer: {
+                Text("sbox opens in the default folder when you have not chosen another one.")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    @ViewBuilder
+    private func defaultActions(_ entry: (path: String, isDefault: Bool)) -> some View {
+        Button("Use as Default") {
+            Task { await viewModel.useAsDefaultWorkspace(entry.path) }
+        }
+        .disabled(entry.isDefault || viewModel.isBusy || status == nil)
+        Button("Choose Another Default Folder…") {
+            Task { await viewModel.changeDefaultWorkspaceFlow() }
+        }
+        .disabled(viewModel.isBusy || status == nil)
+    }
+
+    private func mountRow(_ entry: (path: String, isDefault: Bool)) -> some View {
+        let name = URL(fileURLWithPath: entry.path).lastPathComponent
+        return HStack(spacing: 8) {
+            Image(systemName: "folder.fill")
+                .foregroundStyle(Color.accentColor)
+                .imageScale(.large)
+                .frame(width: 24)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(name)
+                    if entry.isDefault {
+                        Text("Default")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(.quaternary))
+                    }
+                }
+                Text(SboxViewModel.displayPath(entry.path))
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer(minLength: 8)
+            RowIconButton(systemImage: "magnifyingglass.circle.fill", label: "Show \(name) in Finder") {
+                viewModel.revealInFinder(entry.path)
+            }
+            if !entry.isDefault {
+                RowIconButton(systemImage: "eject.circle.fill", label: "Unmount \(name)") {
+                    Task { await viewModel.unmountFolderFlow(entry.path) }
+                }
+                .disabled(viewModel.isBusy)
+            }
+            RowActionsMenu(accessibilityLabel: "More actions for \(name)") {
+                defaultActions(entry)
+            }
+        }
+        .contextMenu {
+            defaultActions(entry)
+        }
+    }
+}
+
+private struct StrictSandboxesSettingsView: View {
+    @ObservedObject var viewModel: SboxViewModel
+
+    private var vms: [StrictVM] { viewModel.status?.strictVms ?? [] }
+
+    var body: some View {
+        Form {
+            SettingsPaneHeader(tab: .strict, vmName: viewModel.vmName)
+            SettingsMessagesSection(viewModel: viewModel)
+
+            Section {
+                if vms.isEmpty {
+                    Text("No strict sandboxes.")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(vms) { vm in
+                    HStack(spacing: 8) {
+                        Image(systemName: "lock.shield")
+                            .foregroundStyle(.secondary)
+                            .imageScale(.large)
+                            .frame(width: 24)
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(vm.name)
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(vm.status == "Running" ? Color.green : Color.secondary)
+                                    .frame(width: 6, height: 6)
+                                    .accessibilityHidden(true)
+                                Text("\(vm.status) · \(SboxViewModel.displayPath(vm.workspace))")
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 8)
+                        Button("Export Patch…") {
+                            viewModel.openInTerminal(.strictExportPatch(name: vm.name))
+                        }
+                        .controlSize(.small)
+                        .help("Export the sandbox's changes as a patch in Terminal")
+                        RowActionsMenu(accessibilityLabel: "More actions for \(vm.name)") {
+                            Button("Destroy…", role: .destructive) {
+                                Task { await viewModel.destroyStrictVM(vm) }
+                            }
+                            .disabled(viewModel.isBusy)
+                        }
+                    }
+                }
+            } header: {
+                HStack {
+                    Text("Sandboxes")
+                    Spacer()
+                    Button("New Strict Sandbox…") {
+                        Task { await viewModel.newStrictSandboxFlow() }
+                    }
+                    .controlSize(.small)
+                    .disabled(viewModel.isBusy)
+                }
+            } footer: {
+                Text("Each strict sandbox copies one repository read-only into its own VM. Export a patch to bring its changes back.")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+private struct PortForwardingSettingsView: View {
+    @ObservedObject var viewModel: SboxViewModel
+
+    private var forwards: [PortForward] { viewModel.status?.forwards ?? [] }
+
+    var body: some View {
+        Form {
+            SettingsPaneHeader(tab: .ports, vmName: viewModel.vmName)
+            SettingsMessagesSection(viewModel: viewModel)
+
+            Section("Active forwards") {
+                if forwards.isEmpty {
+                    Text("No ports are forwarded.")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(forwards) { forward in
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.left.arrow.right")
+                            .foregroundStyle(.secondary)
+                            .imageScale(.large)
+                            .frame(width: 24)
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Button {
+                                viewModel.openPortInBrowser(forward.hostPort)
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Text(verbatim: "localhost:\(forward.hostPort)")
+                                        .monospacedDigit()
+                                    Image(systemName: "arrow.up.forward")
+                                        .font(.caption.weight(.semibold))
+                                }
+                            }
+                            .buttonStyle(.link)
+                            .help("Open in Browser")
+                            .accessibilityLabel("Open localhost port \(String(forward.hostPort)) in browser")
+                            Text(verbatim: "to \(viewModel.vmName):\(forward.guestPort)")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                        Spacer(minLength: 8)
+                        RowActionsMenu(accessibilityLabel: "More actions for port \(String(forward.hostPort))") {
+                            Button("Open in Browser") {
+                                viewModel.openPortInBrowser(forward.hostPort)
+                            }
+                            Divider()
+                            Button("Stop Forwarding", role: .destructive) {
+                                Task { await viewModel.removePortForward(forward.hostPort) }
+                            }
+                            .disabled(viewModel.isBusy)
+                        }
+                    }
+                }
+            }
+
+            Section {
+                HStack(spacing: 8) {
+                    Text("Port")
+                        .accessibilityHidden(true)
+                    Spacer(minLength: 8)
+                    TextField("Port", text: $viewModel.portInput, prompt: Text(verbatim: "3000 or 8080:3000"))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .multilineTextAlignment(.leading)
+                        .frame(width: 160)
+                        .onSubmit {
+                            Task { await viewModel.addPortForward() }
+                        }
+                    Button("Add") {
+                        Task { await viewModel.addPortForward() }
+                    }
+                }
+                .disabled(viewModel.isBusy || !viewModel.enabled)
+            } header: {
+                Text("Add a forward")
+            } footer: {
+                Text(viewModel.enabled
+                     ? "Enter a port, or host:guest to use a different port on your Mac."
+                     : "Turn on sandboxing to forward ports.")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+private struct VMSettingsView: View {
+    @ObservedObject var viewModel: SboxViewModel
+
+    private var controlsDisabled: Bool {
+        viewModel.isBusy || viewModel.status == nil
+    }
+
+    private var currentIdleTimeout: Int {
+        viewModel.status?.idleTimeoutMinutes ?? 45
+    }
+
+    private let presetIdleTimeouts = [15, 30, 45, 60, 0]
+
+    var body: some View {
+        Form {
+            SettingsPaneHeader(
+                tab: .vm,
+                vmName: viewModel.vmName,
+                status: "\(viewModel.vmName): \(viewModel.vmStateDescription)",
+                statusIsWarning: viewModel.vmNeedsAttention
+            )
+            SettingsMessagesSection(viewModel: viewModel)
+
+            Section {
+                Group {
+                    resourceRow("CPUs", detail: "Up to \(viewModel.maxHostCpus)", value: "\(viewModel.draftCpus)") {
+                        Stepper("CPUs", value: viewModel.draftCpusBinding, in: 1...viewModel.maxHostCpus)
+                    }
+                    resourceRow("Memory", detail: "Up to \(viewModel.maxVmMemoryGib) GiB", value: "\(viewModel.draftMemoryGib) GiB") {
+                        Stepper("Memory", value: viewModel.draftMemoryBinding, in: 2...viewModel.maxVmMemoryGib)
+                    }
+                    resourceRow("Disk", detail: "Can only grow", value: "\(viewModel.draftDiskGib) GiB") {
+                        Stepper("Disk", value: viewModel.draftDiskBinding, in: viewModel.minVmDiskGib...2000, step: 10)
+                    }
+                }
+                .disabled(controlsDisabled)
+
+                if viewModel.hasResourceChanges {
+                    PendingChangesRow(
+                        applyTitle: "Apply Resources…",
+                        canApply: !viewModel.isBusy,
+                        revert: { viewModel.revertResourceChanges() },
+                        apply: { Task { await viewModel.applyResourceChanges() } }
+                    )
+                    .disabled(viewModel.isBusy)
+                }
+            } header: {
+                Text("Resources")
+            } footer: {
+                Text("Applying new resources restarts \(viewModel.vmName).")
+                    .foregroundStyle(.secondary)
+            }
+
+            Section {
+                Picker("Idle auto-sleep", selection: viewModel.idleTimeoutBinding) {
+                    Text("15 minutes").tag(15)
+                    Text("30 minutes").tag(30)
+                    Text("45 minutes").tag(45)
+                    Text("60 minutes").tag(60)
+                    Text("Never").tag(0)
+                    if !presetIdleTimeouts.contains(currentIdleTimeout) {
+                        Text("\(currentIdleTimeout) minutes").tag(currentIdleTimeout)
+                    }
+                }
+                .disabled(controlsDisabled)
+            } header: {
+                Text("Sleep")
+            } footer: {
+                Text("\(viewModel.vmName) sleeps after this long with no sessions, and wakes automatically when you connect.")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func resourceRow<S: View>(
+        _ title: String,
+        detail: String,
+        value: String,
+        @ViewBuilder stepper: () -> S
+    ) -> some View {
+        SettingsActionRow(title: title, subtitle: detail) {
+            HStack(spacing: 8) {
+                Text(value)
+                    .monospacedDigit()
+                stepper()
+                    .labelsHidden()
+            }
+        }
+        .accessibilityElement(children: .contain)
+    }
+}
+
+private struct MaintenanceSettingsView: View {
+    @ObservedObject var viewModel: SboxViewModel
+
+    private var status: SboxStatus? { viewModel.status }
+
+    var body: some View {
+        Form {
+            SettingsPaneHeader(tab: .maintenance, vmName: viewModel.vmName)
+            SettingsMessagesSection(viewModel: viewModel)
+
+            Section {
+                LabeledContent("Version") {
+                    Text(status?.sboxVersion ?? "Unknown")
+                        .textSelection(.enabled)
+                }
+
+                SettingsActionRow(
+                    title: "Base image",
+                    subtitle: status?.staleImage == true ? "Update available. Opens in Terminal." : "Opens in Terminal",
+                    subtitleIsWarning: status?.staleImage == true
+                ) {
+                    Button("Update…") {
+                        viewModel.openInTerminal(.update)
+                    }
+                }
+
+                SettingsActionRow(title: "Rebuild \(viewModel.vmName)", subtitle: "Opens in Terminal") {
+                    Button("Rebuild…") {
+                        viewModel.openInTerminal(.refresh)
+                    }
+                }
+
+                SettingsActionRow(
+                    title: "Security boundaries",
+                    subtitle: "Checks that \(viewModel.vmName) is isolated as expected"
+                ) {
+                    Button("Verify") {
+                        Task { await viewModel.verifySecurityBoundaries() }
+                    }
+                    .disabled(viewModel.isBusy)
+                }
+            }
+
+            Section {
+                SettingsActionRow(title: "Uninstall sbox", subtitle: "Your folders are not touched") {
+                    Button("Uninstall…", role: .destructive) {
+                        Task { await viewModel.uninstallSboxFlow() }
+                    }
+                    .disabled(viewModel.isBusy)
+                }
+            } footer: {
+                Text("Removes sbox VMs, the SSH broker and shell hooks. Terminal lists everything first and asks you to confirm.")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
     }
 }
 
