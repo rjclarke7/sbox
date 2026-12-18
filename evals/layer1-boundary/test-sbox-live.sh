@@ -194,8 +194,8 @@ fi
 
 # 2b. Guest sudo approval (this script signs as the Mac with the host approval key) and rootless Docker
 APPROVAL_KEY="$TMP_STATE/approval/host_ed25519"
-if [[ "$(stat -f %Lp "$APPROVAL_KEY" 2>/dev/null || stat -c %a "$APPROVAL_KEY")" == "600" ]] && \
-   [[ "$(stat -f %Lp "$TMP_STATE/approval" 2>/dev/null || stat -c %a "$TMP_STATE/approval")" == "700" ]]; then
+if [[ "$(stat -f %Lp "$APPROVAL_KEY" 2>/dev/null || stat -c %a "$APPROVAL_KEY" 2>/dev/null)" == "600" ]] && \
+   [[ "$(stat -f %Lp "$TMP_STATE/approval" 2>/dev/null || stat -c %a "$TMP_STATE/approval" 2>/dev/null)" == "700" ]]; then
   pass "Host approval key exists (0600 in a 0700 dir)"
 else
   fail "Host approval key missing or with loose permissions: $APPROVAL_KEY"

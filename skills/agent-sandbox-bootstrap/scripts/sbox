@@ -573,6 +573,23 @@ def lima_instance_status(target: str) -> Optional[str]:
     return None
 
 
+def _lima_instance_errors(target: str) -> str:
+    """Lima's own errors for an instance, formatted for an error message ('' when none)."""
+    r = subprocess.run(["limactl", "list", "--json"], capture_output=True, text=True)
+    for line in r.stdout.splitlines():
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if isinstance(obj, dict) and obj.get("name") == target:
+            errs = obj.get("errors") or []
+            if errs:
+                return "; errors: " + " | ".join(str(e) for e in errs)[:600]
+    if r.stderr.strip():
+        return "; limactl: " + r.stderr.strip().splitlines()[-1][:300]
+    return ""
+
+
 def refresh_control_master(inst: str) -> None:
     ssh_cfg = os.path.join(get_lima_home(), inst, "ssh.config")
     if os.path.isfile(ssh_cfg):
@@ -6237,8 +6254,12 @@ def _replace_base_instance(src: str, final: str, seal_path: str) -> None:
     _drop(stage)
     try:
         _run_checked(["limactl", "clone", "--tty=false", src, stage], capture=True)
-        if lima_instance_status(stage) != "Stopped":
-            raise StepFailedError(f"Staged image '{stage}' is not in a clean Stopped state; keeping existing '{final}'.")
+        st = lima_instance_status(stage)
+        if st != "Stopped":
+            raise StepFailedError(
+                f"Staged image '{stage}' is not in a clean Stopped state (Lima reports {st!r}"
+                f"{_lima_instance_errors(stage)}); keeping existing '{final}'."
+            )
     except BaseException:
         _drop(stage)
         raise
