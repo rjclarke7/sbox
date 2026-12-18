@@ -13,7 +13,13 @@ SHELL_HOOK_SRC="$SKILL_DIR/scripts/shell-hook.sh"
 
 export SBOX_NO_LAUNCHD=1
 
-TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/agent-sandbox-sbox-hook.XXXXXX")"
+# sbox refuses to mount anything under /private/var outside HOME (REVIEW.md S4), and the
+# default macOS TMPDIR is /var/folders/..., so test workspaces must live elsewhere.
+_tmp_base="${TMPDIR:-/tmp}"
+case "$(cd "$_tmp_base" && pwd -P)" in
+  /private/var/*|/var/*) _tmp_base="/tmp" ;;
+esac
+TMP_ROOT="$(mktemp -d "$_tmp_base/agent-sandbox-sbox-hook.XXXXXX")"
 BRK_STATE=""
 BRK_PID=""
 ECHO_PID=""
@@ -1313,6 +1319,8 @@ for directive in (
     "  IdentityAgent none",
     "  ForwardX11 no",
     "  ForwardX11Trusted no",
+    "  ClearAllForwardings yes",
+    "  SendEnv -*",
     "  ProxyCommand none",
     "  ProxyJump none",
     "  PermitLocalCommand no",
@@ -1431,7 +1439,10 @@ assert_contains "$SBOX_LAST_OUT" "strict" "sbox list labels --strict VM as stric
 rm -rf "$SBOX_LIMA/sbox-legacy-12345678" "$SBOX_STATE/instances/sbox-legacy-12345678.meta"
 
 # 10. sbox _broker --foreground unit test (short /tmp/sbox-b0-XXXX STATE_ROOT + TCP echo upstream)
-BRK_STATE="$(mktemp -d /tmp/sbox-b0-XXXXXX)"
+# Unix socket paths are limited to ~104 bytes on macOS: prefer $TMPDIR, fall back to /tmp when it is too long.
+_brk_base="${TMPDIR:-/tmp}"; _brk_base="${_brk_base%/}"
+if [ "${#_brk_base}" -gt 60 ]; then _brk_base="/tmp"; fi
+BRK_STATE="$(mktemp -d "$_brk_base/sbox-b0-XXXXXX")"
 chmod 0700 "$BRK_STATE"
 BRK_WS="$TMP_ROOT/brk-ws"
 mkdir -p "$BRK_WS"

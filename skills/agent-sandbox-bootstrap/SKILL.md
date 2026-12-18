@@ -15,13 +15,16 @@ Throughout these instructions, `<skill-dir>` means the directory containing this
 1. **Never freehand-generate `lima.yaml` or bootstrap scripts.** Always invoke `<skill-dir>/scripts/sbox`.
 2. **Never write host scripts, state, or Lima configs inside a project workspace.**
 3. **Always summarize the outcomes clearly and get explicit confirmation** before running `sbox setup`, `sbox install`, or `sbox update`.
-4. **Harness elevation & long-running steps:** `sbox setup` writes to `~/.local/bin` (unless Homebrew-managed), `~/.local/state`, `~/.ssh/config`, `~/Library/LaunchAgents`, and shell RC files, and builds the base VMs over the network (typically **2–4 minutes** on a cold run). Request host/network elevation before running it, use a long timeout (or run in the background), and report progress rather than retrying prematurely.
+4. **Harness elevation & long-running steps:** `sbox setup` writes to `~/.local/bin` (unless Homebrew-managed), `~/.local/state`, `~/.ssh/config`, `~/Library/LaunchAgents`, and shell RC files, and builds the base VMs over the network (typically **2–4 minutes** on a cold run). Request host/network elevation before running it, use a long timeout (or run in the background), and report progress rather than retrying prematurely. "Request elevation" means asking the user to approve it in the harness, never disabling or working round the harness sandbox yourself.
+5. **Confirm before any other state-changing `sbox` command.** Explain the effect and get explicit confirmation before `sbox uninstall`, `sbox destroy`, `sbox refresh` (wipes VM-local state), `sbox mount` / `sbox unmount` / `sbox config --restart` (restart `sbox-dev` and end every session in it) and `sbox off`.
+6. **Never bypass the sandbox on the user's behalf.** Do not run `sbox off`, `sbox --host <agent>`, `command <agent>` or a host agent binary by full path to get round a sandbox limit, and do not edit `shell-hook.sh`, the `# >>> agent-sandbox` rc blocks, `~/.local/state/agent-sandbox/config.json` or the `# >>> sbox ssh >>>` block in `~/.ssh/config`. If something needs host access, stop and tell the user.
+7. **Say plainly that the current session is not sandboxed.** Setup only routes agents started from new terminals. After setup, `sbox on` or `sbox agents set`, tell the user that every terminal and agent session already open (including the one running this skill) still runs on the host until it is closed and reopened.
 
 ---
 
 ## Step 1 — Brief Orientation & Prerequisite Check
 Open with a 2-sentence plain-English explanation:
-> This sets up an isolated Linux sandbox on your Mac where **Antigravity Desktop**, **Antigravity IDE**, and CLI coding agents (`claude`, `agy`, `codex`) can run freely—with their own Docker and dev tools, zero access to your host home folder (`~`), SSH keys, or cloud credentials, and local network access blocked by default. You can mount only the project folders you choose, flip sandboxing ON or OFF globally from a Menu Bar padlock (`🔒`/`🔓`) or terminal, and use `--strict` read-only sandboxes for untrusted repos.
+> This sets up an isolated Linux sandbox on your Mac where **Antigravity Desktop**, **Antigravity IDE**, and CLI coding agents (`claude`, `agy`, `codex`) can run freely—with their own Docker and dev tools. The sandbox can see only the folders you mount (the rest of your home folder, SSH keys and cloud credentials stay on the Mac), and local network access is blocked by default. You choose which project folders to mount, flip sandboxing ON or OFF globally from a Menu Bar padlock (`🔒`/`🔓`) or terminal, and use `--strict` read-only sandboxes for untrusted repos.
 
 Before asking setup questions (unless exporting a script for another Mac), check host prerequisites:
 - **Apple Silicon macOS** (`uname -m` must be `arm64`, macOS 13+).
@@ -68,6 +71,7 @@ Skip any question the user already answered. Keep questions outcome-focused:
 
 3. **Prompt the user for their one-time terminal sign-in & wrap up with a short cheat sheet:**
    - If `--no-shell-hook` was chosen and `~/.local/bin` is not on `$PATH`, note they can add `export PATH="$HOME/.local/bin:$PATH"` or run `~/.local/bin/sbox`.
+   - Tell the user clearly: **terminals and agent sessions that were already open, including this one, are not sandboxed.** Close them and open new ones; check with `type claude` (it should say "shell function").
    - Tell the user to open a new terminal tab and run **`sbox login`** once: it asks which sign-in method to use per agent (Claude subscription/Console/SSO, ChatGPT browser/device/API key, Google code paste), signs in inside `sbox-base` (opening localhost callback ports only during login), re-seals `sbox-base`, and syncs logins to `sbox-dev`.
    - **Connecting Antigravity Desktop & Antigravity IDE:** Point Remote-SSH at **`sbox`** (already configured at the top of `~/.ssh/config`) and open `~/sbox-workspace` or any folder you mount.
    - **Everyday commands:**
@@ -75,7 +79,7 @@ Skip any question the user already answered. Keep questions outcome-focused:
      - `sbox mount [dir]` / `sbox unmount [dir]` / `sbox mounts` — Mount or unmount folders in `sbox-dev`
      - `claude` / `agy` / `codex` *(with shell hook ON)* or `sbox claude` / `sbox` — Run inside `sbox-dev`
      - `sbox --host <claude|agy|codex>` — One-shot unsandboxed host run without turning off global sandboxing
-     - `sbox --strict [claude]` & `sbox --strict export-patch [--out <dir>]` — Per-repo read-only, zero-credential sandbox for untrusted repos
+     - `sbox --strict [claude]` & `sbox --strict export-patch [--out <dir>]` — Per-repo VM with a read-only mount and no stored sign-ins, for untrusted repos (agents start signed out)
      - `sbox forward 3000 [8080:8000 ...]` *(or `sbox forward add|remove|list`)* — Forward local dev servers to `127.0.0.1`
      - `sbox status` / `sbox config` / `sbox ui` / `sbox list` / `sbox refresh` / `sbox stop` / `sbox destroy` / `sbox login` / `sbox uninstall`
 

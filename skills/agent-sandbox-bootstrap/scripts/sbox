@@ -26,6 +26,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 from typing import Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 import urllib.parse
 import uuid
@@ -33,7 +34,7 @@ import uuid
 SBOX_VERSION = "0.3.1"
 MIN_LIMA_VERSION = "2.3.0"
 ALLOWED_AGENTS = ("claude", "codex", "agy")
-BASE_NAMES = ("sbox-base", "sbox-base-clean", "sbox-base-new", "sbox-base-next")
+BASE_NAMES = ("sbox-base", "sbox-base-clean", "sbox-base-new", "sbox-base-next", "sbox-base-stage", "sbox-base-clean-stage")
 DEV_INSTANCE = "sbox-dev"
 ALLOWED_LOCK_NAMES = frozenset({"sbox-dev", "base", "broker"})
 DESKTOP_AUTH_PATHS = (
@@ -391,6 +392,19 @@ def _sensitive_reason(path_real: str, home_real: str) -> Optional[str]:
     home_low = home_real.lower()
     if ws_low in SENSITIVE_EXACT_PATHS or any(_matches_prefix(ws_low, p) for p in SENSITIVE_PREFIX_PATHS):
         return f"Refusing to mount sensitive system path: {path_real}"
+    in_home = home_low != "/" and _matches_prefix(ws_low, home_low)
+    if not in_home:
+        for pfx in ("/private/var", "/var"):
+            if _matches_prefix(ws_low, pfx):
+                return f"Refusing to mount path under {pfx} (system and per-user temp/cache data): {path_real}"
+        if _matches_prefix(ws_low, "/opt"):
+            return f"Refusing to mount path under /opt (third-party system software): {path_real}"
+        if _matches_prefix(ws_low, "/users/shared"):
+            return f"Refusing to mount /Users/Shared (readable by every local user): {path_real}"
+        if ws_low.startswith("/users/") and not _matches_prefix(ws_low, home_low):
+            return f"Refusing to mount another user's home directory: {path_real}"
+        if ws_low.startswith("/volumes/") and "/" not in ws_low[len("/volumes/"):]:
+            return f"Refusing to mount the top level of an external disk (mount a subfolder instead): {path_real}"
     if ws_low == home_low:
         return f"Refusing to mount HOME directory directly: {path_real}"
     if home_low.startswith(ws_low + "/"):
@@ -523,7 +537,11 @@ _ACTIVE_LOCKS_GUARD = threading.Lock()
 
 @contextmanager
 def sbox_lock(name: str) -> Iterator[None]:
-    """Reentrant-per-thread, cross-process exclusive advisory flock on ${STATE_ROOT}/<name>.lock."""
+    """Reentrant-per-thread, cross-process exclusive advisory flock on ${STATE_ROOT}/<name>.lock.
+
+    Rule: never call broker_rpc() while holding the "sbox-dev" lock. The broker's disable, sleep,
+    wake and forward_add handlers take the same lock, so the RPC would block until it times out.
+    """
     if name not in ALLOWED_LOCK_NAMES:
         die(f"Invalid lock name: {name}")
     key = (threading.get_ident(), name)
@@ -573,12 +591,27 @@ def cli_session_lock() -> Iterator[None]:
     sessions_dir = os.path.join(get_state_root(), "sessions")
     os.makedirs(sessions_dir, mode=0o700, exist_ok=True)
     os.chmod(sessions_dir, 0o700)
-    lock_path = os.path.join(sessions_dir, f"{uuid.uuid4().hex}.lock")
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(lock_path, flags, 0o600)
+    # count_active_cli_sessions() unlinks lock files it can lock. If it unlinks ours between open()
+    # and flock(), we would hold a lock on an orphan inode that is never counted, so verify the
+    # path still names the inode we locked and retry otherwise.
+    fd = -1
+    lock_path = ""
+    for _attempt in range(5):
+        lock_path = os.path.join(sessions_dir, f"{uuid.uuid4().hex}.lock")
+        fd = os.open(lock_path, flags, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            if os.stat(lock_path).st_ino == os.fstat(fd).st_ino:
+                break
+        except OSError:
+            pass
+        os.close(fd)
+        fd = -1
+    if fd < 0:
+        die("Could not register CLI session lock (session file kept being removed).")
     try:
-        os.fchmod(fd, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
         yield
     finally:
         try:
@@ -1517,6 +1550,8 @@ def sync_ssh_config(mode: str, cfg: Optional[Dict[str, object]] = None) -> None:
         "  IdentityAgent none",
         "  ForwardX11 no",
         "  ForwardX11Trusted no",
+        "  ClearAllForwardings yes",
+        "  SendEnv -*",
         "  ProxyCommand none",
         "  ProxyJump none",
         "  PermitLocalCommand no",
@@ -1887,9 +1922,9 @@ def compute_target_dir(mode: str, pwd_canon: str, project_root: str, rel_path: s
 def print_tty_banner(target_dir: str, extra: str = "") -> None:
     if is_ui_tty():
         if extra:
-            sys.stderr.write(f"  ✓ Starting {extra} inside {target_dir}\n\n")
+            sys.stderr.write(f"  ✓ [sandboxed] Starting {extra} in the sbox VM at {target_dir}\n\n")
         else:
-            sys.stderr.write(f"  ✓ Entering shell inside {target_dir}\n\n")
+            sys.stderr.write(f"  ✓ [sandboxed] Entering a shell in the sbox VM at {target_dir}\n\n")
 
 
 def _unescape_findmnt(s: str) -> str:
@@ -2192,7 +2227,7 @@ done
 
 
 STRICT_STAGE_GUEST_PY = r'''
-import json, os, re, subprocess, sys
+import json, os, re, shutil, subprocess, sys
 
 dst = sys.argv[1]
 base_file = "/workspace-rw/.sbox-strict-base.json"
@@ -2245,11 +2280,28 @@ def reset_git_config(cfg_path):
             check=True,
         )
 
+def sanitise_modules(modules_dir):
+    # Submodule git dirs live under .git/modules/** and carry their own config and hooks.
+    for mroot, mdirs, mfiles in os.walk(modules_dir):
+        if "hooks" in mdirs or "hooks" in mfiles:
+            hp = os.path.join(mroot, "hooks")
+            if os.path.isdir(hp) and not os.path.islink(hp):
+                shutil.rmtree(hp, ignore_errors=True)
+            else:
+                os.unlink(hp)
+            if "hooks" in mdirs:
+                mdirs.remove("hooks")
+        if os.path.isfile(os.path.join(mroot, "HEAD")):
+            reset_git_config(os.path.join(mroot, "config"))
+
 for root, dirs, _files in os.walk(dst):
     if ".git" in dirs:
         gitdir = os.path.join(root, ".git")
         if os.path.isdir(gitdir) and not os.path.islink(gitdir):
             reset_git_config(os.path.join(gitdir, "config"))
+            mods = os.path.join(gitdir, "modules")
+            if os.path.isdir(mods) and not os.path.islink(mods):
+                sanitise_modules(mods)
             rel = os.path.relpath(root, "/workspace-rw")
             r = subprocess.run(
                 ["git", "-C", root, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "rev-parse", "--verify", "HEAD"],
@@ -2490,7 +2542,23 @@ def resolve_existing_project_vm(project_root: str, mode_flag: str) -> Tuple[str,
     raise AssertionError("unreachable")
 
 
-def ensure_dev_vm(cfg: Optional[Dict[str, object]] = None) -> str:
+def broker_touch() -> None:
+    """Tell the broker the dev VM was just used so its idle timer restarts. Never call under the sbox-dev lock."""
+    try:
+        broker_rpc("touch", timeout=2.0)
+    except Exception:
+        pass
+
+
+def ensure_dev_vm(cfg: Optional[Dict[str, object]] = None, touch: bool = True) -> str:
+    """Start/create sbox-dev. Callers already holding the sbox-dev lock pass touch=False and call broker_touch() after release."""
+    inst = _ensure_dev_vm_locked(cfg)
+    if touch:
+        broker_touch()
+    return inst
+
+
+def _ensure_dev_vm_locked(cfg: Optional[Dict[str, object]] = None) -> str:
     with sbox_lock("sbox-dev"):
         if cfg is None:
             cfg = load_config(fail_closed_on_corrupt=True)
@@ -2725,19 +2793,20 @@ def cmd_shell(args: List[str], mode_flag: str) -> int:
         return _run_interactive_subprocess(["limactl", "shell", "--workdir", target_dir, instance])
 
     cfg = load_config(fail_closed_on_corrupt=True)
-    ensure_dev_vm(cfg)
-    home_real = canonicalize_dir(os.path.expanduser("~"))
-    pwd_canon = canonicalize_dir(os.getcwd())
-    mounts: List[str] = [str(m) for m in cfg["mounts"]]  # type: ignore[attr-defined]
-    if is_path_mounted(pwd_canon, mounts) is not None:
-        host_dir = pwd_canon
-    else:
-        host_dir = canonicalize_dir(str(cfg["default_workspace"]))
-        sys.stderr.write(f"  Note: '{pwd_canon}' is not mounted in sbox-dev; entering default workspace ({host_dir}).\n")
-    guest_home = _get_guest_home(DEV_INSTANCE)
-    target_dir = _host_to_guest_dir(host_dir, home_real, guest_home)
-    print_tty_banner(target_dir)
+    # Register the session before booting so the broker idle loop cannot stop the VM under us.
     with cli_session_lock():
+        ensure_dev_vm(cfg)
+        home_real = canonicalize_dir(os.path.expanduser("~"))
+        pwd_canon = canonicalize_dir(os.getcwd())
+        mounts: List[str] = [str(m) for m in cfg["mounts"]]  # type: ignore[attr-defined]
+        if is_path_mounted(pwd_canon, mounts) is not None:
+            host_dir = pwd_canon
+        else:
+            host_dir = canonicalize_dir(str(cfg["default_workspace"]))
+            sys.stderr.write(f"  Note: '{pwd_canon}' is not mounted in sbox-dev; entering default workspace ({host_dir}).\n")
+        guest_home = _get_guest_home(DEV_INSTANCE)
+        target_dir = _host_to_guest_dir(host_dir, home_real, guest_home)
+        print_tty_banner(target_dir)
         return _run_interactive_subprocess(["limactl", "shell", "--workdir", target_dir, DEV_INSTANCE])
 
 
@@ -2772,25 +2841,26 @@ def cmd_agent(agent: str, args: List[str], mode_flag: str) -> int:
     mounts: List[str] = [str(m) for m in cfg["mounts"]]  # type: ignore[attr-defined]
     if is_path_mounted(pwd_canon, mounts) is None:
         die(f"Directory '{pwd_canon}' is not mounted in {DEV_INSTANCE}. Run 'sbox mount' or 'sbox --host {agent}'.")
-    ensure_dev_vm(cfg)
-    home_real = canonicalize_dir(os.path.expanduser("~"))
-    guest_home = _get_guest_home(DEV_INSTANCE)
-    target_dir = _host_to_guest_dir(pwd_canon, home_real, guest_home)
-
-    chk = subprocess.run(
-        ["limactl", "shell", "--tty=false", DEV_INSTANCE, "--", "command", "-v", agent],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    if chk.returncode != 0:
-        die(
-            f"Agent '{agent}' is not installed in '{DEV_INSTANCE}'. "
-            "Run 'sbox update --agents claude,codex,agy' and 'sbox refresh'."
-        )
-    print_tty_banner(target_dir, agent)
-    tty_args = ["--tty=false"] if not (sys.stdin.isatty() and sys.stdout.isatty()) else []
+    # Register the session before booting so the broker idle loop cannot stop the VM under us.
     with cli_session_lock():
+        ensure_dev_vm(cfg)
+        home_real = canonicalize_dir(os.path.expanduser("~"))
+        guest_home = _get_guest_home(DEV_INSTANCE)
+        target_dir = _host_to_guest_dir(pwd_canon, home_real, guest_home)
+
+        chk = subprocess.run(
+            ["limactl", "shell", "--tty=false", DEV_INSTANCE, "--", "command", "-v", agent],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if chk.returncode != 0:
+            die(
+                f"Agent '{agent}' is not installed in '{DEV_INSTANCE}'. "
+                "Run 'sbox update --agents claude,codex,agy' and 'sbox refresh'."
+            )
+        print_tty_banner(target_dir, agent)
+        tty_args = ["--tty=false"] if not (sys.stdin.isatty() and sys.stdout.isatty()) else []
         return _run_interactive_subprocess([
             "limactl", "shell", *tty_args, DEV_INSTANCE, "--",
             "bash", "-c", 'cd "$1" && shift && exec "$@"', "_", target_dir, agent, *args,
@@ -2818,12 +2888,13 @@ def cmd_exec(args: List[str], mode_flag: str) -> int:
     mounts: List[str] = [str(m) for m in cfg["mounts"]]  # type: ignore[attr-defined]
     if is_path_mounted(pwd_canon, mounts) is None:
         die(f"Directory '{pwd_canon}' is not mounted in {DEV_INSTANCE}. Run 'sbox mount' first.")
-    ensure_dev_vm(cfg)
-    home_real = canonicalize_dir(os.path.expanduser("~"))
-    guest_home = _get_guest_home(DEV_INSTANCE)
-    target_dir = _host_to_guest_dir(pwd_canon, home_real, guest_home)
-    tty_args = ["--tty=false"] if not (sys.stdin.isatty() and sys.stdout.isatty()) else []
+    # Register the session before booting so the broker idle loop cannot stop the VM under us.
     with cli_session_lock():
+        ensure_dev_vm(cfg)
+        home_real = canonicalize_dir(os.path.expanduser("~"))
+        guest_home = _get_guest_home(DEV_INSTANCE)
+        target_dir = _host_to_guest_dir(pwd_canon, home_real, guest_home)
+        tty_args = ["--tty=false"] if not (sys.stdin.isatty() and sys.stdout.isatty()) else []
         return _run_interactive_subprocess([
             "limactl", "shell", *tty_args, DEV_INSTANCE, "--",
             "bash", "-c", 'cd "$1" && shift && exec "$@"', "_", target_dir, *args,
@@ -3174,9 +3245,11 @@ def cmd_mount(args: List[str]) -> int:
             save_config(cfg)
             restarted = False
             if restart_opt == "yes":
-                ensure_dev_vm(cfg)
+                ensure_dev_vm(cfg, touch=False)
                 restarted = True
 
+    if restarted:
+        broker_touch()
     if json_out:
         sys.stdout.write(json.dumps({
             "status": "mounted",
@@ -3264,6 +3337,8 @@ def cmd_unmount(args: List[str]) -> int:
             save_config(cfg)
             restarted = False
 
+    if restarted:
+        broker_touch()
     if json_out:
         sys.stdout.write(json.dumps({
             "status": "unmounted",
@@ -3316,6 +3391,7 @@ def cmd_on(args: List[str]) -> None:
             if ensure_broker_hook():
                 broker_rpc("enable")
     sys.stdout.write("sbox is now ON.\n")
+    print_restart_sessions_notice()
 
 
 def cmd_off(args: List[str]) -> None:
@@ -3328,8 +3404,10 @@ def cmd_off(args: List[str]) -> None:
         cfg = load_config(fail_closed_on_corrupt=True)
         cfg["enabled"] = False
         save_config(cfg)
-        resp = broker_rpc("disable", timeout=15.0)
-        if resp is None or not resp.get("ok"):
+    # The broker's disable handler takes the sbox-dev lock itself, so send it after releasing ours.
+    resp = broker_rpc("disable", timeout=15.0)
+    if resp is None or not resp.get("ok"):
+        with sbox_lock("sbox-dev"):
             if lima_instance_status(DEV_INSTANCE) == "Running":
                 subprocess.run(["limactl", "stop", DEV_INSTANCE], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     sys.stdout.write("sbox is now OFF.\n")
@@ -3658,6 +3736,8 @@ def cmd_config(args: List[str]) -> int:
                 sync_ssh_config("install", updated)
         if new_idle is not None or port_changed or mounts_changed or restarted:
             broker_rpc("reload")
+    if restarted:
+        broker_touch()
 
     if json_out:
         sys.stdout.write(json.dumps({"status": "updated", "config": updated}, indent=2) + "\n")
@@ -3767,6 +3847,8 @@ def cmd_agents(args: List[str]) -> int:
                 "Shell hooks updated immediately for new terminals. "
                 "Run 'sbox update' anytime if you also want to slim the base image.\n"
             )
+    if prev_agents != new_agents:
+        print_restart_sessions_notice()
     return 0
 
 
@@ -3950,12 +4032,16 @@ class _SboxBroker:
             return "NotCreated"
         return lima_instance_status(DEV_INSTANCE) or "NotCreated"
 
-    def _stop_dev_vm_sync(self) -> None:
+    def _stop_dev_vm_sync(self, idle: bool = False) -> None:
         if self._test_upstream_port() is not None:
             return
         if not shutil.which("limactl"):
             return
         with sbox_lock("sbox-dev"):
+            # A CLI session may have registered while we waited for the lock (it holds its session
+            # lock across ensure_dev_vm). Idle-triggered stops must not kill a VM it just booted.
+            if idle and count_active_cli_sessions() > 0:
+                return
             if lima_instance_status(DEV_INSTANCE) == "Running":
                 subprocess.run(
                     ["limactl", "stop", DEV_INSTANCE],
@@ -4241,6 +4327,10 @@ class _SboxBroker:
             self.last_active_ts = time.monotonic()
             return {"ok": True, "vm_status": "Running"}
 
+        if method == "touch":
+            self.last_active_ts = time.monotonic()
+            return {"ok": True}
+
         if method == "sleep":
             await self._stop_all_forwards()
             async with self.wake_lock:
@@ -4414,6 +4504,7 @@ class _SboxBroker:
             _close_writer_graceful(writer)
 
     async def _idle_loop(self) -> None:
+        prev_vm_status = ""
         while not self.stop_event.is_set():
             try:
                 await asyncio.wait_for(self.stop_event.wait(), timeout=60.0)
@@ -4422,6 +4513,12 @@ class _SboxBroker:
                 pass
             try:
                 self._prune_forwards()
+                # A Stopped to Running transition seen here means something started the VM outside
+                # the broker; restart the idle timer so a long-stopped VM is not reaped immediately.
+                vm_now = await asyncio.to_thread(self._get_vm_status_sync)
+                if vm_now == "Running" and prev_vm_status != "Running":
+                    self.last_active_ts = time.monotonic()
+                prev_vm_status = vm_now
                 cli_sessions = await asyncio.to_thread(count_active_cli_sessions)
                 if self.active_connections or cli_sessions > 0 or self.forwards:
                     self.last_active_ts = time.monotonic()
@@ -4442,7 +4539,7 @@ class _SboxBroker:
                         continue
                     vm_st = await asyncio.to_thread(self._get_vm_status_sync)
                     if vm_st == "Running" and self._test_upstream_port() is None:
-                        await asyncio.to_thread(self._stop_dev_vm_sync)
+                        await asyncio.to_thread(self._stop_dev_vm_sync, True)
                         self.last_active_ts = time.monotonic()
             except Exception as exc:
                 sys.stderr.write(f"broker: idle check error: {exc}\n")
@@ -4636,8 +4733,47 @@ def cmd_ui(args: List[str]) -> int:
     return 0
 
 
+def _replace_base_instance(src: str, final: str, seal_path: str) -> None:
+    """Replace Lima instance 'final' with a clone of 'src' without losing 'final' if the clone fails.
+
+    The replacement is cloned and checked under '<final>-stage' first. Only then is the old instance
+    (and its seal, which would no longer match) removed and the final name re-cloned from the stage.
+    The caller writes the new seal last. A failure before the old instance is deleted leaves it and
+    its seal untouched.
+    """
+    stage = f"{final}-stage"
+
+    def _drop(name: str) -> None:
+        subprocess.run(["limactl", "stop", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["limactl", "delete", "--force", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    _drop(stage)
+    try:
+        _run_checked(["limactl", "clone", "--tty=false", src, stage], capture=True)
+        if lima_instance_status(stage) != "Stopped":
+            raise StepFailedError(f"Staged image '{stage}' is not in a clean Stopped state; keeping existing '{final}'.")
+    except BaseException:
+        _drop(stage)
+        raise
+    # Staged image verified: now swap it in.
+    try:
+        os.unlink(seal_path)
+    except OSError:
+        pass
+    _drop(final)
+    try:
+        _run_checked(["limactl", "clone", "--tty=false", stage, final], capture=True)
+    except StepFailedError as exc:
+        raise StepFailedError(
+            f"Failed to place new '{final}' (old image already removed). The staged image '{stage}' "
+            "will be discarded; 'sbox update' rebuilds it.",
+            exc.output,
+        )
+    _drop(stage)
+
+
 def _cleanup_base_new() -> None:
-    for tmp in ("sbox-base-new", "sbox-base-next"):
+    for tmp in ("sbox-base-new", "sbox-base-next", "sbox-base-stage", "sbox-base-clean-stage"):
         subprocess.run(["limactl", "stop", tmp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(["limactl", "delete", "--force", tmp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -4946,13 +5082,7 @@ def cmd_update(args: List[str]) -> Set[str]:
             clean_seal = os.path.join(state_root, "sbox-base-clean.seal")
 
             def _seal_clean() -> None:
-                try:
-                    os.unlink(clean_seal)
-                except OSError:
-                    pass
-                subprocess.run(["limactl", "stop", "sbox-base-clean"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                subprocess.run(["limactl", "delete", "--force", "sbox-base-clean"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                _run_checked(["limactl", "clone", "--tty=false", "sbox-base-new", "sbox-base-clean"], capture=True)
+                _replace_base_instance("sbox-base-new", "sbox-base-clean", clean_seal)
                 write_seal(
                     clean_seal, "sbox-base-clean", agents_clean, agent_versions, lima_yaml, contract_md, lima_version,
                     image_id=new_image_id, auth_id="",
@@ -5008,13 +5138,7 @@ def cmd_update(args: List[str]) -> Set[str]:
             carried_auth_id = (prev_auth_id or uuid.uuid4().hex[:16]) if auth_payload else ""
 
             def _seal_base() -> None:
-                try:
-                    os.unlink(base_seal)
-                except OSError:
-                    pass
-                subprocess.run(["limactl", "stop", "sbox-base"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                subprocess.run(["limactl", "delete", "--force", "sbox-base"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                _run_checked(["limactl", "clone", "--tty=false", clone_src, "sbox-base"], capture=True)
+                _replace_base_instance(clone_src, "sbox-base", base_seal)
                 if clone_src == "sbox-base-next":
                     subprocess.run(["limactl", "stop", "sbox-base-next"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     subprocess.run(["limactl", "delete", "--force", "sbox-base-next"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -5036,6 +5160,7 @@ def cmd_update(args: List[str]) -> Set[str]:
     hook_dst = os.path.join(state_root, "shell-hook.sh")
     if hook_src.is_file() and is_owned_regular_file(hook_dst):
         _install_file_atomic(str(hook_src), hook_dst, 0o600)
+        _refresh_existing_rc_hook_blocks()
 
     # Auto-rebuild SboxMenu.app if already installed and its sources changed, and sync broker version.
     app_dir = os.path.join(state_root, "SboxMenu.app")
@@ -5628,6 +5753,28 @@ def cmd_login(args: List[str], only_agents: Optional[Sequence[str]] = None) -> N
             sys.stdout.write(f"Sign-in propagation: {'; '.join(parts)}.\n")
 
 
+def _refresh_existing_rc_hook_blocks() -> None:
+    """Rewrite rc hook blocks that are already installed, so upgrades pick up block changes."""
+    for rc in (os.path.expanduser("~/.zshrc"), os.path.expanduser("~/.bashrc")):
+        try:
+            if not os.path.isfile(rc):
+                continue
+            with open(rc, "r", encoding="utf-8", errors="surrogateescape") as f:
+                if not any(line.rstrip("\r\n") == HOOK_START for line in f):
+                    continue
+        except OSError:
+            continue
+        edit_rc_file_for_hook("install", rc)
+
+
+def print_restart_sessions_notice() -> None:
+    """Tell the user that shells and agent sessions opened earlier keep their old routing."""
+    sys.stderr.write(
+        "Note: terminals and agent sessions that were already open keep their old routing and may still run "
+        "agents on this Mac. Close and reopen them (check with 'type claude': it should be a shell function).\n"
+    )
+
+
 def edit_rc_file_for_hook(mode: str, rc: str) -> None:
     if os.path.islink(rc) and not os.path.exists(rc):
         sys.stderr.write(f"WARNING: skipping broken symlink: {rc}\n")
@@ -5654,6 +5801,8 @@ def edit_rc_file_for_hook(mode: str, rc: str) -> None:
         '  _asb_hook="${AGENT_SANDBOX_STATE_ROOT:-$HOME/.local/state/agent-sandbox}/shell-hook.sh"',
         '  if [ -f "$_asb_hook" ] && [ -O "$_asb_hook" ] && [ ! -L "$_asb_hook" ]; then',
         '    . "$_asb_hook"',
+        "  else",
+        "    printf '%s\\n' \"agent-sandbox: shell hook not loaded ($_asb_hook missing or unsafe); claude/codex/agy will run on the host. Run 'sbox install' to repair.\" >&2",
         "  fi",
         "  unset _asb_hook",
         ";; esac",
@@ -6117,10 +6266,25 @@ def cmd_setup(args: List[str]) -> None:
             str(m) for m in cfg["mounts"]  # type: ignore[attr-defined]
             if not (str(m) == old_dw and not os.path.exists(str(m)))
         ]
+        old_mounts = [str(m) for m in cfg["mounts"]]  # type: ignore[attr-defined]
         cfg["default_workspace"] = dw_real
         cfg["mounts"] = normalize_mounts(existing_mounts, dw_real)
         if no_menubar:
             cfg["menubar_enabled"] = False
+        dev_st = lima_instance_status(DEV_INSTANCE) if shutil.which("limactl") else None
+        if dev_st is not None and [str(m) for m in cfg["mounts"]] != old_mounts:  # type: ignore[attr-defined]
+            # Apply the new mount set to the existing sbox-dev the same way cmd_config does, so
+            # validate_dev_vm_prestart does not fail on a config/lima mismatch. config.json is only
+            # saved once the Lima edit has succeeded. ensure_dev_vm (below) starts the VM again.
+            try:
+                if dev_st == "Running":
+                    abort_rc = _confirm_restart_if_needed(restart_opt="", json_out=False, target=dw_real)
+                    if abort_rc is not None:
+                        die("Setup aborted: sbox-dev must restart to apply the new workspace mounts (config.json unchanged).", code=abort_rc)
+                    _run_checked(["limactl", "stop", DEV_INSTANCE], capture=True)
+                _apply_lima_mounts(DEV_INSTANCE, [str(m) for m in cfg["mounts"]])  # type: ignore[attr-defined]
+            except StepFailedError as exc:
+                die(f"Could not apply the new workspace mounts to '{DEV_INSTANCE}': {exc.message}. config.json unchanged.")
         save_config(cfg)
 
     step_num += 1
@@ -6171,6 +6335,8 @@ def cmd_setup(args: List[str]) -> None:
         sys.stderr.write(
             f"  Terminal:          Open a new terminal tab for the shell hook, then run '{first_agent}' in any project\n"
             f"                     (or run 'sbox {first_agent}' / 'sbox').\n"
+            "  IMPORTANT:         Terminals and agent sessions that were already open (including the one that ran\n"
+            "                     setup) are NOT sandboxed. Close them and open new ones.\n"
         )
     else:
         sys.stderr.write(f"  Terminal:          Run 'sbox {first_agent}' (or 'sbox') inside any mounted project folder.\n")
@@ -6406,7 +6572,7 @@ def cmd_list(args: List[str]) -> None:
         elif name == "sbox-base-clean":
             mode = "base-clean"
             workspace = "-"
-        elif name in ("sbox-base-new", "sbox-base-next"):
+        elif name in ("sbox-base-new", "sbox-base-next", "sbox-base-stage", "sbox-base-clean-stage"):
             mode = "base-new"
             workspace = "-"
         elif name == DEV_INSTANCE:
@@ -6644,12 +6810,13 @@ def cmd_refresh(args: List[str], mode_flag: str) -> None:
             saved_desktop_auth = _export_dev_desktop_auth(DEV_INSTANCE)
 
         run_step(f"Removing old sandbox '{DEV_INSTANCE}'", lambda: rollback_clone(DEV_INSTANCE))
-        ensure_dev_vm(cfg)
+        ensure_dev_vm(cfg, touch=False)
         if saved_desktop_auth:
             _import_dev_desktop_auth(DEV_INSTANCE, saved_desktop_auth)
         refresh_dev_known_hosts()
         sync_ssh_config("install", cfg)
         broker_rpc("reload")
+    broker_touch()
 
 
 def cmd_stop(args: List[str], mode_flag: str) -> None:
@@ -6756,6 +6923,7 @@ _PATCH_BINARY_RE = re.compile(rb"^GIT binary patch(?:\s|$)")
 _PATCH_INDEX_RE = re.compile(rb"^index\s+[0-9a-fA-F]+\.\.[0-9a-fA-F]+\s+([0-9]+)(?:\s|$)")
 _PATCH_MODE_RE = re.compile(rb"^(?:new file mode|old mode|new mode|deleted file mode)\s+([0-9]+)(?:\s|$)")
 _ALLOWED_MODES = frozenset({0o100644, 0o100755})
+_MISE_CONFIG_RE = re.compile(r"^\.?mise(\..+)?\.toml\Z")
 
 
 def _check_octal_mode_str(mode_str: str, context: str) -> None:
@@ -6835,15 +7003,19 @@ def _check_patch_decoded_str(s: str, review_warnings: Set[str]) -> None:
             continue
         segs.append(part)
 
-    low_segs = [seg.lower() for seg in segs]
+    low_segs = [unicodedata.normalize("NFC", seg).casefold() for seg in segs]
     for seg in low_segs:
+        if seg.startswith(".") and not seg.isascii():
+            die(f"Unsafe patch rejected: non-ASCII dot-segment in path ({s})")
         if seg == ".git":
             die("Unsafe patch rejected: modifies .git/ internals")
-        if seg in (".envrc", ".mcp.json", ".gitmodules", ".mise.toml", "mise.toml", ".direnv"):
+        if seg in (".envrc", ".mcp.json", ".gitmodules", ".direnv", ".mise", ".zed", ".tool-versions",
+                   ".yarnrc.yml", ".npmrc", ".pnpmfile.cjs", ".yarnrc", ".yarn",
+                   "mise-tasks", ".mise-tasks", "pip.conf", "bunfig.toml") or _MISE_CONFIG_RE.match(seg):
             die(f"Unsafe patch rejected: modifies sensitive config ({seg})")
     for idx in range(len(low_segs) - 1):
         a, b = low_segs[idx], low_segs[idx + 1]
-        if a == ".vscode" and b in ("tasks.json", "mcp.json", "launch.json"):
+        if a == ".vscode" and b in ("tasks.json", "mcp.json", "launch.json", "settings.json"):
             die(f"Unsafe patch rejected: modifies sensitive config (.vscode/{b})")
         if a == ".claude" and ((b.startswith("settings") and b.endswith(".json")) or b == "hooks"):
             die(f"Unsafe patch rejected: modifies sensitive config (.claude/{b})")
@@ -6851,8 +7023,14 @@ def _check_patch_decoded_str(s: str, review_warnings: Set[str]) -> None:
             die("Unsafe patch rejected: modifies sensitive config (.cursor/mcp.json)")
         if a == ".codex" and b == "config.toml":
             die("Unsafe patch rejected: modifies sensitive config (.codex/config.toml)")
-        if a == ".gemini" and b == "mcp.json":
-            die("Unsafe patch rejected: modifies sensitive config (.gemini/mcp.json)")
+        if a == ".gemini" and b in ("mcp.json", "settings.json"):
+            die(f"Unsafe patch rejected: modifies sensitive config (.gemini/{b})")
+        if a == ".config" and b == "mise":
+            die("Unsafe patch rejected: modifies sensitive config (.config/mise/)")
+        if a == ".cargo" and b in ("config", "config.toml"):
+            die(f"Unsafe patch rejected: modifies sensitive config (.cargo/{b})")
+        if a == ".idea" and b == "runconfigurations":
+            die("Unsafe patch rejected: modifies sensitive config (.idea/runConfigurations/)")
     for idx in range(len(low_segs) - 2):
         a, b, c = low_segs[idx], low_segs[idx + 1], low_segs[idx + 2]
         if a == ".gemini" and b == "antigravity-cli" and c == "settings.json":
@@ -6875,7 +7053,7 @@ def _check_patch_decoded_str(s: str, review_warnings: Set[str]) -> None:
         warn_hit = True
     elif any(seg in (".agents", ".cursor", ".codex", ".husky", ".devcontainer", ".claude") for seg in low_segs):
         warn_hit = True
-    elif ".vscode/settings.json" in low_joined or ".gemini/settings.json" in low_joined or ".github/workflows/" in low_joined:
+    elif ".github/workflows/" in low_joined:
         warn_hit = True
     if warn_hit and joined:
         review_warnings.add(joined)
@@ -6903,20 +7081,83 @@ def validate_patch_file(patch_file: str) -> None:
     if os.path.getsize(patch_file) == 0:
         die(f"Patch file is empty: {patch_file}")
 
+    # Hunk-aware scan. Without an index/mode line in a section's extended header git
+    # apply takes the mode from the working tree, so a text hunk could retarget an
+    # existing symlink. Only lines in the header state count towards that; hunk
+    # content (counted via the @@ line) is never interpreted as headers.
+    state = "outside"  # outside | header | body | hunk
+    sec: Dict[str, bool] = {}
+    old_left = new_left = 0
+    hunk_re = re.compile(rb"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+
+    def _close_section() -> None:
+        if not sec:
+            return
+        has_mode = sec["index"] or sec["newdel"] or (sec["old"] and sec["new"])
+        if not has_mode and not (sec["rename"] and not sec["hunk"]):
+            die("Unsafe patch rejected: file section has no index or mode line (mode would come from the working tree)")
+
     with open(patch_file, "rb") as f:
         for raw_line in f:
             line = raw_line.rstrip(b"\r\n")
+            if state == "hunk":
+                if line[:1] in (b" ", b"") :
+                    old_left -= 1
+                    new_left -= 1
+                elif line[:1] == b"-":
+                    old_left -= 1
+                elif line[:1] == b"+":
+                    new_left -= 1
+                elif line[:1] != b"\\":
+                    die("Unsafe patch rejected: malformed hunk body")
+                if old_left < 0 or new_left < 0:
+                    die("Unsafe patch rejected: malformed hunk body")
+                if old_left == 0 and new_left == 0:
+                    state = "body"
+                continue
             if _PATCH_BINARY_RE.match(line):
                 die("Unsafe patch rejected: contains opaque GIT binary patch")
             if re.match(rb'^(?:diff --git|rename (?:from|to)|copy (?:from|to))\s+.*".*\\x[0-9a-fA-F]', line):
                 die("Unsafe patch rejected: unsupported hex escape in quoted path")
+            if line.startswith(b"diff --git "):
+                _close_section()
+                sec = {"index": False, "newdel": False, "old": False, "new": False, "rename": False, "hunk": False}
+                state = "header"
+                continue
+            hm = hunk_re.match(line)
+            if hm:
+                if state == "outside":
+                    die("Unsafe patch rejected: file header outside a diff --git section")
+                sec["hunk"] = True
+                old_left = int(hm.group(1)) if hm.group(1) is not None else 1
+                new_left = int(hm.group(2)) if hm.group(2) is not None else 1
+                state = "hunk" if (old_left or new_left) else "body"
+                continue
+            if line.startswith(b"@@"):
+                die("Unsafe patch rejected: malformed hunk header")
+            if state != "header":
+                if line.startswith(b"--- ") or line.startswith(b"+++ "):
+                    die("Unsafe patch rejected: file header outside a diff --git section")
+                continue
+            if re.match(rb"^(?:rename|copy) (?:from|to) ", line):
+                sec["rename"] = True
             m = _PATCH_INDEX_RE.match(line)
             if m:
+                sec["index"] = True
                 _check_octal_mode_str(m.group(1).decode("ascii"), "index")
                 continue
             m = _PATCH_MODE_RE.match(line)
             if m:
+                if line.startswith(b"new file mode") or line.startswith(b"deleted file mode"):
+                    sec["newdel"] = True
+                elif line.startswith(b"old mode"):
+                    sec["old"] = True
+                else:
+                    sec["new"] = True
                 _check_octal_mode_str(m.group(1).decode("ascii"), "file")
+    if state == "hunk":
+        die("Unsafe patch rejected: truncated hunk")
+    _close_section()
 
     abs_patch = os.path.abspath(patch_file)
     r = subprocess.run(
@@ -7207,6 +7448,11 @@ def cmd_export_patch(args: List[str], mode_flag: str) -> None:
         out_dir = os.path.join(state_root, inst, "patches")
     elif os.path.exists(out_dir) and not os.path.isdir(out_dir):
         die(f"export-patch --out must be a directory path (existing non-directory: {out_dir})")
+    else:
+        bad = _out_path_has_symlink_component(out_dir)
+        if bad:
+            die(f"Refusing export-patch --out with a symlinked path component: {bad}")
+        validate_out_not_in_dev_mounts(out_dir, "patches")
 
     r = subprocess.run(
         ["limactl", "shell", "--tty=false", inst, "--", "python3", "-c", EXPORT_PATCH_GUEST_PY],
@@ -7548,6 +7794,42 @@ def validate_out_path_safe(out_path: str, forbidden_roots: Sequence[str]) -> Non
             die(f"Refusing to write bootstrap script inside workspace/CWD ({root}). Choose a host path outside the workspace.")
 
 
+def _dev_mount_roots() -> List[str]:
+    """Canonical sbox-dev mounts from config; empty when sbox is not installed."""
+    if not os.path.lexists(os.path.join(get_state_root(), "config.json")):
+        return []
+    roots: List[str] = []
+    for m in load_config()["mounts"]:  # type: ignore[attr-defined]
+        try:
+            roots.append(canonicalize_dir(str(m)))
+        except SboxError:
+            roots.append(os.path.abspath(str(m)))
+    return roots
+
+
+def validate_out_not_in_dev_mounts(out_path: str, what: str) -> None:
+    out_real = _resolve_nonexistent_path_real(out_path)
+    for root in _dev_mount_roots():
+        if out_real == root or out_real.startswith(root.rstrip("/") + "/"):
+            die(
+                f"Refusing to write {what} inside sbox-dev mount ({root}): "
+                "the output would be writable from inside sbox-dev. Choose a host path outside every mount."
+            )
+
+
+def _out_path_has_symlink_component(out_path: str) -> Optional[str]:
+    abs_p = os.path.abspath(out_path)
+    cur = "/"
+    parts = [p for p in abs_p.split("/") if p]
+    for n, part in enumerate(parts):
+        cur = os.path.join(cur, part)
+        if n == 0 and cur in ("/var", "/tmp", "/etc"):
+            continue  # macOS firmlink-style system symlinks
+        if os.path.islink(cur):
+            return cur
+    return None
+
+
 def _parse_bootstrap_options(
     args: List[str],
     mode_flag: str,
@@ -7690,10 +7972,12 @@ def cmd_export_script(args: List[str], mode_flag: str) -> None:
         os.chmod(state_root, 0o700)
         out_path = os.path.join(state_root, "sbox-bootstrap.py")
         validate_out_path_safe(out_path, resolved_workspaces)
+        validate_out_not_in_dev_mounts(out_path, "bootstrap script")
     else:
         cwd_real = canonicalize_dir(os.getcwd())
         proj_real = find_git_root_safe(cwd_real)
         validate_out_path_safe(out_path, [*resolved_workspaces, cwd_real, proj_real])
+        validate_out_not_in_dev_mounts(out_path, "bootstrap script")
         parent = os.path.dirname(out_path)
         if parent:
             os.makedirs(parent, exist_ok=True)
