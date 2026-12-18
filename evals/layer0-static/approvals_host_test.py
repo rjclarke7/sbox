@@ -1,11 +1,12 @@
-"""Layer 0: host side of guest sudo approval (scripts/sbox) against the real guest core from lima-dev.yaml.
+"""Layer 0: host side of guest sudo approval (scripts/sbox) against the real guest core (assets/guest/sbox-approvald.py).
 
-Usage: approvals_host_test.py <sbox> <lima-dev.yaml> <tmpdir>. Prints one "ok <label>" or "BAD <label>" per check.
+Usage: approvals_host_test.py <sbox> <sbox-approvald.py> <tmpdir>. Prints one "ok <label>" or "BAD <label>" per check.
 Signatures are real (ssh-keygen); the relay is a fake that hands decisions straight to the guest's Core.
 """
 import asyncio, base64, hashlib, importlib.machinery, importlib.util, json, os, stat, subprocess, sys, threading, time
 
-sbox_path, yaml_path, tmp = sys.argv[1], sys.argv[2], sys.argv[3]
+sbox_path, approvald_path, tmp = sys.argv[1], sys.argv[2], sys.argv[3]
+sys.dont_write_bytecode = True  # never leave a __pycache__ next to assets/guest
 os.environ["AGENT_SANDBOX_STATE_ROOT"] = os.path.join(tmp, "state")
 os.environ["LIMA_HOME"] = os.path.join(tmp, "lima")
 os.makedirs(os.environ["AGENT_SANDBOX_STATE_ROOT"], mode=0o700, exist_ok=True)
@@ -20,13 +21,7 @@ def load(name, path):
 
 
 S = load("sbox_mod", sbox_path)
-text = open(yaml_path, encoding="utf-8").read()
-a = text.index("<<'SBOX_APPROVALD_EOF'\n") + len("<<'SBOX_APPROVALD_EOF'\n")
-b = text.index("\n      SBOX_APPROVALD_EOF\n", a)
-gpath = os.path.join(tmp, "approvald_guest.py")
-with open(gpath, "w", encoding="utf-8") as fh:
-    fh.write("\n".join(ln[6:] for ln in text[a:b].split("\n")) + "\n")
-G = load("approvald_guest", gpath)
+G = load("approvald_guest", approvald_path)
 G.VERIFY_DIR = os.path.join(tmp, "verify")
 
 results = []
@@ -406,6 +401,7 @@ asyncio.run(rpc_checks())
 fake_guest = os.path.join(tmp, "fake_guest.py")
 with open(fake_guest, "w") as fh:
     fh.write("""import importlib.machinery, importlib.util, json, sys
+sys.dont_write_bytecode = True  # never leave a __pycache__ next to assets/guest
 loader = importlib.machinery.SourceFileLoader("g", %r)
 spec = importlib.util.spec_from_loader("g", loader); G = importlib.util.module_from_spec(spec); loader.exec_module(G)
 G.VERIFY_DIR = %r
@@ -422,7 +418,7 @@ ok, err, rid = core.decide(json.loads(line))
 w({"type": "ack", "id": rid, "ok": ok, "error": err})
 w({"type": "resolved", "id": rid, "outcome": p.outcome or "cancelled"})
 sys.stdin.readline()
-""" % (gpath, G.VERIFY_DIR, VM, signers, BOOT))
+""" % (approvald_path, G.VERIFY_DIR, VM, signers, BOOT))
 
 
 async def relay_checks():

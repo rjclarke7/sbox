@@ -213,6 +213,7 @@ Shows what will be removed and asks to confirm before deleting tracked `sbox` VM
 ## 🗂️ Repository Layout & Verification
 
 - `skills/agent-sandbox-bootstrap/`: Canonical cross-harness Agent Skill (`SKILL.md`, `scripts/sbox`, `scripts/shell-hook.sh`, `menubar/`, `completions/`, `assets/lima-dev.yaml`, and security references)
+- `skills/agent-sandbox-bootstrap/assets/guest/`: Guest programs kept out of `lima-dev.yaml` (Lima copies that file into every instance): the sudo approval plugin source (`sbox_approval.c`), `sbox-approvald.py`, `sbox-status.sh`, `sbox-sudo-failsafe.sh` and the host-home mirror helper `sbox-apply-mounts.py`. Only `sbox update` delivers them, as a read-only mount on the temporary base VM; first-boot provisioning checks each file against the sha256 passed in `SBOX_GUEST_SHA256` and bakes it into `/usr/local/share/sbox/guest`, and the mount is removed before the base is sealed. Clones inherit the baked copy, and per-boot provisioning reinstalls from it after re-checking its `SHA256SUMS` (on a mismatch sudo is denied and the boot fails). Exported bootstrap scripts carry the same files and deliver them the same way.
 - `Formula/sbox.rb`: Homebrew formula template (synced automatically to `rjclarke7/homebrew-tap` on tagged releases via `.github/workflows/release.yml`)
 - `.github/workflows/`: Apple Silicon Layer 0 CI (`ci.yml`) and automated GitHub Release + Homebrew tap sync (`release.yml`)
 - `plugin.json` & `.claude-plugin/`: Native plugin manifests for Antigravity and Claude Code

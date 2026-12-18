@@ -454,6 +454,103 @@ def prepare_lima_yaml_for_host(yaml_content: str) -> str:
     return updated
 
 
+# Guest components (assets/guest) reach a guest only while a fresh image is built: the temporary
+# base VM of `sbox update`, or a VM made by an exported bootstrap script. They are copied to a new
+# private temp dir (never under the state root) that is mounted read-only at /mnt/sbox-guest-src
+# for first-boot provisioning, which checks them against SBOX_GUEST_SHA256 and bakes them into the
+# image. The mount is removed before the image is sealed or handed over, so clones never see it.
+GUEST_FILES = ("sbox_approval.c", "sbox-approvald.py", "sbox-status.sh", "sbox-sudo-failsafe.sh", "sbox-apply-mounts.py")
+
+
+def read_guest_files(skill_dir: Path) -> Dict[str, bytes]:
+    src = skill_dir / "assets" / "guest"
+    out: Dict[str, bytes] = {}
+    for name in GUEST_FILES:
+        p = src / name
+        if p.is_symlink() or not p.is_file():
+            die(f"Missing guest component: {p} (reinstall sbox)")
+        out[name] = p.read_bytes()
+    return out
+
+
+def guest_files_digest(guest_dir: Path) -> str:
+    """One sha256 over the guest components (for the seal); '' if any is missing."""
+    h = hashlib.sha256()
+    for name in GUEST_FILES:
+        p = guest_dir / name
+        if p.is_symlink() or not p.is_file():
+            return ""
+        h.update(name.encode("ascii") + b"\0" + hashlib.sha256(p.read_bytes()).hexdigest().encode("ascii") + b"\n")
+    return h.hexdigest()
+
+
+def stage_guest_files(files: Dict[str, bytes], state_root: str) -> Tuple[str, List[str]]:
+    """Write the guest components to a new private temp dir for the read-only build mount.
+
+    Returns (dir, extra `limactl create` args). The dir is never the state root or inside it.
+    """
+    tmp = os.path.realpath(tempfile.mkdtemp(prefix="sbox-guest-"))
+    root = os.path.realpath(state_root)
+    if tmp == root or tmp.startswith(root.rstrip("/") + "/") or root.startswith(tmp + "/"):
+        shutil.rmtree(tmp, ignore_errors=True)
+        die(f"Refusing to stage guest components at {tmp}: it overlaps the state root {root}")
+    sums: List[str] = []
+    for name in sorted(files):
+        path = os.path.join(tmp, name)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(files[name])
+        sums.append(f"{name}={hashlib.sha256(files[name]).hexdigest()}")
+    mount = {"location": tmp, "mountPoint": "/mnt/sbox-guest-src", "writable": False}
+    return tmp, ["--set", ".mounts += [" + json.dumps(mount) + "]", "--param", "SBOX_GUEST_SHA256=" + " ".join(sums)]
+
+
+def check_guest_build(inst: str, files: Dict[str, bytes]) -> str:
+    """In a freshly provisioned guest, check the baked guest components match `files`. Returns '' or an error."""
+    script = (
+        'fail() { echo "ERROR: $*" >&2; exit 1; }\n'
+        '[[ -f /etc/agent-sandbox-provisioned ]] || fail "first-boot provisioning did not complete"\n'
+        'cd /usr/local/share/sbox/guest || fail "guest components were not baked into the image"\n'
+        'sha256sum --quiet --strict -c SHA256SUMS || fail "baked guest components fail their sha256 check"\n'
+        '[[ "$(wc -l < SHA256SUMS)" -eq "$#" ]] || fail "baked guest manifest has the wrong number of entries"\n'
+        'for want in "$@"; do grep -qxF -- "$want" SHA256SUMS || fail "baked guest manifest lacks: $want"; done\n'
+        'cmp -s sbox_approval.c /usr/local/src/sbox/sbox_approval.c && cmp -s sbox-approvald.py /usr/local/sbin/sbox-approvald \\\n'
+        '  && cmp -s sbox-status.sh /usr/local/sbin/sbox-status && cmp -s sbox-sudo-failsafe.sh /usr/local/sbin/sbox-sudo-failsafe \\\n'
+        '  && cmp -s sbox-apply-mounts.py /usr/local/sbin/sbox-apply-mounts.py || fail "installed guest components differ from the baked copy"\n'
+        '[[ -f /usr/libexec/sbox/sbox_approval.so ]] || fail "the sudo approval plugin was not built"\n'
+    )
+    want = [f"{hashlib.sha256(files[n]).hexdigest()}  {n}" for n in sorted(files)]
+    r = subprocess.run(
+        ["limactl", "shell", "--tty=false", inst, "--", "bash", "-euo", "pipefail", "-c", script, "_", *want],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True,
+    )
+    if r.returncode != 0:
+        return f"Guest components in '{inst}' failed verification: " + ((r.stderr or r.stdout).strip() or f"exit {r.returncode}")
+    return ""
+
+
+def drop_guest_build_mount(inst: str, guest_dir: str, keep_mounts: Sequence[str]) -> str:
+    """Remove the read-only guest build mount from stopped instance `inst`. Returns '' or an error."""
+    cmd = ["limactl", "edit", "--tty=false"]
+    for m in keep_mounts:
+        cmd.extend(["--mount-only", m])
+    if not keep_mounts:
+        cmd.append("--mount-none")
+    cmd.append(inst)
+    r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    if r.returncode != 0:
+        return f"Could not remove the guest build mount from '{inst}': " + ((r.stderr or r.stdout).strip() or f"exit {r.returncode}")
+    cfg = os.path.join(get_lima_home(), inst, "lima.yaml")
+    try:
+        with open(cfg, "r", encoding="utf-8", errors="surrogateescape") as f:
+            text = f.read()
+    except OSError as exc:
+        return f"Could not read {cfg} to confirm the guest build mount is gone: {exc}"
+    if guest_dir in text:
+        return f"'{inst}' still lists the guest build mount {guest_dir} after removal"
+    return ""
+
+
 def _matches_prefix(low_path: str, prefix: str) -> bool:
     return low_path == prefix or low_path.startswith(prefix + "/")
 
@@ -558,15 +655,16 @@ def check_lima_version() -> str:
 # Lima 2.3.1's `limactl list --json` puts each instance's full config on one line and fails with
 # "bufio.Scanner: token too long" once that line passes 64 KiB, which lima-dev.yaml now does.
 # Ask only for the fields sbox reads, in the same one-JSON-object-per-line shape.
-LIMA_LIST_CMD = [
-    "limactl", "list", "--format",
-    '{"name":{{json .Name}},"status":{{json .Status}},"disk":{{json .Disk}},'
-    '"errors":[{{range $i, $e := .Errors}}{{if $i}},{{end}}{{json (printf "%v" $e)}}{{end}}]}',
-]
+def lima_list_cmd() -> List[str]:
+    return [
+        "limactl", "list", "--format",
+        '{"name":{{json .Name}},"status":{{json .Status}},"disk":{{json .Disk}},'
+        '"errors":[{{range $i, $e := .Errors}}{{if $i}},{{end}}{{json (printf "%v" $e)}}{{end}}]}',
+    ]
 
 
 def lima_instance_status(target: str) -> Optional[str]:
-    r = subprocess.run(LIMA_LIST_CMD, capture_output=True, text=True)
+    r = subprocess.run(lima_list_cmd(), capture_output=True, text=True)
     for line in r.stdout.splitlines():
         line = line.strip()
         if not line:
@@ -585,7 +683,7 @@ def lima_instance_status(target: str) -> Optional[str]:
 
 def _lima_instance_errors(target: str) -> str:
     """Lima's own errors for an instance, formatted for an error message ('' when none)."""
-    r = subprocess.run(LIMA_LIST_CMD, capture_output=True, text=True)
+    r = subprocess.run(lima_list_cmd(), capture_output=True, text=True)
     for line in r.stdout.splitlines():
         try:
             obj = json.loads(line)
@@ -1886,6 +1984,7 @@ def write_seal(
         "agents": agents_clean.split(","),
         "agent_versions": agent_versions,
         "lima_yaml_sha256": sha256_file(lima_yaml),
+        "guest_sha256": guest_files_digest(lima_yaml.parent / "guest"),
         "contract_sha256": sha256_file(contract_md),
         "lima_version": lima_version,
         "image_id": image_id or uuid.uuid4().hex[:16],
@@ -1927,6 +2026,9 @@ def check_base_seal(seal_file: str, base_name: str, lima_yaml: Path, contract_md
     stored_contract = data.get("contract_sha256") or ""
     if stored_yaml and stored_yaml != cur_yaml:
         sys.stderr.write(f"WARNING: Base VM '{base_name}' was built with an older lima-dev.yaml; run 'sbox update' to refresh.\n")
+    stored_guest = data.get("guest_sha256") or ""
+    if stored_guest and stored_guest != guest_files_digest(lima_yaml.parent / "guest"):
+        sys.stderr.write(f"WARNING: Base VM '{base_name}' was built with older guest components; run 'sbox update' to refresh.\n")
     if stored_contract and stored_contract != cur_contract:
         sys.stderr.write(f"WARNING: Base VM '{base_name}' was built with an older escalation contract; run 'sbox update' to refresh.\n")
 
@@ -4410,7 +4512,7 @@ def approval_candidates() -> List[Tuple[str, str]]:
     if not shutil.which("limactl"):
         return []
     try:
-        r = subprocess.run(LIMA_LIST_CMD, capture_output=True, text=True, timeout=30)
+        r = subprocess.run(lima_list_cmd(), capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.SubprocessError):
         return []
     found: List[Tuple[str, str]] = []
@@ -6487,10 +6589,12 @@ def cmd_update(args: List[str]) -> Set[str]:
         die(f"Missing audited template: {lima_yaml}")
     if not contract_md.is_file():
         die(f"Missing escalation contract: {contract_md}")
+    guest_files = read_guest_files(skill_dir)
 
     state_root = get_state_root()
     with sbox_lock("base"):
         _cleanup_base_new()
+        guest_src_dir = ""
 
         old_int = signal.getsignal(signal.SIGINT)
         old_term = signal.getsignal(signal.SIGTERM)
@@ -6512,10 +6616,12 @@ def cmd_update(args: List[str]) -> Set[str]:
             yaml_text = prepare_lima_yaml_for_host(lima_yaml.read_text(encoding="utf-8"))
             write_atomic(lima_config, yaml_text, mode=0o600, dir_mode=0o700)
 
+            # The only host-to-guest copy: assets/guest, read-only, on this temporary VM only.
+            guest_src_dir, guest_args = stage_guest_files(guest_files, state_root)
             run_step(
                 "Creating temporary base VM",
                 lambda: _run_checked(
-                    ["limactl", "create", "--tty=false", "--name", "sbox-base-new", "--mount-none", lima_config],
+                    ["limactl", "create", "--tty=false", "--name", "sbox-base-new", "--mount-none", *guest_args, lima_config],
                     capture=True,
                 ),
             )
@@ -6612,7 +6718,15 @@ def cmd_update(args: List[str]) -> Set[str]:
                     'rm -f "$HOME/.local/share/docker/engine-id" "$HOME/.config/docker/key.json"\n'
                 )
                 _run_checked(["limactl", "shell", "--tty=false", "sbox-base-new", "--", "bash", "-euo", "pipefail", "-c", prep_script], capture=True)
+                err = check_guest_build("sbox-base-new", guest_files)
+                if err:
+                    raise StepFailedError(err)
                 _run_checked(["limactl", "stop", "sbox-base-new"], capture=True)
+                # Clones copy the instance config, so the build mount must be gone before sealing.
+                err = drop_guest_build_mount("sbox-base-new", guest_src_dir, [])
+                if err:
+                    raise StepFailedError(err)
+                shutil.rmtree(guest_src_dir, ignore_errors=True)
 
             run_step("Preparing base image", _prep_image)
 
@@ -6691,6 +6805,8 @@ def cmd_update(args: List[str]) -> Set[str]:
             signal.signal(signal.SIGINT, old_int)
             signal.signal(signal.SIGTERM, old_term)
             _cleanup_base_new()
+            if guest_src_dir:
+                shutil.rmtree(guest_src_dir, ignore_errors=True)
 
     sys.stderr.write(f"Sealed clean base 'sbox-base-clean' (for --strict) and 'sbox-base' (for vm-dev) [agents: {agents_clean}].\n")
 
@@ -7427,6 +7543,7 @@ def install_runtime_assets(skill_dir: Path) -> None:
         state_root,
         rt,
         os.path.join(rt, "assets"),
+        os.path.join(rt, "assets", "guest"),
         os.path.join(rt, "references"),
         os.path.join(rt, "scripts"),
     ):
@@ -7434,6 +7551,9 @@ def install_runtime_assets(skill_dir: Path) -> None:
         os.chmod(sub, 0o700)
 
     _install_file_atomic(str(skill_dir / "assets" / "lima-dev.yaml"), os.path.join(rt, "assets", "lima-dev.yaml"), 0o600)
+    read_guest_files(skill_dir)  # dies if any guest component is missing
+    for name in GUEST_FILES:
+        _install_file_atomic(str(skill_dir / "assets" / "guest" / name), os.path.join(rt, "assets", "guest", name), 0o600)
     _install_file_atomic(str(skill_dir / "references" / "escalation-contract.md"), os.path.join(rt, "references", "escalation-contract.md"), 0o600)
     hook_src = skill_dir / "scripts" / "shell-hook.sh"
     if hook_src.is_file():
@@ -7968,7 +8088,7 @@ def cmd_uninstall(args: List[str]) -> None:
 
     managed_vms: List[str] = []
     if shutil.which("limactl"):
-        r = subprocess.run(LIMA_LIST_CMD, capture_output=True, text=True)
+        r = subprocess.run(lima_list_cmd(), capture_output=True, text=True)
         existing_vms = set()
         for line in r.stdout.splitlines():
             line = line.strip()
@@ -8088,7 +8208,7 @@ def cmd_list(args: List[str]) -> None:
 
     cfg = load_config(fail_closed_on_corrupt=False)
     home_real = canonicalize_dir(os.path.expanduser("~"))
-    r = subprocess.run(LIMA_LIST_CMD, capture_output=True, text=True)
+    r = subprocess.run(lima_list_cmd(), capture_output=True, text=True)
     rows: List[Tuple[str, str, str, str, str]] = []
     for line in r.stdout.splitlines():
         line = line.strip()
@@ -9077,7 +9197,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import List, Optional, Sequence, Set
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 DEFAULT_STRICT = __DEFAULT_STRICT__
 DEFAULT_CPUS = __DEFAULT_CPUS__
@@ -9089,6 +9209,8 @@ MIN_LIMA_VERSION = __MIN_LIMA_REPR__
 
 LIMA_YAML_CONTENT = __LIMA_YAML_REPR__
 CONTRACT_MD_CONTENT = __CONTRACT_MD_REPR__
+# assets/guest, delivered read-only to the new VM's first boot only (see stage_guest_files)
+GUEST_FILES_CONTENT = __GUEST_FILES_REPR__
 
 NAME_RE = re.compile(__NAME_RE_PATTERN_REPR__)
 BASE_NAMES = __BASE_NAMES_REPR__
@@ -9212,15 +9334,29 @@ def main() -> None:
         subprocess.run(["limactl", "start", "--tty=false", instance_name], check=True)
     else:
         sys.stdout.write(f"Creating Lima sandbox '{instance_name}' (strict={int(strict)})...\\n")
-        subprocess.run(
-            [
-                "limactl", "create", "--tty=false", "--name", instance_name,
-                "--cpus", cpus, "--memory", memory, "--disk", disk,
-                *mount_args, lima_config,
-            ],
-            check=True,
-        )
-        subprocess.run(["limactl", "start", "--tty=false", instance_name], check=True)
+        guest_files = {name: data.encode("utf-8") for name, data in GUEST_FILES_CONTENT.items()}
+        guest_src_dir, guest_args = stage_guest_files(guest_files, state_root)
+        try:
+            subprocess.run(
+                [
+                    "limactl", "create", "--tty=false", "--name", instance_name,
+                    "--cpus", cpus, "--memory", memory, "--disk", disk,
+                    *mount_args, *guest_args, lima_config,
+                ],
+                check=True,
+            )
+            subprocess.run(["limactl", "start", "--tty=false", instance_name], check=True)
+            err = check_guest_build(instance_name, guest_files)
+            if err:
+                die(err)
+            # Drop the read-only build mount (keeping the workspace mounts), then boot for use.
+            subprocess.run(["limactl", "stop", "--tty=false", instance_name], check=True)
+            err = drop_guest_build_mount(instance_name, guest_src_dir, [m for m in mount_args if m != "--mount-only"])
+            if err:
+                die(err)
+            subprocess.run(["limactl", "start", "--tty=false", instance_name], check=True)
+        finally:
+            shutil.rmtree(guest_src_dir, ignore_errors=True)
 
     refresh_control_master(instance_name)
 
@@ -9267,6 +9403,10 @@ if __name__ == "__main__":
 '''
 
 _BOOTSTRAP_SHARED_FUNCS = (
+    lima_list_cmd,
+    stage_guest_files,
+    check_guest_build,
+    drop_guest_build_mount,
     get_state_root,
     canonicalize_dir,
     validate_name,
@@ -9300,6 +9440,8 @@ def render_bootstrap_script(
 ) -> str:
     lima_yaml_content = lima_yaml.read_text(encoding="utf-8")
     contract_md_content = contract_md.read_text(encoding="utf-8")
+    guest_files = read_guest_files(lima_yaml.parent.parent)
+    guest_content = {name: guest_files[name].decode("utf-8") for name in GUEST_FILES}
     shared_helpers = "\n\n".join(inspect.getsource(fn).rstrip() for fn in _BOOTSTRAP_SHARED_FUNCS)
     out = BOOTSTRAP_TEMPLATE
     replacements = {
@@ -9313,6 +9455,7 @@ def render_bootstrap_script(
         "__DEFAULT_WORKSPACES__": repr(list(workspaces)),
         "__LIMA_YAML_REPR__": repr(lima_yaml_content),
         "__CONTRACT_MD_REPR__": repr(contract_md_content),
+        "__GUEST_FILES_REPR__": repr(guest_content),
         "__NAME_RE_PATTERN_REPR__": repr(NAME_RE.pattern),
         "__BASE_NAMES_REPR__": repr(BASE_NAMES),
         "__DEV_INSTANCE_REPR__": repr(DEV_INSTANCE),

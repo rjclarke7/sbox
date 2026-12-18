@@ -1,17 +1,11 @@
-"""Layer 0: sbox-approvald protocol core (extracted from lima-dev.yaml) with real ssh-keygen signatures.
+"""Layer 0: sbox-approvald protocol core (assets/guest/sbox-approvald.py) with real ssh-keygen signatures.
 
-Usage: approvald_core_test.py <lima-dev.yaml> <tmpdir>. Prints one "ok <label>" or "BAD <label>" per check.
+Usage: approvald_core_test.py <sbox-approvald.py> <tmpdir>. Prints one "ok <label>" or "BAD <label>" per check.
 """
 import base64, hashlib, importlib.machinery, importlib.util, json, os, subprocess, sys
 
-yaml_path, tmp = sys.argv[1], sys.argv[2]
-text = open(yaml_path, encoding="utf-8").read()
-a = text.index("<<'SBOX_APPROVALD_EOF'\n") + len("<<'SBOX_APPROVALD_EOF'\n")
-b = text.index("\n      SBOX_APPROVALD_EOF\n", a)
-src = "\n".join(ln[6:] for ln in text[a:b].split("\n")) + "\n"
-mod_path = os.path.join(tmp, "approvald_mod.py")
-with open(mod_path, "w", encoding="utf-8") as fh:
-    fh.write(src)
+mod_path, tmp = sys.argv[1], sys.argv[2]
+sys.dont_write_bytecode = True  # never leave a __pycache__ next to assets/guest
 loader = importlib.machinery.SourceFileLoader("approvald_mod", mod_path)
 spec = importlib.util.spec_from_loader("approvald_mod", loader)
 m = importlib.util.module_from_spec(spec)

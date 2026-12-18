@@ -1940,6 +1940,10 @@ run_sbox "$NORMAL_REPO" update --no-login
 assert_eq "0" "$SBOX_LAST_RC" "sbox update --no-login succeeds with empty auth"
 assert_not_contains "$(grep '^CLONE:' "$MOCK_LIMA_LOG" || true)" "sbox-base-next" "sbox update skips sbox-base-next clone when no auth to carry"
 assert_eq "Stopped" "$(cat "$SBOX_LIMA/sbox-base/status")" "sbox-base is Stopped after update with empty auth"
+UPD_GUEST_ORDER="$(grep -nE '^(CREATE:.*sbox-base-new|EDIT:.*--mount-none sbox-base-new|CLONE:.*sbox-base-new sbox-base-clean-stage)' "$MOCK_LIMA_LOG" | cut -d: -f2 | tr '\n' ' ')"
+assert_eq "CREATE EDIT CLONE " "$UPD_GUEST_ORDER" "sbox update drops the guest build mount from sbox-base-new before cloning the bases"
+assert_contains "$(grep '^CREATE:.*sbox-base-new' "$MOCK_LIMA_LOG" || true)" '"mountPoint": "/mnt/sbox-guest-src", "writable": false' "sbox update mounts assets/guest read-only on sbox-base-new only"
+assert_not_contains "$(grep -E '^(CLONE|CREATE):' "$MOCK_LIMA_LOG" | grep -v 'sbox-base-new' || true)" "sbox-guest-src" "no clone or other create carries the guest build mount"
 
 # sbox update WITH existing auth carries payload to sbox-base while keeping sbox-base-clean zero-credential
 printf 'MOCK-AUTH-TAR-BYTES' > "$SBOX_LIMA/sbox-base/auth_payload"
@@ -2203,11 +2207,13 @@ if [[ ! -e "$INST_NOHOOK_HOME/.agents/skills/agent-sandbox-bootstrap" ]] && \
    [[ ! -e "$INST_NOHOOK_HOME/.claude/skills/agent-sandbox-bootstrap" ]] && \
    [[ ! -e "$INST_NOHOOK_HOME/.gemini/config/skills/agent-sandbox-bootstrap" ]] && \
    [[ -f "$INST_NOHOOK_STATE/runtime/assets/lima-dev.yaml" ]] && \
+   cmp -s "$SKILL_DIR/assets/guest/sbox-approvald.py" "$INST_NOHOOK_STATE/runtime/assets/guest/sbox-approvald.py" && \
+   cmp -s "$SKILL_DIR/assets/guest/sbox_approval.c" "$INST_NOHOOK_STATE/runtime/assets/guest/sbox_approval.c" && \
    [[ -f "$INST_NOHOOK_STATE/runtime/menubar/SboxMenu.swift" ]] && \
    [[ -f "$INST_NOHOOK_STATE/config.json" ]] && \
    [[ -x "$INST_NOHOOK_HOME/.local/bin/sbox" ]] && \
    [[ "$(file_mode "$INST_NOHOOK_HOME/.local/bin/sbox")" == "755" ]]; then
-  pass "sbox install --no-shell-hook installs sbox (0755), runtime assets (incl. menubar), & config.json"
+  pass "sbox install --no-shell-hook installs sbox (0755), runtime assets (incl. assets/guest, menubar), & config.json"
 else
   fail "sbox install --no-shell-hook missing runtime assets/menubar/config or unexpectedly touched skill dirs"
 fi
@@ -2401,14 +2407,24 @@ fi
 PORTABLE_LIMA="$TMP_ROOT/portable-lima"
 PORTABLE_STATE="$TMP_ROOT/portable-state"
 PORTABLE_WS="$TMP_ROOT/portable-ws"
-mkdir -p "$PORTABLE_LIMA" "$PORTABLE_WS"
-if env -i HOME="$INST_HOME" AGENT_SANDBOX_STATE_ROOT="$PORTABLE_STATE" LIMA_HOME="$PORTABLE_LIMA" \
+PORTABLE_TMP="$TMP_ROOT/portable-tmp"
+mkdir -p "$PORTABLE_LIMA" "$PORTABLE_WS" "$PORTABLE_TMP"
+PORTABLE_LOG_START="$(wc -l < "$MOCK_LIMA_LOG" 2>/dev/null || echo 0)"
+if env -i HOME="$INST_HOME" AGENT_SANDBOX_STATE_ROOT="$PORTABLE_STATE" LIMA_HOME="$PORTABLE_LIMA" TMPDIR="$PORTABLE_TMP" \
      MOCK_LIMA_LOG="$MOCK_LIMA_LOG" PATH="$MOCK_BIN:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" \
      "$PORTABLE_OUT" --workspace "$PORTABLE_WS" --strict >/dev/null 2>&1 && \
    [[ -n "$(find "$PORTABLE_STATE/instances" -name 'sbox-portable-ws-*-s.meta' 2>/dev/null)" ]]; then
   pass "Exported portable script executes full --strict lifecycle with injected shared helpers"
 else
   fail "Exported portable script failed runtime execution with mocked limactl"
+fi
+PORTABLE_LOG="$(tail -n +"$((PORTABLE_LOG_START + 1))" "$MOCK_LIMA_LOG" 2>/dev/null || true)"
+if grep -q '^CREATE:.*/mnt/sbox-guest-src.*SBOX_GUEST_SHA256=.*sbox-approvald.py=[0-9a-f]\{64\}' <<<"$PORTABLE_LOG" && \
+   grep -q "^EDIT:.*--mount-only [^ ]*/portable-ws sbox-portable-ws-" <<<"$PORTABLE_LOG" && \
+   [[ -z "$(find "$PORTABLE_TMP" -maxdepth 1 -name 'sbox-guest-*' 2>/dev/null)" ]]; then
+  pass "Exported portable script mounts assets/guest read-only for first boot, then drops the mount and the staged copy"
+else
+  fail "Exported portable script did not deliver assets/guest through the build mount: $PORTABLE_LOG"
 fi
 
 PORTABLE_FAIL_ERR="$TMP_ROOT/portable-fail.err"
@@ -2487,6 +2503,7 @@ mkdir -p "$HB_CELLAR/libexec" "$HB_CELLAR/bin" "$HB_CELLAR/share/sbox/assets" "$
 cp "$SBOX_BIN" "$HB_CELLAR/libexec/sbox"
 chmod 0755 "$HB_CELLAR/libexec/sbox"
 cp "$SKILL_DIR/assets/lima-dev.yaml" "$HB_CELLAR/share/sbox/assets/lima-dev.yaml"
+cp -R "$SKILL_DIR/assets/guest" "$HB_CELLAR/share/sbox/assets/guest"
 cp "$SKILL_DIR/menubar/SboxMenu.swift" "$HB_CELLAR/share/sbox/menubar/SboxMenu.swift"
 cp "$SKILL_DIR/menubar/Info.plist" "$HB_CELLAR/share/sbox/menubar/Info.plist"
 cp "$SKILL_DIR/references/escalation-contract.md" "$HB_CELLAR/share/sbox/references/escalation-contract.md"
