@@ -734,8 +734,15 @@ provision:
       fi
 
       # --- sudoers defaults (keep cloud-init's NOPASSWD:ALL; the plugin gates it) ---
+      # cloud-init grants "<user> ALL=(ALL) NOPASSWD:ALL", and a command of ALL implies
+      # SETENV, so `sudo -E` or `sudo LD_PRELOAD=... cmd` could change what an approved
+      # command does without the Mac seeing it. sudoers uses the LAST matching rule,
+      # and sudoers.d files are read in lexical order, so this rule (99-sbox, after
+      # 90-cloud-init-users) wins and takes SETENV away. Same runas list as
+      # cloud-init's, so it shadows that rule exactly and allows nothing new (-g stays
+      # refused). 99-sbox-failsafe sorts after this file, so its !ALL still wins.
       sudoers_tmp="$(mktemp /etc/sudoers.d/.99-sbox.XXXXXX)"
-      printf 'Defaults timestamp_timeout=0\nDefaults use_pty\n' > "$sudoers_tmp"
+      printf 'Defaults timestamp_timeout=0\nDefaults use_pty\n#%s ALL=(ALL) NOPASSWD:NOSETENV: ALL\n' "$guest_uid" > "$sudoers_tmp"
       chmod 0440 "$sudoers_tmp"
       if visudo -cqf "$sudoers_tmp"; then
         mv -f "$sudoers_tmp" /etc/sudoers.d/99-sbox
@@ -754,6 +761,11 @@ provision:
        *   2. /etc/sbox/sudo-mode: "open" allows, "deny" refuses, "approve" asks
        *      sbox-approvald and blocks until it answers. A missing, unsafe or
        *      unknown mode file refuses.
+       *   3. In approve mode, a request is refused before anyone is asked if it
+       *      sets environment variables (sudo -E, --preserve-env, VAR=value on the
+       *      command line: anything in run_envp beyond what env_reset itself keeps)
+       *      or picks a group with -g, because the Mac shows neither. 99-sbox adds
+       *      NOSETENV in sudoers too; this is the second lock.
        *
        * Wire protocol with sbox-approvald (/run/sbox/approvald.sock, root only):
        *   plugin -> daemon: one JSON object on one line, at most 64 KiB:
@@ -801,9 +813,28 @@ provision:
       static sudo_printf_t sbox_printf;
       static long sbox_real_uid = -1;
       static int sbox_noninteractive;
+      static int sbox_preserve_env;
+      static int sbox_runas_group;
       static char sbox_user[256];
       static char sbox_cwd[SBOX_MAX_FIELD];
       static char sbox_tty[256];
+      static char sbox_env_err[160];
+
+      /*
+       * Names env_reset can put in the command's environment by itself: what sudoers
+       * sets (HOME ... SUDO_*), its default env_keep list and its default env_check
+       * list (plus LC_*). The guest user can already give the kept ones any value with
+       * a plain `export`, so allowing them adds nothing; anything else in run_envp
+       * came from -E, --preserve-env or VAR=value and is refused.
+       */
+      static const char *const sbox_env_allowed[] = {
+          "HOME", "LOGNAME", "USER", "USERNAME", "SHELL", "MAIL", "PATH",
+          "SUDO_COMMAND", "SUDO_USER", "SUDO_UID", "SUDO_GID", "SUDO_HOME", "SUDO_TTY",
+          "COLORS", "DISPLAY", "HOSTNAME", "KRB5CCNAME", "LS_COLORS", "PS1", "PS2",
+          "XAUTHORITY", "XAUTHORIZATION", "XDG_CURRENT_DESKTOP",
+          "COLORTERM", "LANG", "LANGUAGE", "LINGUAS", "TERM", "TZ",
+          NULL
+      };
 
       static void copy_value(char *dst, size_t dstlen, const char *src)
       {
@@ -830,11 +861,18 @@ provision:
           sbox_printf = plugin_printf;
           sbox_real_uid = -1;
           sbox_noninteractive = 0;
+          sbox_preserve_env = 0;
+          sbox_runas_group = 0;
           sbox_user[0] = sbox_cwd[0] = sbox_tty[0] = '\0';
 
           for (int i = 0; settings != NULL && settings[i] != NULL; i++) {
               if (strcmp(settings[i], "noninteractive=true") == 0)
                   sbox_noninteractive = 1;
+              else if (strncmp(settings[i], "preserve_environment=", 21) == 0 &&
+                       strcmp(settings[i] + 21, "false") != 0)
+                  sbox_preserve_env = 1;
+              else if (strncmp(settings[i], "runas_group=", 12) == 0)
+                  sbox_runas_group = 1;
           }
           for (int i = 0; user_info != NULL && user_info[i] != NULL; i++) {
               const char *kv = user_info[i];
@@ -1094,10 +1132,51 @@ provision:
           return "sbox: approver unavailable";
       }
 
+      static int env_name_allowed(const char *kv, size_t len)
+      {
+          if (len > 3 && strncmp(kv, "LC_", 3) == 0)
+              return 1;
+          for (int i = 0; sbox_env_allowed[i] != NULL; i++) {
+              if (strlen(sbox_env_allowed[i]) == len && strncmp(kv, sbox_env_allowed[i], len) == 0)
+                  return 1;
+          }
+          return 0;
+      }
+
+      /* NULL when the request sets no environment variables and picks no group. */
+      static const char *request_problem(char * const run_envp[])
+      {
+          static const char base[] = "sbox: setting environment variables with sudo is not allowed";
+          if (sbox_runas_group)
+              return "sbox: choosing a group with sudo -g is not allowed";
+          if (sbox_preserve_env)
+              return base;
+          for (int i = 0; run_envp != NULL && run_envp[i] != NULL; i++) {
+              const char *kv = run_envp[i];
+              const char *eq = strchr(kv, '=');
+              if (eq == NULL || eq == kv)
+                  return base;
+              size_t len = (size_t)(eq - kv);
+              if (env_name_allowed(kv, len))
+                  continue;
+              /* Name the variable (letters, digits and _ only, at most 64) to help debugging. */
+              char name[65];
+              size_t n = 0;
+              for (size_t j = 0; j < len && n < sizeof(name) - 1; j++) {
+                  char c = kv[j];
+                  name[n++] = ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                               (c >= '0' && c <= '9') || c == '_') ? c : '?';
+              }
+              name[n] = '\0';
+              snprintf(sbox_env_err, sizeof(sbox_env_err), "%s (%s)", base, name);
+              return sbox_env_err;
+          }
+          return NULL;
+      }
+
       static int sbox_check(char * const command_info[], char * const run_argv[],
           char * const run_envp[], const char **errstr)
       {
-          (void)run_envp;
           if (sbox_real_uid == 0)
               return 1;
 
@@ -1105,7 +1184,13 @@ provision:
           case 'o':
               return 1;
           case 'a': {
-              const char *why = ask_approvald(command_info, run_argv);
+              const char *why = request_problem(run_envp);
+              if (why != NULL) {
+                  say(why);
+                  *errstr = why;
+                  return 0;
+              }
+              why = ask_approvald(command_info, run_argv);
               if (why == NULL)
                   return 1;
               say(why);
@@ -1140,11 +1225,14 @@ provision:
                              `ssh ... socat - UNIX-CONNECT:/run/sbox/approval-host.sock`.
 
       Host socket, daemon -> reader (one JSON object per line, UTF-8):
-        {"type":"hello","proto":"sbox-sudo/1","vm_id":S,"timeout":N,"signer":B}
+        {"type":"hello","proto":"sbox-sudo/1","vm_id":S,"boot_id":S,"timeout":N,"signer":B}
         {"type":"request","vm_id":S,"id":S,"nonce":S,"req_b64":S,"req_sha256":S,"expires_in":N}
         {"type":"resolved","id":S,"outcome":"allow"|"deny"|"timeout"|"cancelled"}
         {"type":"ack","id":S,"ok":B,"error":S}
-        A new reader gets "hello" and then every pending "request".
+        {"type":"error","error":S}   (then the daemon closes the connection)
+        A new reader gets "hello" and then every pending "request". At most
+        MAX_READERS readers at once; a new one is refused while that many are
+        connected (an established reader, such as the Mac relay, is never evicted).
       Reader -> daemon (one JSON object per line, at most 16 KiB):
         {"type":"decision","id":S,"nonce":S,"decision":"allow"|"deny","sig":S}
         sig is the armoured output of
@@ -1159,9 +1247,11 @@ provision:
       req_b64 is base64 of canonical JSON (sort_keys, no spaces, ASCII only) with keys:
         v (1), vm_id, id (8 hex), nonce (64 hex), created, expires (unix seconds),
         user, uid, runas_user, runas_uid, command, argv, cwd, tty, noninteractive,
-        session_key (null when the caller has no ssh session: never covered by a
-        window), agent (label from process ancestry, as reported), pid.
-        Strings keep the exact bytes sudo saw: invalid UTF-8 shows as \\xNN.
+        session_key ("<boot_id>:<pid>:<starttime>" of the ssh channel child, so a
+        reboot never reuses one; null when the caller has no ssh session: never
+        covered by a window), agent (label from process ancestry, as reported), pid.
+        Strings keep the exact bytes sudo saw: an invalid UTF-8 byte NN becomes the
+        lone surrogate U+DCNN (sent as \\udcNN), which literal text cannot produce.
         Control characters are escaped by JSON; the Mac must render them inert.
       Limits: 4 pending per session, 16 in total, one new prompt per session every
       2 s, `sudo -n` waits at most 5 s (and is refused at once with no reader).
@@ -1203,6 +1293,7 @@ provision:
       PROMPT_INTERVAL = 2.0
       NONINTERACTIVE_WAIT = 5
       MAX_READERS = 8
+      BOOT_ID_FILE = "/proc/sys/kernel/random/boot_id"
       MAX_PLUGIN_CONNS = 32
       SSHD_COMMS = frozenset(("sshd", "sshd-session"))
       AGENT_NAMES = {"claude": "claude", "codex": "codex", "agy": "agy", "antigravity": "agy",
@@ -1251,8 +1342,9 @@ provision:
 
 
       def fix_bytes(s):
-          """Undo the plugin's \\u00XX transport encoding and show invalid UTF-8 as \\xNN."""
-          return s.encode("latin-1").decode("utf-8", "backslashreplace")
+          """Undo the plugin's \\u00XX transport encoding. An invalid UTF-8 byte NN becomes the lone
+          surrogate U+DCNN (JSON \\udcNN), so it can never look like the same text typed literally."""
+          return s.encode("latin-1").decode("utf-8", "surrogateescape")
 
 
       def _str(v, limit=4096):
@@ -1425,17 +1517,60 @@ provision:
           return data[lp + 1:rp].decode("utf-8", "replace"), int(rest[1]), int(rest[19])
 
 
-      def session_key_of(pid):
-          """pid:starttime of the ancestor whose parent is sshd (the channel child), else None."""
+      def _uids(pid):
+          """(real, effective) uid from /proc/<pid>/status."""
+          with open("/proc/%d/status" % pid, "rb") as fh:
+              for raw in fh.read(8192).split(b"\n"):
+                  if raw.startswith(b"Uid:"):
+                      f = raw.split()
+                      return int(f[1]), int(f[2])
+          raise ValueError("no Uid line")
+
+
+      def _root_sshd(pid):
+          comm, ppid, _ = _stat(pid)
+          return comm in SSHD_COMMS and _uids(pid) == (0, 0), ppid
+
+
+      def _session_parent(pid):
+          """True when pid is the sshd process an ssh channel child hangs off. The guest user can name
+          a process "sshd", but cannot create a root one: so either pid itself is a root sshd, or it is
+          an sshd (the privilege-separated session process, owned by the user) whose parent is a root
+          sshd (the [priv] monitor). /proc/<pid>/exe would be stronger, but reading another user's
+          exe link needs CAP_SYS_PTRACE, which this daemon does not have (CapabilityBoundingSet=)."""
+          comm, ppid, _ = _stat(pid)
+          if comm not in SSHD_COMMS:
+              return False
+          if _uids(pid) == (0, 0):
+              return True
+          if ppid <= 1:
+              return False
+          root, _ = _root_sshd(ppid)
+          return root
+
+
+      def read_boot_id(path=BOOT_ID_FILE):
+          try:
+              with open(path, "r", encoding="ascii") as fh:
+                  raw = fh.read(64).strip().replace("-", "").lower()
+          except (OSError, UnicodeError):
+              return ""
+          return raw if re.match(r"\A[0-9a-f]{32}\Z", raw) else ""
+
+
+      def session_key_of(pid, boot_id):
+          """boot_id:pid:starttime of the ancestor whose parent is a genuine sshd (the channel child),
+          else None. Without a boot id there is no key: pid and starttime repeat across reboots."""
+          if not boot_id:
+              return None
           cur = pid
           try:
               for _ in range(64):
                   _, ppid, start = _stat(cur)
                   if ppid <= 1:
                       return None
-                  pcomm, _, _ = _stat(ppid)
-                  if pcomm in SSHD_COMMS:
-                      return "%d:%d" % (cur, start)
+                  if _session_parent(ppid):
+                      return "%s:%d:%d" % (boot_id, cur, start)
                   cur = ppid
           except (OSError, ValueError, IndexError):
               return None
@@ -1513,8 +1648,9 @@ provision:
 
 
       class Daemon(object):
-          def __init__(self, core):
+          def __init__(self, core, boot_id=""):
               self.core = core
+              self.boot_id = boot_id
               self.readers = []
               self.readers_lock = threading.Lock()
               self.plugin_slots = threading.BoundedSemaphore(MAX_PLUGIN_CONNS)
@@ -1544,7 +1680,7 @@ provision:
                   elif fields["noninteractive"] and not self.have_readers():
                       reply = "DENY unavailable"
                   else:
-                      session_key = session_key_of(pid)
+                      session_key = session_key_of(pid, self.boot_id)
                       p, why = self.core.new_request(fields, session_key, agent_label_of(pid), pid)
                       if p is None:
                           reply = "DENY " + why
@@ -1593,15 +1729,27 @@ provision:
                           return self.core.finish(p, "cancelled")
 
           # host side
-          def handle_reader(self, conn):
-              reader = Reader(conn)
+          def register_reader(self, reader):
+              """Admit a reader unless MAX_READERS are already connected. Never evicts: every reader runs
+              as the guest user, so evicting the oldest would let anything in the guest push the Mac relay
+              off whenever it liked. Refusing keeps an established relay connected; a guest that fills
+              the slots first only stops approvals, which fails closed (requests time out as denied)."""
               with self.readers_lock:
                   self.readers = [r for r in self.readers if r.alive]
                   if len(self.readers) >= MAX_READERS:
-                      self.readers.pop(0).close()
+                      return False
                   self.readers.append(reader)
+                  return True
+
+          def handle_reader(self, conn):
+              reader = Reader(conn)
+              if not self.register_reader(reader):
+                  log("host reader refused: %d readers already connected" % MAX_READERS)
+                  reader.send({"type": "error", "error": "too many readers connected"})
+                  reader.close()
+                  return
               reader.send({"type": "hello", "proto": "sbox-sudo/1", "vm_id": self.core.vm_id,
-                           "timeout": self.core.timeout, "signer": signer_configured()})
+                           "boot_id": self.boot_id, "timeout": self.core.timeout, "signer": signer_configured()})
               for ann in self.core.snapshot():
                   reader.send(ann)
               buf = b""
@@ -1673,7 +1821,10 @@ provision:
           timeout = int(read_small(TIMEOUT_FILE, r"\A[0-9]{1,3}\Z", "120"))
           timeout = min(600, max(5, timeout))
           core = Core(vm_id, timeout, lambda m, s: ssh_keygen_verify(SIGNERS, m, s))
-          daemon = Daemon(core)
+          boot_id = read_boot_id()
+          if not boot_id:
+              log("no boot id: no request gets a session key, so no window can cover one")
+          daemon = Daemon(core, boot_id)
           os.makedirs(VERIFY_DIR, mode=0o700, exist_ok=True)
           plugin_srv = listen(PLUGIN_SOCK, 0o600)
           host_srv = listen(HOST_SOCK, 0o666)
@@ -1756,23 +1907,32 @@ provision:
       if timeout 10 sudo -u root /bin/true >/dev/null 2>&1; then
         exit 0
       fi
-      logger -t sbox-sudo "sudo self-test failed; restoring stock sudo.conf and denying the guest user" || true
-      if [[ -f /etc/sbox/sudo.conf.stock ]]; then
-        cp -f /etc/sbox/sudo.conf.stock /etc/sudo.conf.sbox-tmp && mv -f /etc/sudo.conf.sbox-tmp /etc/sudo.conf
-      else
-        rm -f /etc/sudo.conf
-      fi
+      logger -t sbox-sudo "sudo self-test failed; denying the guest user, then restoring stock sudo.conf" || true
       mkdir -p /etc/sbox
       printf 'deny\n' > /etc/sbox/sudo-mode.tmp && mv -f /etc/sbox/sudo-mode.tmp /etc/sbox/sudo-mode
+      # Deny first: the stock sudo.conf has no approval plugin, so it must never be
+      # in place while the guest user still has a working NOPASSWD grant.
+      denied=no
       uid="$(awk -F: '$3 >= 500 && $3 < 65000 && $1 != "nobody" {print $3}' /etc/passwd | sort -n | head -n1)"
       if [[ -n "$uid" ]]; then
         printf '# sbox fail-safe: the approval plugin failed its self-test\n#%s ALL=(ALL:ALL) !ALL\n' "$uid" > /etc/sudoers.d/.99-sbox-failsafe.tmp
         chmod 0440 /etc/sudoers.d/.99-sbox-failsafe.tmp
         if visudo -cqf /etc/sudoers.d/.99-sbox-failsafe.tmp; then
           mv -f /etc/sudoers.d/.99-sbox-failsafe.tmp /etc/sudoers.d/99-sbox-failsafe
+          denied=yes
         else
           rm -f /etc/sudoers.d/.99-sbox-failsafe.tmp
         fi
+      fi
+      if [[ "$denied" != yes ]]; then
+        # No valid deny rule: take the grants away instead of leaving sudo open.
+        logger -t sbox-sudo "fail-safe deny rule could not be installed; removing the guest user's sudo grants" || true
+        rm -f /etc/sudoers.d/90-cloud-init-users /etc/sudoers.d/99-sbox
+      fi
+      if [[ -f /etc/sbox/sudo.conf.stock ]]; then
+        cp -f /etc/sbox/sudo.conf.stock /etc/sudo.conf.sbox-tmp && mv -f /etc/sudo.conf.sbox-tmp /etc/sudo.conf
+      else
+        rm -f /etc/sudo.conf
       fi
       exit 0
       SBOX_FAILSAFE_EOF
@@ -1883,21 +2043,28 @@ provision:
 
       # --- /etc/sudo.conf with all four plugins, swapped in only if sudo still works ---
       sudo_failsafe() {
-        log "sudo self-test failed with the approval plugin; restoring stock sudo.conf and denying the guest user ($1)"
-        if [[ -f /etc/sbox/sudo.conf.stock ]]; then
-          install -o root -g root -m 0644 /etc/sbox/sudo.conf.stock /etc/sudo.conf
-        else
-          rm -f /etc/sudo.conf
-        fi
+        log "sudo self-test failed with the approval plugin; denying the guest user, then restoring stock sudo.conf ($1)"
         printf 'deny\n' | write_file /etc/sbox/sudo-mode 0644
-        local tmp
+        # Deny first (validated), and only then put back the stock sudo.conf, which has
+        # no approval plugin. If the deny rule cannot be installed, remove the grants.
+        local tmp denied=no
         tmp="$(mktemp /etc/sudoers.d/.99-sbox-failsafe.XXXXXX)"
         printf '# sbox fail-safe: the approval plugin failed its self-test\n#%s ALL=(ALL:ALL) !ALL\n' "$guest_uid" > "$tmp"
         chmod 0440 "$tmp"
         if visudo -cqf "$tmp"; then
           mv -f "$tmp" /etc/sudoers.d/99-sbox-failsafe
+          denied=yes
         else
           rm -f "$tmp"
+        fi
+        if [[ "$denied" != yes ]]; then
+          log "fail-safe deny rule failed visudo; removing the guest user's sudo grants"
+          rm -f /etc/sudoers.d/90-cloud-init-users /etc/sudoers.d/99-sbox
+        fi
+        if [[ -f /etc/sbox/sudo.conf.stock ]]; then
+          install -o root -g root -m 0644 /etc/sbox/sudo.conf.stock /etc/sudo.conf
+        else
+          rm -f /etc/sudo.conf
         fi
       }
 

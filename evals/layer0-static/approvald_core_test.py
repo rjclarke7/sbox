@@ -126,7 +126,11 @@ ni = dict(fields, noninteractive=True)
 pn, _ = core.new_request(ni, "300:1", "claude", 5)
 check("sudo -n waits at most 5 s", pn is not None and pn.deadline - clock[0] <= 5)
 
-check("plugin bytes round trip", m.fix_bytes("cafÃ©") == "café" and m.fix_bytes("ÿ") == "\\xff")
+check("plugin bytes round trip", m.fix_bytes("cafÃ©") == "café")
+check("invalid UTF-8 becomes a lone surrogate, not text a user could type",
+      m.fix_bytes("ÿ") == "\udcff" and m.fix_bytes("\\xff") == "\\xff")
+check("lone surrogates survive the canonical JSON as \\udcNN",
+      json.dumps({"a": m.fix_bytes("ÿ")}, ensure_ascii=True) == '{"a": "\\udcff"}')
 line = b'{"v":1,"user":"eval","uid":501,"runas_uid":0,"command":"/usr/bin/apt","argv":["apt","caf\\u00c3\\u00a9\\u001b"],"cwd":"/","tty":"","noninteractive":false}'
 parsed = m.parse_plugin_request(line)
 check("plugin request parsed", parsed["argv"] == ["apt", "café\x1b"] and parsed["runas_user"] in ("root", "") and parsed["noninteractive"] is False)
@@ -137,4 +141,73 @@ except ValueError:
     check("plugin request with a string uid refused", True)
 ok, err, _ = core.decide({"type": "decision", "id": "zz", "nonce": "x", "decision": "allow", "sig": "x"})
 check("malformed decision refused without verification", not ok and err == "bad id")
+
+# Session keys: boot id prefix, and only a genuine (root-backed) sshd counts as a session root
+BOOT = "ab" * 16
+procs = {}  # pid -> (comm, ppid, start, (ruid, euid))
+
+
+def fake_stat(pid):
+    if pid not in procs:
+        raise OSError("no such process")
+    c, pp, st, _ = procs[pid]
+    return c, pp, st
+
+
+def fake_uids(pid):
+    if pid not in procs:
+        raise OSError("no such process")
+    return procs[pid][3]
+
+
+m._stat, m._uids = fake_stat, fake_uids
+procs.update({
+    1: ("systemd", 0, 1, (0, 0)),
+    10: ("sshd", 1, 5, (0, 0)),               # listener
+    20: ("sshd-session", 10, 50, (0, 0)),      # [priv] monitor
+    21: ("sshd-session", 20, 51, (501, 501)),  # user@notty (privilege separated)
+    30: ("bash", 21, 60, (501, 501)),          # channel child: the session root
+    31: ("claude", 30, 61, (501, 501)),
+    40: ("sshd", 31, 70, (501, 501)),          # guest user's fake "sshd"
+    41: ("bash", 40, 71, (501, 501)),
+    42: ("sudo", 41, 72, (501, 501)),
+    50: ("sshd-session", 31, 80, (501, 501)),  # fake user sshd whose parent is not a root sshd
+    51: ("sudo", 50, 81, (501, 501)),
+    60: ("sudo", 1, 90, (501, 501)),           # daemonised
+})
+check("session key is boot_id:pid:starttime of the ssh channel child", m.session_key_of(31, BOOT) == BOOT + ":30:60")
+check("a user process named sshd is not a session root", m.session_key_of(42, BOOT) == BOOT + ":30:60")
+check("a user sshd-session without a root sshd parent is not a session root", m.session_key_of(51, BOOT) == BOOT + ":30:60")
+check("a daemonised caller has no session", m.session_key_of(60, BOOT) is None)
+check("no boot id means no session key", m.session_key_of(31, "") is None)
+procs[21] = ("sshd-session", 20, 51, (0, 0))
+procs[20] = ("bash", 10, 50, (501, 501))
+check("a root sshd parent counts on its own", m.session_key_of(31, BOOT) == BOOT + ":30:60")
+bootf = os.path.join(tmp, "boot_id")
+with open(bootf, "w") as fh:
+    fh.write("0123ABCD-89ab-cdef-0123-456789abcdef\n")
+check("boot id read from /proc format, lower case without dashes", m.read_boot_id(bootf) == "0123abcd89abcdef0123456789abcdef")
+with open(bootf, "w") as fh:
+    fh.write("not-a-boot-id\n")
+check("a malformed boot id is ignored", m.read_boot_id(bootf) == "")
+
+# Readers: refused when full, never evicted
+
+
+class FakeReader(object):
+    def __init__(self):
+        self.alive = True
+
+    def close(self):
+        self.alive = False
+
+
+d = m.Daemon(core, BOOT)
+first = [FakeReader() for _ in range(m.MAX_READERS)]
+check("readers admitted up to MAX_READERS", all(d.register_reader(r) for r in first))
+extra = FakeReader()
+check("a reader beyond MAX_READERS is refused", d.register_reader(extra) is False)
+check("no established reader is evicted", all(r.alive for r in first) and len(d.readers) == m.MAX_READERS)
+first[0].close()
+check("a slot frees when a reader goes away", d.register_reader(FakeReader()) is True)
 print("\n".join(results))

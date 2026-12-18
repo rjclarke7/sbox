@@ -22,6 +22,7 @@ TEST_CAPABILITIES="$REPO_ROOT/evals/layer1-boundary/test-capabilities.sh"
 TEST_SUDO_APPROVAL="$REPO_ROOT/evals/layer1-boundary/test-sudo-approval.sh"
 APPROVALD_CORE_TEST="$SCRIPT_DIR/approvald_core_test.py"
 APPROVALS_HOST_TEST="$SCRIPT_DIR/approvals_host_test.py"
+PLUGIN_ENV_TEST="$SCRIPT_DIR/plugin_env_test.c"
 LIMA_YAML="$SKILL_DIR/assets/lima-dev.yaml"
 SKILL_MD="$SKILL_DIR/SKILL.md"
 SBOX_SWIFT="$SKILL_DIR/menubar/SboxMenu.swift"
@@ -318,6 +319,15 @@ checks = {
     "sudoers timestamp_timeout=0": "Defaults timestamp_timeout=0",
     "sudoers use_pty": "Defaults use_pty",
     "sudoers drop-in visudo-checked": 'visudo -cqf "$sudoers_tmp"',
+    "sudoers NOSETENV overrides cloud-init's SETENV": "#%s ALL=(ALL) NOPASSWD:NOSETENV: ALL",
+    "plugin: refuses environment variables": '"sbox: setting environment variables with sudo is not allowed"',
+    "plugin: refuses sudo -E": '"preserve_environment="',
+    "plugin: refuses sudo -g": '"sbox: choosing a group with sudo -g is not allowed"',
+    "plugin: env check runs before asking": "const char *why = request_problem(run_envp);",
+    "fail-safe removes grants when the deny rule is invalid": "rm -f /etc/sudoers.d/90-cloud-init-users /etc/sudoers.d/99-sbox",
+    "approvald readers refused when full, never evicted": "if len(self.readers) >= MAX_READERS:\n                      return False",
+    "approvald session key carries the boot id": 'return "%s:%d:%d" % (boot_id, cur, start)',
+    "approvald session root must be backed by a root sshd": "_uids(pid) == (0, 0)",
     "approvald NoNewPrivileges": "NoNewPrivileges=yes",
     "approvald ProtectSystem=strict": "ProtectSystem=strict",
     "approvald ReadWritePaths=/run/sbox": "ReadWritePaths=/run/sbox",
@@ -343,6 +353,11 @@ checks = {
 for label, needle in checks.items():
     ok(label, needle in perboot)
 ok("plugin: real uid 0 passes straight through", re.search(r"if \(sbox_real_uid == 0\)\n\s*return 1;", perboot) is not None)
+# The fail-safe must install (and validate) the deny rule before it restores the stock sudo.conf.
+for name, body in (("boot unit", perboot[perboot.find("SBOX_FAILSAFE_EOF"):perboot.rfind("SBOX_FAILSAFE_EOF")]),
+                   ("provisioning", perboot[perboot.find("sudo_failsafe() {"):perboot.find("if [[ ! -e /etc/sbox/sudo.conf.stock ]]")])):
+    deny, stock = body.find("ALL=(ALL:ALL) !ALL"), body.find("/etc/sbox/sudo.conf.stock")
+    ok("fail-safe (%s) denies before restoring the stock sudo.conf" % name, 0 <= deny < stock)
 first_checks = {
     "rootless extras installed": "docker-ce-rootless-extras",
     "uidmap installed": "uidmap \\",
@@ -435,6 +450,20 @@ PYEOF
       pass "cc -fsyntax-only embedded sbox_approval.c"
     else
       fail "cc -fsyntax-only embedded sbox_approval.c"
+    fi
+    # Unit test of the plugin's environment and group checks (compiled on the host; no sudo involved).
+    if cc -std=gnu11 -Wall -Wextra -Wno-strict-prototypes -Wno-unused-function -DSOCK_CLOEXEC=0 -DSOCK_NONBLOCK=0 \
+         -I"$SUDO_PLUGIN_H_DIR" -I"$EMBED_DIR" -o "$EMBED_DIR/plugin_env_test" "$PLUGIN_ENV_TEST"; then
+      PLUGIN_ENV_OUT="$("$EMBED_DIR/plugin_env_test" 2>&1 || echo "BAD plugin env test exited non-zero")"
+      while IFS= read -r pe_line; do
+        if [[ "$pe_line" == "ok "* ]]; then
+          pass "plugin: ${pe_line#ok }"
+        else
+          fail "plugin: ${pe_line#BAD }"
+        fi
+      done <<<"$PLUGIN_ENV_OUT"
+    else
+      fail "cc plugin_env_test.c"
     fi
   else
     echo "  [SKIP] sudo_plugin.h not found (set SUDO_PLUGIN_H=/path/to/sudo_plugin.h to syntax-check the plugin)"

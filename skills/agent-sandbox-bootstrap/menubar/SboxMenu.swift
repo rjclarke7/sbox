@@ -363,6 +363,8 @@ private extension KeyedDecodingContainer {
 struct ApprovalRequest: Decodable, Identifiable, Equatable, Sendable {
     let requestID: String
     let nonce: String
+    /// SHA-256 of the exact request the guest will check the signature against.
+    let reqSHA256: String
     let instance: String
     let vmID: String
     let user: String
@@ -381,11 +383,17 @@ struct ApprovalRequest: Decodable, Identifiable, Equatable, Sendable {
     /// Set when the snapshot arrives: expires_in counts from then.
     var deadline: Date = .distantFuture
 
-    /// Requests are keyed by (instance, id) in the broker.
-    var id: String { "\(instance)/\(requestID)" }
+    /// The broker keys requests by (instance, id), but the relay is hostile: it could re-use an id for
+    /// different content. So identity here is the whole of what is shown and signed: selection, arming,
+    /// errors and decisions all follow (instance, id, nonce, request hash), and any change is a new request.
+    var id: String { "\(instance)/\(requestID)/\(nonce)/\(reqSHA256)" }
+
+    /// Over-long requests are shown cut short, so they can only be denied.
+    var canAllow: Bool { !noninteractive && !truncated }
 
     private enum CodingKeys: String, CodingKey {
         case id, nonce, instance, user, uid, cwd, tty, noninteractive, agent, truncated
+        case reqSHA256 = "req_sha256"
         case vmID = "vm_id"
         case runasUser = "runas_user"
         case runasUID = "runas_uid"
@@ -399,6 +407,7 @@ struct ApprovalRequest: Decodable, Identifiable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         requestID = c.string(.id)
         nonce = c.string(.nonce)
+        reqSHA256 = c.string(.reqSHA256)
         instance = c.string(.instance)
         vmID = c.string(.vmID)
         user = c.string(.user)
@@ -416,7 +425,7 @@ struct ApprovalRequest: Decodable, Identifiable, Equatable, Sendable {
         expiresIn = max(0, c.int(.expiresIn) ?? 0)
     }
 
-    var canOpenWindow: Bool { sessionKey != nil && !noninteractive }
+    var canOpenWindow: Bool { sessionKey != nil && canAllow }
 }
 
 /// A 15 minute window: any root command from one session is allowed until it expires.
@@ -768,12 +777,16 @@ final class ApprovalCenter: ObservableObject {
     @discardableResult
     func decide(_ request: ApprovalRequest, _ choice: ApprovalChoice) async -> Bool {
         guard !deciding.contains(request.id) else { return false }
+        // Only ever decide a request that is still listed exactly as it was shown.
+        guard pending.contains(where: { $0.id == request.id }) else { return false }
+        if choice != .deny && !request.canAllow { return false }
         deciding.insert(request.id)
         errors[request.id] = nil
         defer { deciding.remove(request.id) }
         let path = BrokerRPC.socketPath
-        let params: [String: Any] = ["id": request.requestID, "nonce": request.nonce,
+        var params: [String: Any] = ["id": request.requestID, "nonce": request.nonce,
                                      "decision": choice.rawValue, "by": "menubar"]
+        if !request.reqSHA256.isEmpty { params["req_sha256"] = request.reqSHA256 }
         let data = await Task.detached(priority: .userInitiated) {
             BrokerRPC.call(path: path, method: "approvals.decide", params: params, timeout: 30)
         }.value
@@ -810,27 +823,39 @@ final class ApprovalCenter: ObservableObject {
 /// Which request the panel shows, and whether its Allow buttons are armed yet.
 @MainActor
 final class ApprovalSelection: ObservableObject {
-    @Published var currentID: String?
-    /// Allow buttons stay disabled briefly after a request appears, so a click or key press meant for
-    /// another window cannot approve it.
-    @Published private(set) var isArmed = false
+    @Published private(set) var currentID: String?
+    /// The request the arming applies to. Allow is live only while this equals the request on screen, so
+    /// a different record (even under the same short id) is never armed by an earlier one's delay.
+    @Published private(set) var armedID: String?
     private var armWork: DispatchWorkItem?
 
+    /// Allow buttons stay disabled for a second after a request appears or the panel comes forward, so a
+    /// click or key press meant for another window cannot approve it.
+    func isArmed(for id: String) -> Bool { armedID != nil && armedID == id && currentID == id }
+
+    /// Selects a request. A different one always starts disarmed.
     func show(_ id: String?, armImmediately: Bool = false) {
         guard id != currentID || armImmediately else { return }
         currentID = id
+        armImmediately ? arm(id) : rearm()
+    }
+
+    /// Disarms and restarts the delay for the current request.
+    func rearm() {
         armWork?.cancel()
-        if armImmediately {
-            isArmed = true
-            return
-        }
-        isArmed = false
+        armedID = nil
+        guard let id = currentID else { return }
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.currentID == id else { return }
-            self.isArmed = true
+            self.armedID = id
         }
         armWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
+    }
+
+    private func arm(_ id: String?) {
+        armWork?.cancel()
+        armedID = id
     }
 }
 
@@ -860,15 +885,19 @@ final class ApprovalPanelController: NSObject {
             .sink { [weak self] pending in self?.update(pending) }
     }
 
-    /// Brings the panel forward, on a given request if one is named.
+    /// Brings the panel forward (the person asked for it), on a given request if one is named.
     func show(requestID: String? = nil) {
         guard let center, !center.pending.isEmpty else { return }
         if let requestID, center.pending.contains(where: { $0.id == requestID }) {
             selection.show(requestID)
+        } else if selection.currentID.map({ id in !center.pending.contains { $0.id == id } }) ?? true {
+            selection.show(center.pending[0].id)
         }
         present()
     }
 
+    /// Runs on every snapshot. It takes focus only when a new request becomes the current one: a later
+    /// snapshot for the same request (a countdown, another request joining the queue) leaves focus alone.
     private func update(_ pending: [ApprovalRequest]) {
         guard !pending.isEmpty else {
             selection.show(nil)
@@ -877,14 +906,16 @@ final class ApprovalPanelController: NSObject {
         }
         if let current = selection.currentID, let index = pending.firstIndex(where: { $0.id == current }) {
             lastIndex = index
+            if panel?.isVisible != true { present() }
         } else {
-            // The shown request was decided or expired: show the one that took its place.
+            // The shown request was decided, expired or replaced: show the one that took its place, as new.
             let index = min(lastIndex, pending.count - 1)
             selection.show(pending[index].id)
+            present()
         }
-        present()
     }
 
+    /// Orders the panel front, makes it key and restarts the Allow delay.
     private func present() {
         guard let center else { return }
         let panel = self.panel ?? makePanel(center: center)
@@ -892,6 +923,7 @@ final class ApprovalPanelController: NSObject {
         if !panel.isVisible {
             position(panel)
         }
+        selection.rearm()
         panel.orderFrontRegardless()
         panel.makeKey()
     }
@@ -4801,15 +4833,20 @@ struct ApprovalPanelView: View {
     var body: some View {
         Group {
             if let index {
+                // Capture the record itself: a decision goes to exactly what is on screen, never to
+                // whatever sits at this index when the click lands.
+                let request = center.pending[index]
                 ApprovalRequestView(
-                    request: center.pending[index],
+                    request: request,
                     position: index + 1,
                     count: center.pending.count,
-                    isDeciding: center.deciding.contains(center.pending[index].id),
-                    isArmed: selection.isArmed,
-                    error: center.errors[center.pending[index].id],
+                    isDeciding: center.deciding.contains(request.id),
+                    // Armed only for this exact record (id, nonce and hash): a fallback to another
+                    // record, or the same id with new content, shows disarmed until the delay passes.
+                    isArmed: selection.isArmed(for: request.id),
+                    error: center.errors[request.id],
                     onPage: { step in page(from: index, by: step) },
-                    onDecide: { choice in decide(center.pending[index], choice) }
+                    onDecide: { choice in decide(request, choice) }
                 )
             } else {
                 Text("No requests are waiting.")
@@ -4830,6 +4867,10 @@ struct ApprovalPanelView: View {
     }
 
     private func decide(_ request: ApprovalRequest, _ choice: ApprovalChoice) {
+        // Allow is pointer only: a key press (Space or Return on a focused button, from Full Keyboard
+        // Access or anything else) never allows. Deny stays on Return and Esc.
+        if choice != .deny && NSApp.currentEvent?.type == .keyDown { return }
+        guard choice == .deny || selection.isArmed(for: request.id) else { return }
         Task { await center.decide(request, choice) }
     }
 }
@@ -4868,14 +4909,14 @@ private struct ApprovalRequestView: View {
 
     private func content(secondsLeft: Int) -> some View {
         let expired = secondsLeft == 0
-        let canAllow = isArmed && !isDeciding && !expired && !request.noninteractive
+        let canAllow = isArmed && !isDeciding && !expired && request.canAllow
         return VStack(alignment: .leading, spacing: 14) {
             header
 
             commandBox
 
             if request.truncated {
-                Label("This command is longer than sbox can show, so what you see is cut short.",
+                Label("This command is longer than sbox can show, so what you see is cut short. It can only be denied.",
                       systemImage: "exclamationmark.triangle.fill")
                     .font(.callout)
                     .foregroundStyle(.orange)
@@ -5021,14 +5062,18 @@ private struct ApprovalRequestView: View {
                 if request.canOpenWindow {
                     Button("Allow for 15 Minutes") { onDecide(.window) }
                         .disabled(!canAllow)
+                        .focusable(false)
                         .help("Any root command from this session, without asking, for 15 minutes")
                 }
                 Spacer(minLength: 8)
                 if isDeciding {
                     ProgressView().controlSize(.small)
                 }
-                Button("Allow Once") { onDecide(.once) }
-                    .disabled(!canAllow)
+                if !request.truncated {
+                    Button("Allow Once") { onDecide(.once) }
+                        .disabled(!canAllow)
+                        .focusable(false)
+                }
                 Button("Deny") { onDecide(.deny) }
                     .keyboardShortcut(.defaultAction)
                     .disabled(isDeciding)
@@ -5046,7 +5091,7 @@ private struct ApprovalRequestView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-            } else if !request.noninteractive {
+            } else if !request.noninteractive && !request.truncated {
                 Text("Not from a terminal session, so it can only be allowed once.")
                     .font(.caption)
                     .foregroundStyle(.secondary)

@@ -49,6 +49,12 @@ with open(signers, "w", encoding="ascii") as fh:
     fh.write('sbox-host namespaces="sbox-sudo-decision@v1" %s %s\n' % (pub[0], pub[1]))
 
 VM = "0123456789abcdef0123456789abcdef"
+BOOT = "b0" * 16
+
+
+def sk(s):
+    """Session keys as the guest makes them: boot_id:pid:starttime."""
+    return "%s:%s" % (BOOT, s)
 gclock = [1000.0]
 core = G.Core(VM, 120, lambda msg, sig: G.ssh_keygen_verify(signers, msg, sig), clock=lambda: gclock[0])
 hclock = [5000.0]
@@ -112,7 +118,7 @@ mgr, relay, hello_ok = new_manager()
 check("hello with the expected vm_id keeps the relay", hello_ok and mgr.connected("sbox-dev"))
 
 # 2. Allow once: the host signature verifies in the guest; single use
-p1, ann1 = guest_request("100:1")
+p1, ann1 = guest_request(sk("100:1"))
 feed(mgr, ann1)
 check("interactive request is pending and notified", mgr.find(p1.rid) is not None and notified == [p1.rid])
 res = mgr.decide(p1.rid, p1.nonce, "once", "cli")
@@ -123,18 +129,18 @@ check("second decision for the same id refused on the host", res2.get("ok") is F
 check("recent records the user decision", mgr.snapshot()["recent"][0]["decided_by"] == "user:cli")
 
 # 3. Deny
-p2, ann2 = guest_request("100:1")
+p2, ann2 = guest_request(sk("100:1"))
 feed(mgr, ann2)
 res = mgr.decide(p2.rid, p2.nonce, "deny", "menubar")
 check("decide deny is signed and accepted as deny", res.get("ok") is True and p2.outcome == "deny")
-p2b, ann2b = guest_request("100:1")
+p2b, ann2b = guest_request(sk("100:1"))
 feed(mgr, ann2b)
 check("wrong nonce refused", mgr.decide(p2b.rid, "f" * 64, "once").get("ok") is False and p2b.outcome is None)
 check("bad decision word refused", mgr.decide(p2b.rid, p2b.nonce, "allow").get("ok") is False)
 mgr.decide(p2b.rid, p2b.nonce, "deny")
 
 # 4. vm_id mismatch and tampering
-p3, ann3 = guest_request("100:1")
+p3, ann3 = guest_request(sk("100:1"))
 bad = dict(ann3, vm_id="other-vm")
 feed(mgr, bad)
 check("request with another vm_id is dropped", mgr.find(p3.rid) is None)
@@ -158,17 +164,17 @@ feed(mgr, ann3)
 mgr.decide(p3.rid, p3.nonce, "deny")
 
 # 5. Windows: scope to (vm_id, session_key), null never windows, expiry, revoke
-pa, anna = guest_request("100:1")
+pa, anna = guest_request(sk("100:1"))
 feed(mgr, anna)
 res = mgr.decide(pa.rid, pa.nonce, "window", "cli")
 check("window decision allows the request (%s)" % res.get("error"), res.get("ok") is True and pa.outcome == "allow" and res.get("window"))
-pa2, anna2 = guest_request("100:1")
+pa2, anna2 = guest_request(sk("100:1"))
 before = len(notified)
 feed(mgr, anna2)
 check("same session inside the window is auto-allowed, verified by the guest, without a prompt",
       pa2.outcome == "allow" and mgr.find(pa2.rid) is None and len(notified) == before)
 check("auto-allow is recorded as decided by the window", mgr.snapshot()["recent"][0]["decided_by"] == "window")
-pb, annb = guest_request("200:2")
+pb, annb = guest_request(sk("200:2"))
 feed(mgr, annb)
 check("another session (B) still prompts", mgr.find(pb.rid) is not None and pb.outcome is None)
 mgr.decide(pb.rid, pb.nonce, "deny")
@@ -177,62 +183,149 @@ feed(mgr, annn)
 check("a request with no session key is never covered by a window", mgr.find(pn.rid) is not None and pn.outcome is None)
 check("a request with no session key cannot open a window", mgr.decide(pn.rid, pn.nonce, "window").get("ok") is False)
 mgr.decide(pn.rid, pn.nonce, "deny")
-check("windows are keyed by vm_id too", (VM, "100:1") in mgr.windows and ("other-vm", "100:1") not in mgr.windows)
+check("windows are keyed by vm_id too", (VM, sk("100:1")) in mgr.windows and ("other-vm", sk("100:1")) not in mgr.windows)
 hclock[0] += 15 * 60 + 1
 mgr.prune()
-pe, anne = guest_request("100:1")
+pe, anne = guest_request(sk("100:1"))
 feed(mgr, anne)
 check("after 15 minutes the window has expired and the session prompts again", mgr.find(pe.rid) is not None and pe.outcome is None)
 res = mgr.decide(pe.rid, pe.nonce, "window")
 check("reopened window", res.get("ok") is True)
-check("revoke removes the window", mgr.revoke(VM, "100:1") is True and not mgr.windows)
-pr, annr = guest_request("100:1")
+check("revoke removes the window", mgr.revoke(VM, sk("100:1")) is True and not mgr.windows)
+pr, annr = guest_request(sk("100:1"))
 feed(mgr, annr)
 check("after revoke the session prompts again", mgr.find(pr.rid) is not None and pr.outcome is None)
 mgr.decide(pr.rid, pr.nonce, "deny")
 
 # 6. sudo -n never prompts: deny at once without a window, allow inside one
 before = len(notified)
-pni, annni = guest_request("300:3", noninteractive=True)
+pni, annni = guest_request(sk("300:3"), noninteractive=True)
 feed(mgr, annni)
 check("sudo -n without a window is denied at once, never pending, never notified",
       pni.outcome == "deny" and mgr.find(pni.rid) is None and len(notified) == before)
 check("sudo -n deny is recorded as the noninteractive rule", mgr.snapshot()["recent"][0]["decided_by"] == "noninteractive")
-pw, annw = guest_request("300:3")
+pw, annw = guest_request(sk("300:3"))
 feed(mgr, annw)
 mgr.decide(pw.rid, pw.nonce, "window")
-pni2, annni2 = guest_request("300:3", noninteractive=True)
+pni2, annni2 = guest_request(sk("300:3"), noninteractive=True)
 feed(mgr, annni2)
 check("sudo -n inside a window is allowed at once", pni2.outcome == "allow" and len(notified) == before + 1)
-mgr.revoke(VM, "300:3")
+mgr.revoke(VM, sk("300:3"))
 pnn, annnn = guest_request(None, noninteractive=True)
 feed(mgr, annnn)
 check("sudo -n with no session is denied at once", pnn.outcome == "deny")
 
 # 7. resolved from the guest (timeout) is recorded; relay loss clears pending
-pt, annt = guest_request("400:4")
+pt, annt = guest_request(sk("400:4"))
 feed(mgr, annt)
 mgr.handle_line("sbox-dev", json.dumps({"type": "resolved", "id": pt.rid, "outcome": "timeout"}).encode())
 snap = mgr.snapshot()
 check("guest timeout clears the request and is recorded", mgr.find(pt.rid) is None and snap["recent"][0]["decision"] == "timeout"
       and snap["recent"][0]["decided_by"] == "guest")
 check("recent keeps at most 10 decisions", len(snap["recent"]) == 10)
-pd, annd = guest_request("400:4")
+pd, annd = guest_request(sk("400:4"))
 feed(mgr, annd)
 seq0 = mgr.seq
 mgr.detach("sbox-dev")
 check("relay loss drops pending requests and bumps seq", mgr.find(pd.rid) is None and mgr.seq > seq0)
 check("decide with no relay fails cleanly", mgr.decide(pd.rid, pd.nonce, "deny").get("ok") is False)
 
+# 7b. A hostile relay cannot swap the content behind an id (resolve X, then re-send X with other content)
+def same_id_other_content(ann_src, ann_other):
+    """ann_other's request re-labelled with ann_src's id: consistent on its own, so it parses."""
+    req = json.loads(base64.b64decode(ann_other["req_b64"]))
+    req["id"] = ann_src["id"]
+    b64 = base64.b64encode(json.dumps(req, sort_keys=True, separators=(",", ":")).encode()).decode()
+    return dict(ann_other, id=ann_src["id"], req_b64=b64, req_sha256=hashlib.sha256(b64.encode()).hexdigest())
+
+
+mgr5, relay5, _ = new_manager(audit=False)
+px, annx = guest_request(sk("800:8"), argv=["ls"])
+py_, anny = guest_request(sk("800:8"), argv=["rm", "-rf", "/"])
+feed(mgr5, annx)
+check("request X is pending", mgr5.find(px.rid) is not None)
+swap = same_id_other_content(annx, anny)
+feed(mgr5, swap)
+check("re-announcing pending X with other content keeps the original", mgr5.find(px.rid)["argv"] == ["ls"])
+mgr5.handle_line("sbox-dev", json.dumps({"type": "resolved", "id": px.rid, "outcome": "cancelled"}).encode())
+feed(mgr5, swap)
+check("after 'resolved X', X with other content is never admitted again", mgr5.find(px.rid) is None)
+feed(mgr5, annx)
+check("after 'resolved X', even the same X is never admitted again", mgr5.find(px.rid) is None)
+pz, annz = guest_request(sk("800:8"), argv=["id"])
+feed(mgr5, annz)
+mgr5.detach("sbox-dev")
+mgr5.attach("sbox-dev", VM, relay5.send)
+mgr5.handle_line("sbox-dev", json.dumps({"type": "hello", "proto": "sbox-sudo/1", "vm_id": VM, "boot_id": BOOT}).encode())
+feed(mgr5, same_id_other_content(annz, anny))
+check("after a relay reconnect, an id re-announced with other content is dropped", mgr5.find(pz.rid) is None)
+feed(mgr5, annz)
+check("after a relay reconnect, the same request is admitted again", mgr5.find(pz.rid) is not None)
+res = mgr5.decide(pz.rid, pz.nonce, "once", "menubar", req_sha256="0" * 64)
+check("decide refuses when the shown req_sha256 differs", res.get("ok") is False and pz.outcome is None)
+res = mgr5.decide(pz.rid, pz.nonce, "once", "menubar", req_sha256=annz["req_sha256"])
+check("decide with the shown req_sha256 is accepted (%s)" % res.get("error"), res.get("ok") is True and pz.outcome == "allow")
+
+# 7c. Truncated requests can only be denied
+pl2, annl2 = guest_request(sk("810:1"), argv=["echo"] + ["z"] * 300)
+feed(mgr5, annl2)
+check("over-long request is flagged truncated", mgr5.find(pl2.rid)["truncated"] is True)
+check("public pending carries req_sha256",
+      mgr5.snapshot()["pending"][0]["req_sha256"] == annl2["req_sha256"])
+for choice in ("once", "window"):
+    r = mgr5.decide(pl2.rid, pl2.nonce, choice, "menubar")
+    check("truncated request refuses %s" % choice, r.get("ok") is False and "only be denied" in r.get("error", "") and pl2.outcome is None)
+r = mgr5.decide(pl2.rid, pl2.nonce, "deny", "menubar")
+check("truncated request can be denied", r.get("ok") is True and pl2.outcome == "deny")
+
+# 7d. Windows: session keys must carry a boot id; a new boot clears windows; wall-clock expiry
+pold, annold = guest_request("100:1")
+feed(mgr5, annold)
+check("a session key without a boot id counts as no session", mgr5.find(pold.rid)["session_key"] is None)
+mgr5.decide(pold.rid, pold.nonce, "deny")
+pwin, annwin = guest_request(sk("820:2"))
+feed(mgr5, annwin)
+mgr5.decide(pwin.rid, pwin.nonce, "window")
+check("window open", (VM, sk("820:2")) in mgr5.windows)
+mgr5.handle_line("sbox-dev", json.dumps({"type": "hello", "proto": "sbox-sudo/1", "vm_id": VM, "boot_id": BOOT}).encode())
+check("a hello with the same boot id keeps windows", (VM, sk("820:2")) in mgr5.windows)
+mgr5.handle_line("sbox-dev", json.dumps({"type": "hello", "proto": "sbox-sudo/1", "vm_id": VM, "boot_id": "c1" * 16}).encode())
+check("a hello with a new boot id clears the VM's windows", not mgr5.windows)
+wall = [1766000000.0]
+mgr6 = S._ApprovalManager(S.make_approval_signer(host_key), clock=lambda: hclock[0], wall=lambda: wall[0],
+                          ack_timeout=5.0, log=lambda m: None)
+relay6 = FakeRelay(mgr6, "sbox-dev")
+mgr6.attach("sbox-dev", VM, relay6.send)
+mgr6.handle_line("sbox-dev", json.dumps({"type": "hello", "proto": "sbox-sudo/1", "vm_id": VM, "boot_id": BOOT}).encode())
+pw6, annw6 = guest_request(sk("830:3"))
+feed(mgr6, annw6)
+mgr6.decide(pw6.rid, pw6.nonce, "window")
+wall[0] += 15 * 60 + 1  # the Mac slept: wall time moved, the monotonic clock did not
+pw7, annw7 = guest_request(sk("830:3"))
+feed(mgr6, annw7)
+check("a window expires on wall-clock time even when the monotonic clock paused",
+      mgr6.find(pw7.rid) is not None and pw7.outcome is None and not mgr6.snapshot()["windows"])
+mgr6.decide(pw7.rid, pw7.nonce, "deny")
+
 # 8. Inert rendering and caps
 txt, cut = S.approval_inert("a\x1b[31mb‮c​\n\x00 ")
 check("inert rendering escapes ESC, bidi, zero-width, NUL, newline and line separators",
       "\x1b" not in txt and "‮" not in txt and "​" not in txt and "\x00" not in txt and "\n" not in txt
       and "\\u001b" in txt and "\\u202e" in txt and "\\n" in txt and not cut)
+txt, _ = S.approval_inert("a\\nb")
+check("a literal backslash is shown as \\\\, so text '\\n' differs from a real newline",
+      txt == "a\\\\nb" and txt != S.approval_inert("a\nb")[0])
+txt, _ = S.approval_inert("rm" + " " * 40 + "-rf /")
+check("a long run of spaces is collapsed into a visible marker", txt == "rm\u27e840 spaces\u27e9-rf /")
+check("up to 8 spaces stay as they are", S.approval_inert("a" + " " * 8 + "b")[0] == "a" + " " * 8 + "b")
+txt, _ = S.approval_inert("\u27e840 spaces\u27e9")
+check("literal marker brackets are escaped, so the marker cannot be faked", "\u27e8" not in txt and txt.startswith("\\u27e8"))
+check("invalid bytes (lone surrogates from the guest) differ from the same text typed literally",
+      S.approval_inert(G.fix_bytes("\xff"))[0] == "\\udcff" and S.approval_inert("\\udcff")[0] == "\\\\udcff")
 txt, cut = S.approval_inert("x" * 5000, 100)
 check("inert rendering caps length and flags truncation", len(txt) == 100 and cut)
 mgr3, relay3, _ = new_manager(audit=False)
-pl, annl = guest_request("500:5", argv=["echo", "\x1b]0;pwned\x07", "y" * 9000] + ["z"] * 300)
+pl, annl = guest_request(sk("500:5"), argv=["echo", "\x1b]0;pwned\x07", "y" * 9000] + ["z"] * 300)
 feed(mgr3, annl)
 rec = mgr3.find(pl.rid)
 check("long or hostile argv is rendered inert and flagged truncated",
@@ -293,7 +386,7 @@ async def rpc_checks():
     t0 = time.monotonic()
     idle = await br._dispatch_rpc("approvals.wait", {"since_seq": first["seq"], "timeout": 0.3})
     check("approvals.wait times out with the same seq", idle["seq"] == first["seq"] and time.monotonic() - t0 >= 0.25)
-    pq, annq = guest_request("600:6")
+    pq, annq = guest_request(sk("600:6"))
     loop.call_later(0.2, lambda: threading.Thread(target=feed, args=(m4, annq)).start())
     t0 = time.monotonic()
     woke = await br._dispatch_rpc("approvals.wait", {"since_seq": first["seq"], "timeout": 20})
@@ -304,7 +397,7 @@ async def rpc_checks():
     check("approvals.decide rejects decision words other than deny, once, window", bad["ok"] is False)
     good = await br._dispatch_rpc("approvals.decide", {"id": pq.rid, "nonce": pq.nonce, "decision": "window", "by": "menubar"})
     check("approvals.decide window over RPC (%s)" % good.get("error"), good["ok"] and pq.outcome == "allow")
-    rv = await br._dispatch_rpc("approvals.revoke", {"vm_id": VM, "session_key": "600:6"})
+    rv = await br._dispatch_rpc("approvals.revoke", {"vm_id": VM, "session_key": sk("600:6")})
     check("approvals.revoke over RPC", rv == {"ok": True, "revoked": True})
 
 asyncio.run(rpc_checks())
@@ -322,14 +415,14 @@ def w(o):
 w({"type": "hello", "proto": "sbox-sudo/1", "vm_id": core.vm_id, "timeout": 120, "signer": True})
 f = {"user": "eval", "uid": 501, "runas_uid": 0, "runas_user": "root", "command": "/bin/true",
      "argv": ["true", "relay-e2e"], "cwd": "/", "tty": "", "noninteractive": False}
-p, _ = core.new_request(f, "700:7", "codex", 7)
+p, _ = core.new_request(f, "%s:700:7", "codex", 7)
 w(p.announcement(core.vm_id, core.clock()))
 line = sys.stdin.readline()
 ok, err, rid = core.decide(json.loads(line))
 w({"type": "ack", "id": rid, "ok": ok, "error": err})
 w({"type": "resolved", "id": rid, "outcome": p.outcome or "cancelled"})
 sys.stdin.readline()
-""" % (gpath, G.VERIFY_DIR, VM, signers))
+""" % (gpath, G.VERIFY_DIR, VM, signers, BOOT))
 
 
 async def relay_checks():

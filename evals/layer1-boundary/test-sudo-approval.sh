@@ -423,6 +423,12 @@ if case == "allow":
         req = json.loads(base64.b64decode(ann["req_b64"]))
         out(req.get("vm_id") == ann["vm_id"] and req.get("runas_uid") == 0 and req.get("session_key"),
             "allow: canonical request carries vm_id, runas uid 0 and a session key")
+        boot = subprocess.run(SHELL + ["cat", "/proc/sys/kernel/random/boot_id"], capture_output=True, text=True).stdout
+        boot = boot.strip().replace("-", "").lower()
+        sk = str(req.get("session_key") or "")
+        out(len(boot) == 32 and sk.startswith(boot + ":") and sk.count(":") == 2,
+            "allow: session key is boot_id:pid:starttime (%r)" % sk)
+        out(r.hello.get("boot_id") == boot, "allow: hello carries the guest boot id")
         r.send(decision(ann, "allow", sign(message(ann, "allow"))))
         a = ack(r, ann["id"])
         out(bool(a and a.get("ok")), "allow: signed decision accepted (%s)" % (a and a.get("error")))
@@ -489,6 +495,87 @@ elif case == "noninteractive":
     rc, _, se = finish(p, timeout=30)
     out(rc != 0 and "approver unavailable" in se and time.time() - t0 < 20,
         "sudo -n with no Mac relay is refused at once (rc=%s err=%r)" % (rc, se.strip()))
+elif case == "envset":
+    # Environment variables and -g never reach the Mac: refused by sudoers (NOSETENV) or the plugin.
+    r = Relay()
+    tries = [
+        ("-E", ["sudo", "-E"]),
+        ("--preserve-env", ["sudo", "--preserve-env"]),
+        ("--preserve-env=LIST", ["env", "LD_PRELOAD=/nonexistent.so", "sudo", "--preserve-env=LD_PRELOAD"]),
+        ("VAR=value", ["sudo", "LD_PRELOAD=/nonexistent.so"]),
+        ("-g", ["sudo", "-g", "root"]),
+    ]
+    for label, pre in tries:
+        m = "%s-%s" % (marker, label.strip("-=").replace("=", "").lower())
+        p = subprocess.Popen(SHELL + pre + ["--", "/bin/sh", "-c", 'exec "$@"', m, "true"], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        rc, _, se = finish(p, timeout=30)
+        ann = request_for(r, m, timeout=3)
+        out(rc != 0 and ann is None and "not allowed" in se,
+            "sudo %s refused before any prompt (rc=%s err=%r)" % (label, rc, se.strip()[:200]))
+        if ann:
+            r.send(decision(ann, "deny", sign(message(ann, "deny"))))
+        time.sleep(2.5)
+    # Exported variables are stripped by env_reset, so ordinary use still prompts.
+    m = marker + "-exported"
+    p = subprocess.Popen(SHELL + ["env", "SBOX_L1_JUNK=1", "LC_ALL=C.UTF-8", "DISPLAY=:9", "sudo", "--", "/bin/sh", "-c",
+                                  'exec "$@"', m, "true"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True)
+    ann = request_for(r, m, timeout=30)
+    if ann:
+        r.send(decision(ann, "deny", sign(message(ann, "deny"))))
+    rc, _, se = finish(p)
+    out(ann is not None and "denied by user" in se, "exported variables (stripped by env_reset) still reach the Mac (err=%r)" % se.strip()[:200])
+    lst = subprocess.run(SHELL + ["sudo", "-n", "-l"], capture_output=True, text=True)
+    out("NOSETENV" in lst.stdout, "sudo -l shows the NOSETENV rule from 99-sbox")
+    r.close()
+elif case == "fakesshd":
+    # A process the guest user names "sshd" is not a session root: both requests share one session key.
+    r = Relay()
+    script = ('m="$1"; d="$(mktemp -d)"; cp /bin/bash "$d/sshd"; '
+              'sudo -- /bin/sh -c \'exec "$@"\' "$m-outer" true & sleep 3; '
+              '"$d/sshd" -c \'sudo -- /bin/sh -c "exec \\"\\$@\\"" "$1" true\' _ "$m-inner"; wait; rm -rf "$d"')
+    p = subprocess.Popen(SHELL + ["bash", "-c", script, "_", marker], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    outer = request_for(r, marker + "-outer")
+    inner = request_for(r, marker + "-inner")
+    keys = []
+    for ann in (outer, inner):
+        if ann:
+            keys.append(json.loads(base64.b64decode(ann["req_b64"])).get("session_key"))
+            r.send(decision(ann, "deny", sign(message(ann, "deny"))))
+    finish(p)
+    out(len(keys) == 2 and keys[0] and keys[0] == keys[1],
+        "a process named sshd by the guest user does not start a new session (%r)" % (keys,))
+    r.close()
+elif case == "readers":
+    # Readers beyond the limit are refused; established readers (the Mac relay) are never evicted.
+    r = Relay()
+    extra, refused = [], None
+    for _ in range(12):
+        x = subprocess.Popen(SHELL + ["socat", "-", "UNIX-CONNECT:/run/sbox/approval-host.sock"],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        first = x.stdout.readline()
+        try:
+            msg = json.loads(first.decode("utf-8")) if first else {}
+        except ValueError:
+            msg = {}
+        if msg.get("type") == "error":
+            refused = msg
+            x.terminate()
+            break
+        extra.append(x)
+    out(refused is not None and "too many readers" in refused.get("error", ""),
+        "a reader beyond the limit is refused (%r after %d extra readers)" % (refused, len(extra)))
+    p = sudo(marker, "true")
+    ann = request_for(r, marker)
+    out(ann is not None, "the first reader (as the Mac relay) still receives requests when the slots are full")
+    if ann:
+        r.send(decision(ann, "deny", sign(message(ann, "deny"))))
+    finish(p)
+    for x in extra:
+        x.terminate()
+    r.close()
 elif case == "timeout":
     r = Relay()
     limit = int(r.hello.get("timeout", 120)) if r.hello else 120
@@ -541,6 +628,11 @@ if [[ "$QUICK" -eq 0 ]]; then
   run_case forgery
   run_case noninteractive
   run_case timeout
+
+  # 4b. Review fixes: environment variables and -g, fake sshd session roots, reader limit
+  run_case envset
+  run_case fakesshd
+  run_case readers
 
   # 5. Rootless Docker: no docker group, no root daemon, user socket, LAN blocked from containers
   if guest bash -euo pipefail -c '

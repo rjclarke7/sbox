@@ -4102,7 +4102,10 @@ _APPROVAL_ID_RE = re.compile(r"\A[0-9a-f]{8}\Z")
 _APPROVAL_NONCE_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _APPROVAL_SHA_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _APPROVAL_VMID_RE = re.compile(r"\A[A-Za-z0-9._-]{1,64}\Z")
-_APPROVAL_SESSION_RE = re.compile(r"\A[0-9]{1,10}:[0-9]{1,20}\Z")
+# boot_id:pid:starttime. The boot id keeps a window from matching a reused pid:starttime after a reboot.
+_APPROVAL_SESSION_RE = re.compile(r"\A[0-9a-f]{32}:[0-9]{1,10}:[0-9]{1,20}\Z")
+_APPROVAL_BOOT_RE = re.compile(r"\A[0-9a-f]{32}\Z")
+APPROVAL_SPACE_RUN = 8
 _APPROVAL_B64_RE = re.compile(r"\A[A-Za-z0-9+/]*={0,2}\Z")
 
 
@@ -4114,17 +4117,37 @@ def approval_decision_message(vm_id: str, nonce: str, req_b64: str, decision: st
 
 def approval_inert(value: object, limit: int = APPROVAL_STR_CAP) -> Tuple[str, bool]:
     """Render untrusted guest text inert: control, format (bidi, zero-width), separator, private and
-    unassigned characters become visible escapes. Returns (text, truncated)."""
+    unassigned characters become visible escapes. Returns (text, truncated).
+
+    Every escape is unambiguous: a literal backslash is shown as \\\\, so the text "\\n" can never pass
+    for an escaped newline. A run of more than APPROVAL_SPACE_RUN spaces is shown as "\u27e8N spaces\u27e9"
+    (so a long gap cannot push the rest of a command out of sight), and literal \u27e8 and \u27e9 are
+    escaped, so the marker cannot be faked. Invalid bytes arrive from the guest as lone surrogates
+    (U+DC80 to U+DCFF) and show as \\udcNN."""
     s = value if isinstance(value, str) else ("" if value is None else str(value))
     out: List[str] = []
     used = 0
-    for ch in s:
-        if ch == "\n":
+    i, n = 0, len(s)
+    while i < n:
+        ch = s[i]
+        i += 1
+        if ch == " ":
+            j = i
+            while j < n and s[j] == " ":
+                j += 1
+            run = j - i + 1
+            i = j
+            rep = " " * run if run <= APPROVAL_SPACE_RUN else "\u27e8%d spaces\u27e9" % run
+        elif ch == "\\":
+            rep = "\\\\"
+        elif ch == "\n":
             rep = "\\n"
         elif ch == "\t":
             rep = "\\t"
         elif ch == "\r":
             rep = "\\r"
+        elif ch in ("\u27e8", "\u27e9"):
+            rep = "\\u%04x" % ord(ch)
         else:
             cat = unicodedata.category(ch)
             if cat in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp") or (cat == "Zs" and ch != " "):
@@ -4212,6 +4235,7 @@ def approval_parse_request(ann: object, vm_id: str) -> Optional[Dict[str, object
         "nonce": nonce,
         "vm_id": vm_id,
         "req_b64": req_b64,
+        "req_sha256": req_sha,
         "expires_in": expires_in,
         "noninteractive": req["noninteractive"],
         "session_key": session_key,
@@ -4444,13 +4468,21 @@ class _ApprovalManager:
         self._acks: Dict[Tuple[str, str], Dict[str, object]] = {}
         self._inflight: Set[Tuple[str, str]] = set()
         self._decided: "collections.OrderedDict[Tuple[str, str], bool]" = collections.OrderedDict()
+        # Ids the guest said were resolved: never admitted again. A relay's output is hostile (its guest
+        # end runs through the guest user's shell), so it could otherwise resolve id X and re-send X with
+        # other content while a panel still shows (and has armed) X.
+        self._resolved: "collections.OrderedDict[Tuple[str, str], bool]" = collections.OrderedDict()
+        # (nonce, req_sha256) first seen for each id: a re-announcement (relay reconnect) must match it.
+        self._seen: "collections.OrderedDict[Tuple[str, str], Tuple[str, str]]" = collections.OrderedDict()
+        self._boot_ids: Dict[str, str] = {}
         self.seq = 0
         self.epoch = uuid.uuid4().hex[:8]
 
     # -- relay lifecycle ------------------------------------------------------------------
     def attach(self, instance: str, vm_id: str, send: Callable[[bytes], None]) -> None:
         with self._lock:
-            self._relays[instance] = {"vm_id": vm_id, "send": send, "hello": False, "signer": None, "timeout": None}
+            self._relays[instance] = {"vm_id": vm_id, "send": send, "hello": False, "signer": None, "timeout": None,
+                                      "boot_id": None}
         self._changed()
 
     def detach(self, instance: str) -> None:
@@ -4497,11 +4529,26 @@ class _ApprovalManager:
                 self._log(f"{instance}: hello does not match (proto {msg.get('proto')!r}, vm_id {str(msg.get('vm_id'))[:80]!r}, "
                           f"expected {relay['vm_id']!r}); closing relay")
                 return False
+            boot = msg.get("boot_id")
+            boot_id = boot if isinstance(boot, str) and _APPROVAL_BOOT_RE.match(boot) else None
             with self._lock:
                 relay["hello"] = True
                 relay["signer"] = msg.get("signer") is True
                 relay["timeout"] = msg.get("timeout") if type(msg.get("timeout")) is int else None
+                relay["boot_id"] = boot_id
+                # A new boot: drop this VM's windows. (They could not match anyway, since session keys
+                # carry the boot id; the hello is untrusted, so it is only ever used to take windows away.)
+                prev = self._boot_ids.get(instance)
+                if boot_id is not None:
+                    self._boot_ids[instance] = boot_id
+                if prev is not None and boot_id != prev:
+                    for k in [k for k, w in self.windows.items() if w.get("instance") == instance or k[0] == relay["vm_id"]]:
+                        self.windows.pop(k, None)
             self._changed()
+            return True
+        if typ == "error":
+            err_txt, _ = approval_inert(msg.get("error") if isinstance(msg.get("error"), str) else "", 200)
+            self._log(f"{instance}: the VM refused the relay: {err_txt}")
             return True
         if not relay["hello"]:
             return True
@@ -4523,11 +4570,22 @@ class _ApprovalManager:
         rec["instance"] = instance
         rec["deadline"] = now + int(rec["expires_in"])  # type: ignore[call-overload]
         auto: Optional[Tuple[str, str]] = None
+        ident = (str(rec["nonce"]), str(rec["req_sha256"]))
         with self._lock:
-            if key in self.pending or key in self._inflight or key in self._decided:
+            if key in self._decided or key in self._resolved:
+                self._log(f"{instance}: request {key[1]} was already resolved; re-announcement dropped")
+                return
+            seen = self._seen.get(key)
+            if seen is not None and seen != ident:
+                self._log(f"{instance}: request {key[1]} re-announced with different content; dropped")
+                return
+            if key in self.pending or key in self._inflight:
                 if key in self.pending:
                     self.pending[key]["deadline"] = rec["deadline"]
                 return
+            self._seen[key] = ident
+            while len(self._seen) > 4096:
+                self._seen.popitem(last=False)
             win = self._active_window(str(rec["vm_id"]), rec["session_key"], now)  # type: ignore[arg-type]
             if win is not None:
                 auto = ("allow", "window")
@@ -4561,6 +4619,9 @@ class _ApprovalManager:
         with self._lock:
             rec = self.pending.pop(key, None)
             ours = key in self._inflight or key in self._decided
+            self._resolved[key] = True
+            while len(self._resolved) > 4096:
+                self._resolved.popitem(last=False)
         if rec is not None and not ours:
             by = "guest" if outcome in ("timeout", "cancelled") else "another approver"
             self._record(rec, str(outcome), by, None)
@@ -4586,9 +4647,13 @@ class _ApprovalManager:
         if not session_key:
             return None
         win = self.windows.get((vm_id, session_key))
-        if win is None or float(win["expires_mono"]) <= now:  # type: ignore[arg-type]
+        if win is None or self._window_expired(win, now):
             return None
         return win
+
+    def _window_expired(self, win: Dict[str, object], now: float) -> bool:
+        """Expired by either clock: the monotonic one stops while the Mac sleeps, wall time does not."""
+        return float(win["expires_mono"]) <= now or float(win["expires"]) <= self._wall()  # type: ignore[arg-type]
 
     def _send_decision(self, instance: str, rec: Dict[str, object], decision: str, decided_by: str,
                        wait_ack: bool, window_info: Optional[Dict[str, object]] = None) -> Tuple[bool, str]:
@@ -4643,8 +4708,10 @@ class _ApprovalManager:
                     return rec
         return None
 
-    def decide(self, rid: str, nonce: str, choice: str, by: str = "user") -> Dict[str, object]:
-        """Apply a human decision: choice deny|once|window. Blocks until the guest acks (or times out)."""
+    def decide(self, rid: str, nonce: str, choice: str, by: str = "user",
+               req_sha256: Optional[str] = None) -> Dict[str, object]:
+        """Apply a human decision: choice deny|once|window. Blocks until the guest acks (or times out).
+        req_sha256, when given, must match the request the approver was shown."""
         if choice not in ("deny", "once", "window"):
             return {"ok": False, "error": "decision must be deny, once or window"}
         if not isinstance(rid, str) or not _APPROVAL_ID_RE.match(rid) or not isinstance(nonce, str) or not _APPROVAL_NONCE_RE.match(nonce):
@@ -4657,6 +4724,10 @@ class _ApprovalManager:
                     break
             if rec is None:
                 return {"ok": False, "error": f"no pending request {rid} (already decided, expired or cancelled)"}
+            if req_sha256 is not None and not hmac_compare(str(rec["req_sha256"]), str(req_sha256)):
+                return {"ok": False, "error": f"request {rid} is not the one shown (its content changed); nothing was decided"}
+            if rec.get("truncated") and choice != "deny":
+                return {"ok": False, "error": "this request is longer than sbox can show, so it can only be denied"}
             key = (str(rec["instance"]), rid)
             if key in self._inflight:
                 return {"ok": False, "error": f"request {rid} is already being decided"}
@@ -4702,7 +4773,7 @@ class _ApprovalManager:
         now = self._clock()
         changed = False
         with self._lock:
-            for k in [k for k, w in self.windows.items() if float(w["expires_mono"]) <= now]:  # type: ignore[arg-type]
+            for k in [k for k, w in self.windows.items() if self._window_expired(w, now)]:
                 self.windows.pop(k, None)
                 changed = True
             for k in [k for k, r in self.pending.items() if float(r["deadline"]) + 10 <= now]:  # type: ignore[arg-type]
@@ -4714,7 +4785,7 @@ class _ApprovalManager:
     # -- views ----------------------------------------------------------------------------
     def public_pending(self, rec: Dict[str, object], now: Optional[float] = None) -> Dict[str, object]:
         now = self._clock() if now is None else now
-        out = {k: rec.get(k) for k in ("id", "nonce", "instance", "vm_id", "user", "uid", "runas_user", "runas_uid",
+        out = {k: rec.get(k) for k in ("id", "nonce", "req_sha256", "instance", "vm_id", "user", "uid", "runas_user", "runas_uid",
                                         "command", "argv", "command_line", "truncated", "cwd", "tty", "noninteractive",
                                         "session_key", "session_short", "agent", "pid", "created", "expires")}
         out["expires_in"] = max(0, int(float(rec.get("deadline", now)) - now))  # type: ignore[arg-type]
@@ -4724,7 +4795,7 @@ class _ApprovalManager:
         now = self._clock() if now is None else now
         return {"vm_id": win["vm_id"], "session_key": win["session_key"], "session_short": win["session_short"],
                 "instance": win["instance"], "agent": win["agent"], "expires": int(float(win["expires"])),  # type: ignore[arg-type]
-                "expires_in": max(0, int(float(win["expires_mono"]) - now))}  # type: ignore[arg-type]
+                "expires_in": max(0, min(int(float(win["expires_mono"]) - now), int(float(win["expires"]) - self._wall())))}  # type: ignore[arg-type]
 
     def snapshot(self) -> Dict[str, object]:
         now = self._clock()
@@ -4734,7 +4805,7 @@ class _ApprovalManager:
                 "seq": self.seq,
                 "epoch": self.epoch,
                 "pending": [self.public_pending(r, now) for r in pending],
-                "windows": [self.public_window(w, now) for w in self.windows.values() if float(w["expires_mono"]) > now],  # type: ignore[arg-type]
+                "windows": [self.public_window(w, now) for w in self.windows.values() if not self._window_expired(w, now)],
                 "recent": list(self.recent)[::-1],
                 "relays": self.relays(),
             }
@@ -5690,9 +5761,12 @@ class _SboxBroker:
             rid, nonce, choice = params.get("id"), params.get("nonce"), params.get("decision")
             by = params.get("by")
             by_s = by if by in ("cli", "menubar") else "rpc"
+            req_sha = params.get("req_sha256")
             if not isinstance(rid, str) or not isinstance(nonce, str) or choice not in ("deny", "once", "window"):
                 return {"ok": False, "error": "need string id and nonce, and decision deny, once or window"}
-            return await asyncio.to_thread(mgr.decide, rid, nonce, str(choice), str(by_s))
+            if req_sha is not None and not isinstance(req_sha, str):
+                return {"ok": False, "error": "req_sha256 must be a string"}
+            return await asyncio.to_thread(mgr.decide, rid, nonce, str(choice), str(by_s), req_sha)
         if method == "approvals.revoke":
             vm_id, session_key = params.get("vm_id"), params.get("session_key")
             if not isinstance(vm_id, str) or not isinstance(session_key, str):
@@ -5813,7 +5887,8 @@ def _approval_request_lines(rec: Dict[str, object], full: bool = False) -> List[
     if rec.get("noninteractive"):
         lines.append("    noninteractive (sudo -n): answered automatically (allowed only inside a window), never by hand")
     if rec.get("truncated"):
-        lines.append("    WARNING: this request is longer than sbox will display; what is shown above is cut short.")
+        lines.append("    WARNING: this request is longer than sbox will display; what is shown above is cut short, "
+                     "so it can only be denied.")
     return lines
 
 
@@ -5928,10 +6003,16 @@ def _require_approval_tty(sub: str) -> None:
 
 
 def _approval_decide(direct: Optional[_DirectApprovals], rec: Dict[str, object], choice: str) -> Dict[str, object]:
+    # id, nonce and req_sha256 all come from the record this command printed, so the decision applies only
+    # to that exact request.
+    sha = rec.get("req_sha256")
+    sha_s = sha if isinstance(sha, str) else ""
     if direct is not None:
-        return direct.manager.decide(str(rec["id"]), str(rec["nonce"]), choice, "cli")
-    r = broker_rpc("approvals.decide", {"id": rec["id"], "nonce": rec["nonce"], "decision": choice, "by": "cli"},
-                   timeout=APPROVAL_ACK_TIMEOUT + 20.0)
+        return direct.manager.decide(str(rec["id"]), str(rec["nonce"]), choice, "cli", sha_s or None)
+    params: Dict[str, object] = {"id": rec["id"], "nonce": rec["nonce"], "decision": choice, "by": "cli"}
+    if sha_s:
+        params["req_sha256"] = sha_s
+    r = broker_rpc("approvals.decide", params, timeout=APPROVAL_ACK_TIMEOUT + 20.0)
     return r if r is not None else {"ok": False, "error": "the sbox broker did not answer"}
 
 
@@ -5966,6 +6047,10 @@ def cmd_approve(args: List[str]) -> int:
     try:
         if rec.get("noninteractive"):
             die("This request came from sudo -n, which is never approved by hand: sbox allows it only inside a window.")
+        if rec.get("truncated"):
+            sys.stdout.write("\n".join(_approval_request_lines(rec)) + "\n")
+            die(f"Request {rid} is longer than sbox can show, so you cannot see everything it would run. "
+                f"It can only be denied: 'sbox deny {rid}'.")
         if window and not rec.get("session_key"):
             die("This request did not come from an ssh session, so it cannot open a window. Approve it once instead.")
         if window and direct is not None:
