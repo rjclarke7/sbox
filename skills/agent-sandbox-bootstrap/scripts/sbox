@@ -555,8 +555,18 @@ def check_lima_version() -> str:
     return ver
 
 
+# Lima 2.3.1's `limactl list --json` puts each instance's full config on one line and fails with
+# "bufio.Scanner: token too long" once that line passes 64 KiB, which lima-dev.yaml now does.
+# Ask only for the fields sbox reads, in the same one-JSON-object-per-line shape.
+LIMA_LIST_CMD = [
+    "limactl", "list", "--format",
+    '{"name":{{json .Name}},"status":{{json .Status}},"disk":{{json .Disk}},'
+    '"errors":[{{range $i, $e := .Errors}}{{if $i}},{{end}}{{json (printf "%v" $e)}}{{end}}]}',
+]
+
+
 def lima_instance_status(target: str) -> Optional[str]:
-    r = subprocess.run(["limactl", "list", "--json"], capture_output=True, text=True)
+    r = subprocess.run(LIMA_LIST_CMD, capture_output=True, text=True)
     for line in r.stdout.splitlines():
         line = line.strip()
         if not line:
@@ -575,7 +585,7 @@ def lima_instance_status(target: str) -> Optional[str]:
 
 def _lima_instance_errors(target: str) -> str:
     """Lima's own errors for an instance, formatted for an error message ('' when none)."""
-    r = subprocess.run(["limactl", "list", "--json"], capture_output=True, text=True)
+    r = subprocess.run(LIMA_LIST_CMD, capture_output=True, text=True)
     for line in r.stdout.splitlines():
         try:
             obj = json.loads(line)
@@ -4400,7 +4410,7 @@ def approval_candidates() -> List[Tuple[str, str]]:
     if not shutil.which("limactl"):
         return []
     try:
-        r = subprocess.run(["limactl", "list", "--json"], capture_output=True, text=True, timeout=30)
+        r = subprocess.run(LIMA_LIST_CMD, capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.SubprocessError):
         return []
     found: List[Tuple[str, str]] = []
@@ -7958,7 +7968,7 @@ def cmd_uninstall(args: List[str]) -> None:
 
     managed_vms: List[str] = []
     if shutil.which("limactl"):
-        r = subprocess.run(["limactl", "list", "--json"], capture_output=True, text=True)
+        r = subprocess.run(LIMA_LIST_CMD, capture_output=True, text=True)
         existing_vms = set()
         for line in r.stdout.splitlines():
             line = line.strip()
@@ -8078,7 +8088,7 @@ def cmd_list(args: List[str]) -> None:
 
     cfg = load_config(fail_closed_on_corrupt=False)
     home_real = canonicalize_dir(os.path.expanduser("~"))
-    r = subprocess.run(["limactl", "list", "--json"], capture_output=True, text=True)
+    r = subprocess.run(LIMA_LIST_CMD, capture_output=True, text=True)
     rows: List[Tuple[str, str, str, str, str]] = []
     for line in r.stdout.splitlines():
         line = line.strip()

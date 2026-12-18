@@ -44,7 +44,7 @@ cleanup() {
   if command -v limactl >/dev/null 2>&1 && [[ -d "$TMP_LIMA" ]]; then
     local vm_names
     vm_names="$(
-      LIMA_HOME="$TMP_LIMA" limactl list --json 2>/dev/null | python3 -c '
+      LIMA_HOME="$TMP_LIMA" limactl list --format '{"name":{{json .Name}},"status":{{json .Status}}}' 2>/dev/null | python3 -c '
 import json, sys
 for line in sys.stdin:
     line = line.strip()
@@ -121,7 +121,7 @@ else
 fi
 
 BASE_STATUS="$(
-  LIMA_HOME="$TMP_LIMA" limactl list --json 2>/dev/null | python3 -c '
+  LIMA_HOME="$TMP_LIMA" limactl list --format '{"name":{{json .Name}},"status":{{json .Status}}}' 2>/dev/null | python3 -c '
 import json, sys
 for line in sys.stdin:
     line = line.strip()
