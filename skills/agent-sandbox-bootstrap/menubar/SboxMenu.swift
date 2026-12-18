@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Darwin
 import Foundation
 import SwiftUI
@@ -415,6 +416,8 @@ final class SboxAppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+// The snapshot harness (menubar/snapshot) compiles this file with -D SBOX_SNAPSHOT and supplies its own entry point.
+#if !SBOX_SNAPSHOT
 @main
 struct SboxMenuApp: App {
     @NSApplicationDelegateAdaptor(SboxAppDelegate.self) private var appDelegate
@@ -461,6 +464,7 @@ struct SboxMenuApp: App {
         return canvas
     }
 }
+#endif
 
 // MARK: - ViewModel
 
@@ -542,9 +546,23 @@ final class SboxViewModel: ObservableObject {
     nonisolated static func agentDisplayName(_ agent: String) -> String {
         switch agent {
         case "agy":
-            return "Antigravity"
+            return "Antigravity CLI"
         case "claude":
             return "Claude Code"
+        case "codex":
+            return "Codex CLI"
+        default:
+            return agent
+        }
+    }
+
+    /// The name of an agent's desktop app, as it appears in /Applications.
+    nonisolated static func desktopAppName(_ agent: String) -> String {
+        switch agent {
+        case "agy":
+            return "Antigravity"
+        case "claude":
+            return "Claude"
         case "codex":
             return "Codex"
         default:
@@ -661,6 +679,35 @@ final class SboxViewModel: ObservableObject {
         }
         startBackgroundRefresh()
     }
+
+    #if SBOX_SNAPSHOT
+    /// Snapshot harness only (never in the app build): a view model built from fixture state.
+    /// It does not start the broker, poll, read UserDefaults or run the sbox CLI.
+    init(
+        snapshotStatus: SboxStatus?,
+        statusFailures: Int = 0,
+        lastStatusSuccess: Date? = nil,
+        recentFolders: [String] = [],
+        currentFolder: String? = nil,
+        lastLauncher: FolderLauncher? = nil,
+        claudeDesktopInstalled: Bool = false,
+        claudeDesktopNeedsUpdate: Bool = false,
+        antigravityDesktopInstalled: Bool = false
+    ) {
+        status = snapshotStatus
+        consecutiveStatusFailures = statusFailures
+        self.lastStatusSuccess = lastStatusSuccess
+        self.recentFolders = recentFolders
+        storedCurrentFolder = currentFolder
+        self.lastLauncher = lastLauncher
+        self.claudeDesktopInstalled = claudeDesktopInstalled
+        self.claudeDesktopNeedsUpdate = claudeDesktopNeedsUpdate
+        self.antigravityDesktopInstalled = antigravityDesktopInstalled
+        if let snapshotStatus {
+            syncDrafts(from: snapshotStatus)
+        }
+    }
+    #endif
 
     // MARK: Formatting & Bounds Helpers
 
@@ -1241,12 +1288,22 @@ final class SboxViewModel: ObservableObject {
             prompt: "Choose",
             message: "Choose a default workspace folder for sbox-dev"
         ) else { return }
+        await setDefaultWorkspace(folderURL.path)
+    }
 
+    /// Makes an already mounted folder the default workspace, with the same restart handling.
+    func useAsDefaultWorkspace(_ path: String) async {
+        errorMessage = nil
+        await setDefaultWorkspace(path)
+    }
+
+    private func setDefaultWorkspace(_ path: String) async {
+        let name = URL(fileURLWithPath: path).lastPathComponent
         await performConfigUpdate(
-            baseArguments: ["config", "--default-workspace", folderURL.path],
+            baseArguments: ["config", "--default-workspace", path],
             label: "Updating default folder…",
             restartTitle: "Restart sbox-dev to change default folder?",
-            successToast: "Updated default folder to \(folderURL.lastPathComponent)",
+            successToast: "Updated default folder to \(name)",
             failureFallback: "Failed to update default workspace."
         )
     }
@@ -1270,6 +1327,14 @@ final class SboxViewModel: ObservableObject {
         )
         if succeeded {
             hasEditedResources = false
+        }
+    }
+
+    /// Discards unapplied CPU, memory and disk edits.
+    func revertResourceChanges() {
+        hasEditedResources = false
+        if let status {
+            syncDrafts(from: status)
         }
     }
 
@@ -1628,7 +1693,7 @@ final class SboxViewModel: ObservableObject {
             openInTerminal(.shell(directory: path))
         case .claudeDesktop:
             if claudeDesktopNeedsUpdate {
-                errorMessage = "Needs Claude Desktop 2.110 or later."
+                errorMessage = "Needs the Claude app, version 2.110 or later."
                 return
             }
             guard let path = mountedLaunchFolder() else { return }
@@ -1683,7 +1748,7 @@ final class SboxViewModel: ObservableObject {
             errorMessage = "Failed to build the Claude Desktop link."
             return
         }
-        showToast("Opening Claude Desktop (SSH: sbox)…")
+        showToast("Opening Claude (SSH: sbox)…")
         NSWorkspace.shared.open(url)
     }
 
@@ -1950,39 +2015,291 @@ struct SboxPopoverView: View {
     }
 }
 
-// MARK: - Control Centre Pane
+// MARK: - Shared Presentation Helpers
 
-private enum PaneMetrics {
-    static let width: CGFloat = 320
-    static let padding: CGFloat = 16
-    static let sectionSpacing: CGFloat = 12
-    static let moduleDiameter: CGFloat = 44
+extension SboxViewModel {
+    /// One line describing sbox-dev, shared by the pane's status module and the Virtual Machine settings.
+    var vmStateDescription: String {
+        if isTransientBroken { return "Updating…" }
+        if isBrokenConfirmed { return "Needs attention" }
+        guard let status else { return isStatusDegraded ? "Unknown" : "Checking…" }
+        switch status.vmStatus {
+        case "Running":
+            let count = status.totalActiveSessions
+            guard count > 0 else { return "Running" }
+            return "Running · \(count) session\(count == 1 ? "" : "s")"
+        case "Stopped", "Absent", "NotCreated":
+            return status.enabled ? "Sleeping, wakes when you connect" : "Stopped"
+        default:
+            return status.vmStatus
+        }
+    }
+
+    var vmNeedsAttention: Bool {
+        isBrokenConfirmed
+    }
+
+    /// The installed desktop app's icon for an agent, or nil when there is no app to show.
+    func desktopAppIcon(for agent: String) -> NSImage? {
+        switch agent {
+        case "claude":
+            return claudeDesktopInstalled ? AppIcons.icon(forApp: Self.claudeDesktopAppPath) : nil
+        case "agy":
+            return antigravityDesktopInstalled ? AppIcons.icon(forApp: Self.antigravityAppPath) : nil
+        default:
+            return nil
+        }
+    }
 }
 
-private struct SboxControlPaneView: View {
+/// App icons read from /Applications, once per path.
+@MainActor
+enum AppIcons {
+    private static var cache: [String: NSImage] = [:]
+
+    #if SBOX_SNAPSHOT
+    /// Snapshot harness only: stand-in icons for apps that are not installed where it runs.
+    static var snapshotIcons: [String: NSImage] = [:]
+    #endif
+
+    static func icon(forApp path: String) -> NSImage {
+        #if SBOX_SNAPSHOT
+        if let icon = snapshotIcons[path] { return icon }
+        #endif
+        if let cached = cache[path] { return cached }
+        let icon = NSWorkspace.shared.icon(forFile: path)
+        cache[path] = icon
+        return icon
+    }
+}
+
+@MainActor
+private final class HoverState: ObservableObject {
+    @Published var isHovered = false
+}
+
+/// An agent's look, shared by the pane and Settings: its app icon when the app is installed,
+/// otherwise a tinted circle with a monogram. CLI uses carry a small Terminal badge.
+private struct AgentIcon: View {
+    let agent: String
+    let appIcon: NSImage?
+    var showsTerminalBadge: Bool = false
+    var size: CGFloat = 26
+    var isDimmed: Bool = false
+
+    private var monogram: String {
+        switch agent {
+        case "claude": return "Cl"
+        case "codex": return "Cx"
+        case "agy": return "Ag"
+        default: return String(agent.prefix(2)).capitalized
+        }
+    }
+
+    private var tint: Color {
+        switch agent {
+        case "claude": return .orange
+        case "codex": return .indigo
+        default: return .blue
+        }
+    }
+
+    var body: some View {
+        ZStack(alignment: .bottomTrailing) {
+            Group {
+                if let appIcon {
+                    // App icons carry a transparent margin; scale up so the artwork matches a monogram.
+                    Image(nsImage: appIcon)
+                        .resizable()
+                        .interpolation(.high)
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: size * 1.18, height: size * 1.18)
+                } else {
+                    Text(monogram)
+                        .font(.system(size: size * 0.4, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.white)
+                        .frame(width: size, height: size)
+                        .background(Circle().fill(tint.gradient))
+                }
+            }
+            .frame(width: size, height: size)
+
+            if showsTerminalBadge {
+                // Terminal's own look: a light prompt on a dark tile, in both appearances,
+                // ringed in the window colour so it separates from the icon underneath.
+                Text(verbatim: ">_")
+                    .font(.system(size: size * 0.27, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.white)
+                    .frame(width: size * 0.56, height: size * 0.46)
+                    .background(
+                        RoundedRectangle(cornerRadius: size * 0.1, style: .continuous)
+                            .fill(Color(white: 0.16))
+                    )
+                    .padding(1.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: size * 0.1 + 1.5, style: .continuous)
+                            .fill(Color(nsColor: .windowBackgroundColor))
+                    )
+                    .offset(x: size * 0.24, y: size * 0.16)
+            }
+        }
+        .opacity(isDimmed ? 0.4 : 1)
+        .accessibilityHidden(true)
+    }
+}
+
+// MARK: - Control Centre Pane
+
+/// The pane's spacing follows Control Centre: 12 pt outer margins, 8 pt between modules,
+/// 12 pt between groups, and 10 pt inside a module.
+private enum PaneMetrics {
+    static let width: CGFloat = 360
+    static let margin: CGFloat = 12
+    static let moduleSpacing: CGFloat = 8
+    static let groupSpacing: CGFloat = 12
+    static let moduleInset: CGFloat = 10
+    static let moduleRadius: CGFloat = 12
+    static let iconDiameter: CGFloat = 26
+    static let statusIconDiameter: CGFloat = 32
+}
+
+/// The pane's content. Internal (not private) so the snapshot harness can render it without the
+/// window observer, which would start polling.
+struct SboxControlPaneView: View {
     @ObservedObject var viewModel: SboxViewModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: PaneMetrics.sectionSpacing) {
-            PaneHeaderView(viewModel: viewModel)
+        VStack(alignment: .leading, spacing: PaneMetrics.groupSpacing) {
+            StatusModule(viewModel: viewModel)
             PaneNoticesView(viewModel: viewModel)
-            Divider()
-            FolderPickerRow(viewModel: viewModel)
+            FolderModule(viewModel: viewModel)
             LaunchModuleGrid(viewModel: viewModel)
-            Divider()
             PaneFooterRows(viewModel: viewModel)
         }
-        .padding(PaneMetrics.padding)
+        .padding(PaneMetrics.margin)
         .frame(width: PaneMetrics.width)
     }
 }
 
-// MARK: Header
+/// A Control Centre module: a rounded rectangle on the pane's material. The fill is a hierarchical
+/// style, so it is darker than the material in Light Mode and lighter in Dark Mode.
+private struct ModuleBackground: ViewModifier {
+    var isPressed: Bool = false
 
-private struct PaneHeaderView: View {
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: PaneMetrics.moduleRadius, style: .continuous)
+        return content
+            .background(shape.fill(isPressed ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.quaternary)))
+            .overlay {
+                if contrast == .increased {
+                    shape.strokeBorder(Color(nsColor: .separatorColor))
+                }
+            }
+    }
+}
+
+private extension View {
+    func moduleBackground(isPressed: Bool = false) -> some View {
+        modifier(ModuleBackground(isPressed: isPressed))
+    }
+}
+
+/// The round glyph at the leading edge of a module. A tint fills the circle, as Control Centre
+/// does for a control that is on.
+private struct ModuleIcon: View {
+    let systemImage: String
+    var tint: Color?
+    var diameter: CGFloat = PaneMetrics.iconDiameter
+    /// Overrides the environment's enabled state, for labels inside a disabled button.
+    var isDimmed: Bool?
+
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    private var glyphStyle: AnyShapeStyle {
+        if tint != nil { return AnyShapeStyle(Color(nsColor: .alternateSelectedControlTextColor)) }
+        return (isDimmed ?? !isEnabled) ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.primary)
+    }
+
+    var body: some View {
+        Image(systemName: systemImage)
+            .font(.system(size: diameter * 0.5, weight: .medium))
+            .foregroundStyle(glyphStyle)
+            .frame(width: diameter, height: diameter)
+            .background(Circle().fill(tint.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.quaternary)))
+            .overlay {
+                if contrast == .increased && tint == nil {
+                    Circle().strokeBorder(Color(nsColor: .separatorColor))
+                }
+            }
+            .accessibilityHidden(true)
+    }
+}
+
+/// A module's title and subtitle, in Control Centre's type ramp. Only the title dims when the
+/// module is unavailable, so the reason underneath stays readable.
+private struct ModuleText: View {
+    let title: String
+    let subtitle: String
+    var subtitleIsWarning: Bool = false
+    var subtitleTruncation: Text.TruncationMode = .tail
+    /// Overrides the environment's enabled state, for labels inside a disabled button.
+    var isDimmed: Bool?
+
+    @Environment(\.isEnabled) private var isEnabled
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(title)
+                .font(.callout.weight(.semibold))
+                .foregroundStyle((isDimmed ?? !isEnabled) ? AnyShapeStyle(.secondary) : AnyShapeStyle(.primary))
+                .truncationMode(.tail)
+            if !subtitle.isEmpty {
+                Text(subtitle)
+                    .font(.subheadline)
+                    .foregroundStyle(subtitleIsWarning ? AnyShapeStyle(Color.orange) : AnyShapeStyle(.secondary))
+                    .truncationMode(subtitleTruncation)
+            }
+        }
+        .lineLimit(1)
+    }
+}
+
+private struct PaneSectionLabel: View {
+    let title: String
+
+    var body: some View {
+        Text(title)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .padding(.leading, 4)
+            .accessibilityAddTraits(.isHeader)
+    }
+}
+
+// MARK: Status Module
+
+/// sbox on or off, and the state of sbox-dev. This module is where VM management will grow.
+private struct StatusModule: View {
     @ObservedObject var viewModel: SboxViewModel
 
     private var status: SboxStatus? { viewModel.status }
+
+    private var isWorking: Bool {
+        viewModel.isBusy || viewModel.transitionLabel != nil
+    }
+
+    private var vmRunning: Bool {
+        status?.vmStatus == "Running"
+    }
+
+    /// Sleep when running; Wake when sbox is on and sbox-dev sleeps; Start when sbox is off.
+    private var vmActionTitle: String {
+        if vmRunning { return "Sleep" }
+        return viewModel.enabled ? "Wake" : "Start"
+    }
 
     private var subtitle: String {
         if let transition = viewModel.transitionLabel {
@@ -1995,7 +2312,7 @@ private struct PaneHeaderView: View {
             return "Updating \(viewModel.vmName)…"
         }
         if viewModel.isStatusDegraded {
-            return "Status unavailable"
+            return "Not responding"
         }
         guard let status else { return "Checking status…" }
         if !status.enabled {
@@ -2004,57 +2321,102 @@ private struct PaneHeaderView: View {
         if viewModel.isBrokenConfirmed {
             return "\(viewModel.vmName) needs attention"
         }
-        switch status.vmStatus {
-        case "Running":
-            let count = status.totalActiveSessions
-            guard count > 0 else { return "\(viewModel.vmName) running" }
-            return "\(viewModel.vmName) running · \(count) session\(count == 1 ? "" : "s")"
-        case "Stopped", "Absent", "NotCreated":
-            return "\(viewModel.vmName) sleeping"
-        default:
-            return "\(viewModel.vmName) \(status.vmStatus.lowercased())"
-        }
+        return "New agent sessions are sandboxed"
     }
 
+    /// Only a confirmed broken VM is shown in orange here; "not responding" has its own notice.
     private var subtitleIsWarning: Bool {
-        viewModel.transitionLabel == nil
-            && !viewModel.isTransientBroken
-            && (viewModel.isStatusDegraded || viewModel.isBrokenConfirmed)
+        viewModel.transitionLabel == nil && !viewModel.isTransientBroken && viewModel.isBrokenConfirmed
+    }
+
+    private var symbol: (name: String, tint: Color?) {
+        if viewModel.transitionLabel != nil || viewModel.isTransientBroken {
+            return ("arrow.triangle.2.circlepath", .accentColor)
+        }
+        if viewModel.isBrokenConfirmed {
+            return ("exclamationmark.triangle.fill", .orange)
+        }
+        if viewModel.isStatusDegraded {
+            return ("questionmark", nil)
+        }
+        guard let status else { return ("lock.fill", nil) }
+        return status.enabled ? ("lock.fill", .green) : ("lock.open.fill", nil)
     }
 
     var body: some View {
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("sbox")
-                    .font(.headline)
-                Text(subtitle)
-                    .font(.subheadline)
-                    .foregroundStyle(subtitleIsWarning ? Color.orange : Color.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
+        VStack(spacing: 0) {
+            HStack(spacing: PaneMetrics.moduleInset) {
+                ModuleIcon(systemImage: symbol.name, tint: symbol.tint, diameter: PaneMetrics.statusIconDiameter)
 
-            Spacer(minLength: 8)
-
-            if viewModel.isBusy || viewModel.transitionLabel != nil {
-                ProgressView()
-                    .controlSize(.small)
-                    .help(viewModel.busyLabel ?? "Working…")
-            }
-
-            Toggle("Sandboxing", isOn: Binding(
-                get: { viewModel.enabled },
-                set: { newValue in
-                    Task { await viewModel.setGlobalEnabled(newValue) }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("sbox")
+                        .font(.headline)
+                    Text(subtitle)
+                        .font(.subheadline)
+                        .foregroundStyle(subtitleIsWarning ? Color.orange : Color.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 }
-            ))
-            .labelsHidden()
-            .toggleStyle(.switch)
-            .disabled(viewModel.isBusy || !viewModel.canControlSandbox)
-            .help(viewModel.enabled
-                  ? "Turn off sandboxing. New agent sessions then run directly on your Mac."
-                  : "Turn on sandboxing. New agent sessions then run in \(viewModel.vmName).")
+
+                Spacer(minLength: 8)
+
+                if isWorking {
+                    ProgressView()
+                        .controlSize(.small)
+                        .help(viewModel.busyLabel ?? "Working…")
+                }
+
+                Toggle("Sandboxing", isOn: Binding(
+                    get: { viewModel.enabled },
+                    set: { newValue in
+                        Task { await viewModel.setGlobalEnabled(newValue) }
+                    }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .disabled(viewModel.isBusy || !viewModel.canControlSandbox)
+                .help(viewModel.enabled
+                      ? "Turn off sandboxing. New agent sessions then run directly on your Mac."
+                      : "Turn on sandboxing. New agent sessions then run in \(viewModel.vmName).")
+            }
+            .padding(PaneMetrics.moduleInset)
+
+            Divider()
+                .padding(.leading, PaneMetrics.moduleInset * 2 + PaneMetrics.statusIconDiameter)
+                .padding(.trailing, PaneMetrics.moduleInset)
+
+            HStack(spacing: PaneMetrics.moduleInset) {
+                ModuleIcon(systemImage: "server.rack", diameter: PaneMetrics.iconDiameter)
+                    .frame(width: PaneMetrics.statusIconDiameter)
+
+                ModuleText(
+                    title: viewModel.vmName,
+                    subtitle: viewModel.vmStateDescription,
+                    subtitleIsWarning: viewModel.vmNeedsAttention
+                )
+
+                Spacer(minLength: 8)
+
+                Button(vmActionTitle) {
+                    Task {
+                        if vmRunning {
+                            await viewModel.sleepVM()
+                        } else {
+                            await viewModel.wakeVM()
+                        }
+                    }
+                }
+                .controlSize(.small)
+                .disabled(viewModel.isBusy || !viewModel.canControlSandbox)
+                .accessibilityLabel("\(vmActionTitle) \(viewModel.vmName)")
+                .help(vmRunning
+                      ? "Stop \(viewModel.vmName) now. It wakes when you next connect."
+                      : "Start \(viewModel.vmName) now")
+            }
+            .padding(.horizontal, PaneMetrics.moduleInset)
+            .padding(.vertical, 8)
         }
+        .moduleBackground()
     }
 }
 
@@ -2095,7 +2457,7 @@ private struct PaneNoticesView: View {
     }
 }
 
-/// The current error (dismissable) or confirmation message, shared by the pane and Settings.
+/// The pane's current error (dismissable) or confirmation message.
 private struct MessageNotice: View {
     @ObservedObject var viewModel: SboxViewModel
 
@@ -2110,7 +2472,8 @@ private struct MessageNotice: View {
                     Button {
                         viewModel.errorMessage = nil
                     } label: {
-                        Image(systemName: "xmark")
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.borderless)
                     .help("Dismiss")
@@ -2132,30 +2495,44 @@ private struct NoticeBox<Content: View>: View {
     @ViewBuilder let content: Content
 
     var body: some View {
-        GroupBox {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Image(systemName: systemImage)
-                    .foregroundStyle(tint)
-                    .accessibilityHidden(true)
-                content
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .font(.callout)
-            .padding(4)
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: systemImage)
+                .foregroundStyle(tint)
+                .accessibilityHidden(true)
+            content
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .font(.callout)
+        .padding(PaneMetrics.moduleInset)
+        .moduleBackground()
     }
 }
 
-// MARK: Folder
+// MARK: Folder Module
 
-private struct FolderPickerRow: View {
+private struct FolderModule: View {
     @ObservedObject var viewModel: SboxViewModel
 
+    /// Where the current folder lives, e.g. "in ~/sbox-workspace", shown under its name.
+    private var location: String {
+        guard let folder = viewModel.currentFolder, !folder.isEmpty else { return "Not chosen yet" }
+        let parent = URL(fileURLWithPath: folder).deletingLastPathComponent().path
+        return "in \(SboxViewModel.displayPath(parent))"
+    }
+
     var body: some View {
-        HStack(spacing: 8) {
-            Text("Folder")
-                .accessibilityHidden(true)
+        HStack(spacing: PaneMetrics.moduleInset) {
+            ModuleIcon(systemImage: "folder.fill", tint: nil)
+
+            ModuleText(
+                title: viewModel.currentFolder == nil ? "No folder" : viewModel.currentFolderName,
+                subtitle: location,
+                subtitleTruncation: .middle
+            )
+            .accessibilityHidden(true)
+
             Spacer(minLength: 8)
+
             Menu {
                 let recents = viewModel.recentFoldersForMenu
                 if !recents.isEmpty {
@@ -2183,14 +2560,17 @@ private struct FolderPickerRow: View {
                     Task { await viewModel.selectFolderFlow(nil) }
                 }
             } label: {
-                Text(viewModel.currentFolderName)
-                    .lineLimit(1)
+                Text("Change")
             }
+            .menuStyle(.button)
+            .controlSize(.small)
             .fixedSize()
             .help(viewModel.currentFolder.map { "Agents and shells open in \(SboxViewModel.displayPath($0))" } ?? "Choose a folder")
             .accessibilityLabel("Folder")
             .accessibilityValue(viewModel.currentFolderName)
         }
+        .padding(PaneMetrics.moduleInset)
+        .moduleBackground()
         .disabled(viewModel.isBusy || !viewModel.canControlSandbox || !viewModel.enabled)
     }
 
@@ -2206,15 +2586,28 @@ private struct FolderPickerRow: View {
 
 // MARK: Launch Modules
 
+/// What a launch module shows at its leading edge.
+private enum LaunchIcon {
+    case agent(String, appIcon: NSImage?, terminalBadge: Bool)
+    case symbol(String)
+}
+
 private struct LaunchModule: Identifiable {
     let id: String
     let caption: String
-    let systemImage: String
+    /// The module's second line: how it opens, or briefly why it cannot.
+    let detail: String
+    let icon: LaunchIcon
     let accessibilityLabel: String
     let help: String
     let isAvailable: Bool
-    let isProminent: Bool
     let action: () -> Void
+}
+
+/// Why one module cannot open: `help` for the tooltip and VoiceOver, `short` for its second line.
+private struct LaunchBlocker {
+    let help: String
+    let short: String
 }
 
 private struct LaunchModuleGrid: View {
@@ -2239,209 +2632,201 @@ private struct LaunchModuleGrid: View {
         return nil
     }
 
+    /// True when the only thing stopping launches is that sandboxing is off.
+    private var showsTurnOnHint: Bool {
+        appBlocker == nil && !viewModel.enabled
+    }
+
     private func module(
         _ launcher: FolderLauncher?,
         id: String,
         caption: String,
-        systemImage: String,
+        readyDetail: String,
+        icon: LaunchIcon,
         accessibilityLabel: String,
         readyHelp: String,
-        blocker: String?,
+        blocker: LaunchBlocker?,
         needsSandboxOn: Bool = true
     ) -> LaunchModule {
         // A module that is never available (no launcher) always explains why, whatever sbox's state.
         let general = needsSandboxOn ? globalBlocker : appBlocker
-        let reason = launcher == nil ? blocker : (general ?? blocker)
+        let reason = launcher == nil ? blocker?.help : (general ?? blocker?.help)
         return LaunchModule(
             id: id,
             caption: caption,
-            systemImage: systemImage,
+            detail: blocker?.short ?? readyDetail,
+            icon: icon,
             accessibilityLabel: accessibilityLabel,
             help: reason ?? readyHelp,
             isAvailable: reason == nil,
-            isProminent: reason == nil && launcher != nil && launcher == viewModel.lastLauncher,
             action: { if let launcher { viewModel.launch(launcher) } }
         )
     }
 
-    private func agentBlocker(_ agent: String) -> String? {
-        viewModel.isAgentEnabled(agent)
+    /// Nil while status is unknown: appBlocker already explains that, and "off" would be a guess.
+    private func agentBlocker(_ agent: String) -> LaunchBlocker? {
+        viewModel.status == nil || viewModel.isAgentEnabled(agent)
             ? nil
-            : "Enable \(SboxViewModel.agentDisplayName(agent)) in Settings"
+            : LaunchBlocker(help: "Enable \(SboxViewModel.agentDisplayName(agent)) in Settings", short: "Off in Settings")
     }
 
-    private var rows: [[LaunchModule]] {
-        let claudeDesktopBlocker: String? = {
-            if !viewModel.claudeDesktopInstalled { return "Claude Desktop not installed" }
-            if viewModel.claudeDesktopNeedsUpdate { return "Needs Claude Desktop 2.110 or later" }
+    private func cliModule(_ launcher: FolderLauncher, agent: String) -> LaunchModule {
+        let name = SboxViewModel.agentDisplayName(agent)
+        return module(launcher, id: agent, caption: name, readyDetail: "Terminal",
+                      icon: .agent(agent, appIcon: viewModel.desktopAppIcon(for: agent), terminalBadge: true),
+                      accessibilityLabel: "Open \(name) in Terminal",
+                      readyHelp: "Open \(name) in Terminal in \(folderShown)",
+                      blocker: agentBlocker(agent))
+    }
+
+    private var agentRows: [[LaunchModule]] {
+        let claudeBlocker: LaunchBlocker? = {
+            if !viewModel.claudeDesktopInstalled {
+                return LaunchBlocker(help: "The Claude app is not installed", short: "Not installed")
+            }
+            if viewModel.claudeDesktopNeedsUpdate {
+                return LaunchBlocker(help: "Needs the Claude app, version 2.110 or later", short: "Update required")
+            }
             return agentBlocker("claude")
         }()
-        let antigravityBlocker: String? = {
-            if !viewModel.antigravityDesktopInstalled { return "Antigravity not installed" }
+        let antigravityBlocker: LaunchBlocker? = {
+            if !viewModel.antigravityDesktopInstalled {
+                return LaunchBlocker(help: "The Antigravity app is not installed", short: "Not installed")
+            }
             return agentBlocker("agy")
         }()
+        let claude = SboxViewModel.desktopAppName("claude")
+        let codex = SboxViewModel.desktopAppName("codex")
+        let antigravity = SboxViewModel.desktopAppName("agy")
 
         return [
             [
-                module(.claude, id: "claude", caption: "Claude Code", systemImage: "terminal",
-                       accessibilityLabel: "Open Claude Code in Terminal",
-                       readyHelp: "Open Claude Code in Terminal in \(folderShown)",
-                       blocker: agentBlocker("claude")),
-                module(.claudeDesktop, id: "claudeDesktop", caption: "Claude Desktop", systemImage: "macwindow",
-                       accessibilityLabel: "Open Claude Desktop",
-                       readyHelp: "Open Claude Desktop over SSH in \(folderShown)",
-                       blocker: claudeDesktopBlocker),
+                cliModule(.claude, agent: "claude"),
+                module(.claudeDesktop, id: "claudeDesktop", caption: claude, readyDetail: "App",
+                       icon: .agent("claude", appIcon: viewModel.desktopAppIcon(for: "claude"), terminalBadge: false),
+                       accessibilityLabel: "Open the \(claude) app",
+                       readyHelp: "Open the \(claude) app over SSH in \(folderShown)",
+                       blocker: claudeBlocker),
             ],
             [
-                module(.codex, id: "codex", caption: "Codex", systemImage: "terminal",
-                       accessibilityLabel: "Open Codex in Terminal",
-                       readyHelp: "Open Codex in Terminal in \(folderShown)",
-                       blocker: agentBlocker("codex")),
-                module(nil, id: "codexDesktop", caption: "Codex Desktop", systemImage: "macwindow",
-                       accessibilityLabel: "Open Codex Desktop",
+                cliModule(.codex, agent: "codex"),
+                module(nil, id: "codexDesktop", caption: codex, readyDetail: "",
+                       icon: .agent("codex", appIcon: nil, terminalBadge: false),
+                       accessibilityLabel: "Open the \(codex) app",
                        readyHelp: "",
-                       blocker: "Not supported yet"),
+                       blocker: LaunchBlocker(help: "The \(codex) app is not supported yet", short: "Not supported yet")),
             ],
             [
-                module(.agy, id: "agy", caption: "Antigravity CLI", systemImage: "terminal",
-                       accessibilityLabel: "Open Antigravity CLI in Terminal",
-                       readyHelp: "Open Antigravity CLI in Terminal in \(folderShown)",
-                       blocker: agentBlocker("agy")),
-                module(.agyDesktop, id: "agyDesktop", caption: "Antigravity", systemImage: "macwindow",
-                       accessibilityLabel: "Open Antigravity Desktop",
-                       readyHelp: "Open Antigravity Desktop over SSH. Choose the folder in Antigravity.",
+                cliModule(.agy, agent: "agy"),
+                module(.agyDesktop, id: "agyDesktop", caption: antigravity, readyDetail: "App",
+                       icon: .agent("agy", appIcon: viewModel.desktopAppIcon(for: "agy"), terminalBadge: false),
+                       accessibilityLabel: "Open the \(antigravity) app",
+                       readyHelp: "Open the \(antigravity) app over SSH. Choose the folder in \(antigravity).",
                        blocker: antigravityBlocker),
-            ],
-            [
-                module(.shell, id: "shell", caption: "Sandbox Shell", systemImage: "apple.terminal",
-                       accessibilityLabel: "Open a shell in \(viewModel.vmName)",
-                       readyHelp: "Open a shell in \(viewModel.vmName) in \(folderShown)",
-                       blocker: nil),
-                module(.strict, id: "strict", caption: "Strict Sandbox…", systemImage: "lock.shield",
-                       accessibilityLabel: "New strict sandbox",
-                       readyHelp: "Choose a repository folder for a read-only strict sandbox. Nothing is mounted into \(viewModel.vmName).",
-                       blocker: nil,
-                       needsSandboxOn: false),
             ],
         ]
     }
 
+    private var sandboxRow: [LaunchModule] {
+        [
+            module(.shell, id: "shell", caption: "Shell", readyDetail: "In \(viewModel.vmName)",
+                   icon: .symbol("apple.terminal.fill"),
+                   accessibilityLabel: "Open a shell in \(viewModel.vmName)",
+                   readyHelp: "Open a shell in \(viewModel.vmName) in \(folderShown)",
+                   blocker: nil),
+            module(.strict, id: "strict", caption: "Strict Sandbox", readyDetail: "Read-only copy",
+                   icon: .symbol("lock.shield.fill"),
+                   accessibilityLabel: "New strict sandbox",
+                   readyHelp: "Choose a repository folder for a read-only strict sandbox. Nothing is mounted into \(viewModel.vmName).",
+                   blocker: nil,
+                   needsSandboxOn: false),
+        ]
+    }
+
     var body: some View {
-        Grid(horizontalSpacing: 12, verticalSpacing: 16) {
-            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
-                GridRow {
-                    ForEach(row) { item in
-                        Button(action: item.action) {
-                            Label(item.caption, systemImage: item.systemImage)
-                        }
-                        .buttonStyle(ControlModuleButtonStyle(isProminent: item.isProminent))
-                        .disabled(!item.isAvailable)
-                        .frame(maxWidth: .infinity)
-                        .accessibilityLabel(item.accessibilityLabel)
-                        .accessibilityHint(item.isAvailable ? "" : item.help)
-                        .help(item.help)
+        VStack(alignment: .leading, spacing: PaneMetrics.groupSpacing) {
+            VStack(alignment: .leading, spacing: 6) {
+                PaneSectionLabel(title: "Agents")
+                if showsTurnOnHint {
+                    Label("Turn on sandboxing to launch agents", systemImage: "info.circle")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .padding(.leading, 4)
+                }
+                VStack(spacing: PaneMetrics.moduleSpacing) {
+                    ForEach(Array(agentRows.enumerated()), id: \.offset) { _, row in
+                        moduleRow(row)
                     }
                 }
             }
+            VStack(alignment: .leading, spacing: 6) {
+                PaneSectionLabel(title: "Sandbox")
+                moduleRow(sandboxRow)
+            }
         }
-        .padding(.vertical, 4)
-    }
-}
-
-/// Control Centre style module: a round icon with a caption underneath. Built on a real Button,
-/// so it keeps keyboard focus, accessibility and the standard disabled state.
-private struct ControlModuleButtonStyle: ButtonStyle {
-    let isProminent: Bool
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .labelStyle(ControlModuleLabelStyle(isPressed: configuration.isPressed, isProminent: isProminent))
-    }
-}
-
-private struct ControlModuleLabelStyle: LabelStyle {
-    let isPressed: Bool
-    let isProminent: Bool
-
-    func makeBody(configuration: Configuration) -> some View {
-        ControlModuleLabel(
-            icon: configuration.icon,
-            title: configuration.title,
-            isPressed: isPressed,
-            isProminent: isProminent
-        )
-    }
-}
-
-private struct ControlModuleLabel<Icon: View, Title: View>: View {
-    let icon: Icon
-    let title: Title
-    let isPressed: Bool
-    let isProminent: Bool
-
-    @Environment(\.isEnabled) private var isEnabled
-    @Environment(\.colorSchemeContrast) private var contrast
-
-    private var circleFill: AnyShapeStyle {
-        if isProminent && isEnabled {
-            return AnyShapeStyle(Color.accentColor.opacity(isPressed ? 0.75 : 1))
-        }
-        return isPressed ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.quaternary)
     }
 
-    private var iconStyle: AnyShapeStyle {
-        if !isEnabled { return AnyShapeStyle(.tertiary) }
-        if isProminent { return AnyShapeStyle(Color(nsColor: .alternateSelectedControlTextColor)) }
-        return AnyShapeStyle(.primary)
-    }
-
-    var body: some View {
-        VStack(spacing: 8) {
-            icon
-                .font(.title2)
-                .foregroundStyle(iconStyle)
-                .frame(width: PaneMetrics.moduleDiameter, height: PaneMetrics.moduleDiameter)
-                .background(Circle().fill(circleFill))
-                .overlay {
-                    if contrast == .increased {
-                        Circle().strokeBorder(Color(nsColor: .separatorColor))
+    private func moduleRow(_ row: [LaunchModule]) -> some View {
+        HStack(spacing: PaneMetrics.moduleSpacing) {
+            ForEach(row) { item in
+                Button(action: item.action) {
+                    HStack(spacing: 8) {
+                        iconView(item)
+                        ModuleText(title: item.caption, subtitle: item.detail, isDimmed: !item.isAvailable)
+                        Spacer(minLength: 0)
                     }
                 }
-            title
-                .font(.caption)
-                .foregroundStyle(isEnabled ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
+                .buttonStyle(ModuleButtonStyle())
+                .disabled(!item.isAvailable)
+                .frame(maxWidth: .infinity)
+                .accessibilityLabel(item.accessibilityLabel)
+                .accessibilityHint(item.isAvailable ? "" : item.help)
+                .help(item.help)
+            }
         }
-        .frame(maxWidth: .infinity)
-        .contentShape(Rectangle())
+    }
+
+    @ViewBuilder
+    private func iconView(_ item: LaunchModule) -> some View {
+        switch item.icon {
+        case let .agent(agent, appIcon, terminalBadge):
+            AgentIcon(agent: agent, appIcon: appIcon, showsTerminalBadge: terminalBadge,
+                      size: PaneMetrics.iconDiameter, isDimmed: !item.isAvailable)
+        case let .symbol(name):
+            ModuleIcon(systemImage: name, isDimmed: !item.isAvailable)
+        }
+    }
+}
+
+/// A launch module: a real Button (keyboard focus, accessibility, disabled state) drawn as a
+/// Control Centre module that darkens while pressed. The label draws its own unavailable state,
+/// so the environment's disabled dimming is not applied on top of it.
+private struct ModuleButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .environment(\.isEnabled, true)
+            .padding(.horizontal, PaneMetrics.moduleInset)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(RoundedRectangle(cornerRadius: PaneMetrics.moduleRadius, style: .continuous))
+            .moduleBackground(isPressed: configuration.isPressed)
     }
 }
 
 // MARK: Footer Rows
 
+/// Menu-style rows, as at the foot of the Wi-Fi and Bluetooth menus.
 private struct PaneFooterRows: View {
     @ObservedObject var viewModel: SboxViewModel
 
-    private var vmRunning: Bool {
-        viewModel.status?.vmStatus == "Running"
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            footerRow(vmRunning ? "Sleep \(viewModel.vmName)" : "Wake \(viewModel.vmName)") {
-                Task {
-                    if vmRunning {
-                        await viewModel.sleepVM()
-                    } else {
-                        await viewModel.wakeVM()
-                    }
-                }
-            }
-            .disabled(viewModel.isBusy || !viewModel.enabled || !viewModel.canControlSandbox)
+        VStack(alignment: .leading, spacing: 0) {
+            Divider()
+                .padding(.horizontal, PaneMetrics.moduleInset)
+                .padding(.bottom, 4)
 
-            footerRow(
-                "Settings…",
+            PaneMenuRow(
+                title: "Settings…",
                 shortcut: "⌘,",
                 badge: viewModel.status?.staleImage == true ? "Update available" : nil
             ) {
@@ -2449,28 +2834,32 @@ private struct PaneFooterRows: View {
             }
             .keyboardShortcut(",", modifiers: .command)
 
-            footerRow("Quit sbox", shortcut: "⌘Q") {
+            PaneMenuRow(title: "Quit sbox", shortcut: "⌘Q") {
                 viewModel.quit()
             }
             .keyboardShortcut("q", modifiers: .command)
             .help("Quits the menu bar app and stops the Host sbox SSH broker")
         }
     }
+}
 
-    private func footerRow(
-        _ title: String,
-        shortcut: String? = nil,
-        badge: String? = nil,
-        action: @escaping () -> Void
-    ) -> some View {
+private struct PaneMenuRow: View {
+    let title: String
+    var shortcut: String?
+    var badge: String?
+    let action: () -> Void
+
+    @Environment(\.isEnabled) private var isEnabled
+    @StateObject private var hover = HoverState()
+
+    var body: some View {
         Button(action: action) {
             HStack(spacing: 8) {
                 Text(title)
                 Spacer(minLength: 8)
                 if let badge {
-                    Text(badge)
-                        .font(.caption)
-                        .foregroundStyle(.orange)
+                    Label(badge, systemImage: "circle.fill")
+                        .labelStyle(BadgeLabelStyle())
                 }
                 if let shortcut {
                     Text(shortcut)
@@ -2478,16 +2867,37 @@ private struct PaneFooterRows: View {
                         .accessibilityHidden(true)
                 }
             }
+            .padding(.horizontal, PaneMetrics.moduleInset)
+            .padding(.vertical, 4)
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(hover.isHovered && isEnabled ? AnyShapeStyle(.quaternary) : AnyShapeStyle(Color.clear))
+            )
         }
-        .buttonStyle(.borderless)
+        .buttonStyle(.plain)
+        .onHover { hover.isHovered = $0 }
+    }
+}
+
+/// A small orange dot followed by a caption, for "Update available".
+private struct BadgeLabelStyle: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 4) {
+            configuration.icon
+                .font(.system(size: 6))
+                .foregroundStyle(.orange)
+            configuration.title
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+        }
     }
 }
 
 // MARK: - Settings Window
 
-private enum SettingsTab: CaseIterable {
+enum SettingsTab: String, CaseIterable, Identifiable {
     case agents
     case folders
     case strict
@@ -2495,50 +2905,246 @@ private enum SettingsTab: CaseIterable {
     case vm
     case maintenance
 
+    var id: String { rawValue }
+
     var title: String {
         switch self {
         case .agents: return "Agents"
         case .folders: return "Folders"
         case .strict: return "Strict Sandboxes"
         case .ports: return "Port Forwarding"
-        case .vm: return "VM"
+        case .vm: return "Virtual Machine"
         case .maintenance: return "Maintenance"
         }
     }
 
     var systemImage: String {
         switch self {
-        case .agents: return "person.2"
-        case .folders: return "folder"
-        case .strict: return "lock.shield"
+        case .agents: return "sparkles"
+        case .folders: return "folder.fill"
+        case .strict: return "lock.shield.fill"
         case .ports: return "network"
-        case .vm: return "cpu"
-        case .maintenance: return "wrench.and.screwdriver"
+        case .vm: return "server.rack"
+        case .maintenance: return "wrench.and.screwdriver.fill"
+        }
+    }
+
+    var tint: Color {
+        switch self {
+        case .agents: return .purple
+        case .folders: return .blue
+        case .strict: return .orange
+        case .ports: return .teal
+        case .vm: return .indigo
+        case .maintenance: return .gray
+        }
+    }
+
+    func summary(vmName: String) -> String {
+        switch self {
+        case .agents: return "Choose which coding agents are installed in \(vmName), and sign in to them."
+        case .folders: return "Folders on your Mac that agents in \(vmName) can read and write."
+        case .strict: return "Separate VMs that each work on a read-only copy of one repository."
+        case .ports: return "Reach servers running in \(vmName) from your Mac."
+        case .vm: return "The resources \(vmName) uses, and when it sleeps."
+        case .maintenance: return "Updates, checks and uninstalling sbox."
         }
     }
 
     @MainActor
     func makeView(_ viewModel: SboxViewModel) -> AnyView {
-        let content: AnyView
         switch self {
-        case .agents: content = AnyView(AgentsSettingsView(viewModel: viewModel))
-        case .folders: content = AnyView(FoldersSettingsView(viewModel: viewModel))
-        case .strict: content = AnyView(StrictSandboxesSettingsView(viewModel: viewModel))
-        case .ports: content = AnyView(PortForwardingSettingsView(viewModel: viewModel))
-        case .vm: content = AnyView(VMSettingsView(viewModel: viewModel))
-        case .maintenance: content = AnyView(MaintenanceSettingsView(viewModel: viewModel))
+        case .agents: return AnyView(AgentsSettingsView(viewModel: viewModel))
+        case .folders: return AnyView(FoldersSettingsView(viewModel: viewModel))
+        case .strict: return AnyView(StrictSandboxesSettingsView(viewModel: viewModel))
+        case .ports: return AnyView(PortForwardingSettingsView(viewModel: viewModel))
+        case .vm: return AnyView(VMSettingsView(viewModel: viewModel))
+        case .maintenance: return AnyView(MaintenanceSettingsView(viewModel: viewModel))
         }
-        return AnyView(content.frame(width: 540, height: 420))
     }
 }
 
-/// A standard Settings window with toolbar tabs, each hosting a grouped SwiftUI Form.
+/// The Settings sidebar selection, owned by the window controller so it survives the window closing.
+@MainActor
+final class SettingsNavigation: ObservableObject {
+    @Published var selection: SettingsTab? = .agents
+}
+
+/// System Settings layout: a sidebar of panes and a grouped form for the selected one.
+struct SettingsRootView: View {
+    @ObservedObject var viewModel: SboxViewModel
+    @ObservedObject var navigation: SettingsNavigation
+
+    var body: some View {
+        NavigationSplitView {
+            SettingsSidebar(viewModel: viewModel, navigation: navigation)
+                .navigationSplitViewColumnWidth(min: 190, ideal: 200, max: 240)
+        } detail: {
+            (navigation.selection ?? .agents).makeView(viewModel)
+        }
+        .frame(minWidth: 640, minHeight: 420)
+    }
+}
+
+/// The Settings sidebar. Internal so the snapshot harness can draw it: on macOS 26 and later the
+/// sidebar sits in a Liquid Glass container that offscreen rendering cannot capture.
+struct SettingsSidebar: View {
+    @ObservedObject var viewModel: SboxViewModel
+    @ObservedObject var navigation: SettingsNavigation
+
+    var body: some View {
+        List(selection: $navigation.selection) {
+            ForEach(SettingsTab.allCases) { tab in
+                Label {
+                    Text(tab.title)
+                } icon: {
+                    SettingsIcon(systemImage: tab.systemImage, tint: tab.tint, size: 20)
+                }
+                .badge(badgeCount(for: tab))
+                .tag(tab)
+            }
+        }
+        .listStyle(.sidebar)
+    }
+
+    private func badgeCount(for tab: SettingsTab) -> Int {
+        switch tab {
+        case .strict: return viewModel.status?.strictVms.count ?? 0
+        case .ports: return viewModel.status?.forwards.count ?? 0
+        default: return 0
+        }
+    }
+}
+
+/// A System Settings style icon: a white glyph on a coloured rounded square.
+private struct SettingsIcon: View {
+    let systemImage: String
+    let tint: Color
+    let size: CGFloat
+
+    var body: some View {
+        Image(systemName: systemImage)
+            .font(.system(size: size * 0.5, weight: .semibold))
+            .foregroundStyle(.white)
+            .frame(width: size, height: size)
+            .background(
+                RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
+                    .fill(tint.gradient)
+            )
+            .accessibilityHidden(true)
+    }
+}
+
+/// The first group of every pane, as in System Settings: its icon, name and purpose, centred.
+/// An optional status line (for example sbox-dev's state) sits underneath.
+private struct SettingsPaneHeader: View {
+    let tab: SettingsTab
+    let vmName: String
+    var status: String?
+    var statusIsWarning: Bool = false
+
+    var body: some View {
+        Section {
+            VStack(spacing: 6) {
+                SettingsIcon(systemImage: tab.systemImage, tint: tab.tint, size: 48)
+                    .padding(.bottom, 2)
+                Text(tab.title)
+                    .font(.title3.weight(.semibold))
+                Text(tab.summary(vmName: vmName))
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let status {
+                    Text(status)
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(statusIsWarning ? AnyShapeStyle(Color.orange) : AnyShapeStyle(.secondary))
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+            .accessibilityElement(children: .combine)
+        }
+    }
+}
+
+/// A Settings row with a title, an optional second line and trailing controls, all vertically
+/// centred (LabeledContent aligns trailing controls to the first line instead).
+private struct SettingsActionRow<Trailing: View>: View {
+    let title: String
+    var subtitle: String?
+    var subtitleIsWarning: Bool = false
+    @ViewBuilder let trailing: Trailing
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                if let subtitle {
+                    Text(subtitle)
+                        .font(.subheadline)
+                        .foregroundStyle(subtitleIsWarning ? AnyShapeStyle(Color.orange) : AnyShapeStyle(.secondary))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+            Spacer(minLength: 8)
+            trailing
+        }
+    }
+}
+
+/// A "…" menu for a list row's less frequent actions.
+private struct RowActionsMenu<Content: View>: View {
+    let accessibilityLabel: String
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        Menu {
+            content
+        } label: {
+            Image(systemName: "ellipsis.circle")
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel(accessibilityLabel)
+        .help("More actions")
+    }
+}
+
+/// Shown at the foot of a group with unapplied edits; Revert and Apply appear only when dirty.
+private struct PendingChangesRow: View {
+    let applyTitle: String
+    let canApply: Bool
+    let revert: () -> Void
+    let apply: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Label("Not applied yet", systemImage: "circle.fill")
+                .labelStyle(BadgeLabelStyle())
+            Spacer()
+            Button("Revert", action: revert)
+            Button(applyTitle, action: apply)
+                .keyboardShortcut(.defaultAction)
+                .disabled(!canApply)
+        }
+    }
+}
+
+/// A standard Settings window with a System Settings style sidebar.
 @MainActor
 final class SettingsWindowController: NSObject, NSWindowDelegate {
     static let shared = SettingsWindowController()
 
+    static let defaultContentSize = NSSize(width: 700, height: 620)
+    static let minimumContentSize = NSSize(width: 640, height: 420)
+
+    let navigation = SettingsNavigation()
     private var window: NSWindow?
     private weak var viewModel: SboxViewModel?
+    private var titleSubscription: AnyCancellable?
 
     func show(viewModel: SboxViewModel) {
         self.viewModel = viewModel
@@ -2554,23 +3160,22 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         window.makeKeyAndOrderFront(nil)
     }
 
-    private func makeWindow(viewModel: SboxViewModel) -> NSWindow {
-        let tabs = NSTabViewController()
-        tabs.tabStyle = .toolbar
-        for tab in SettingsTab.allCases {
-            let host = NSHostingController(rootView: tab.makeView(viewModel))
-            host.title = tab.title
-            let item = NSTabViewItem(viewController: host)
-            item.label = tab.title
-            item.image = NSImage(systemSymbolName: tab.systemImage, accessibilityDescription: tab.title)
-            tabs.addTabViewItem(item)
-        }
-
-        let window = SettingsWindow(contentViewController: tabs)
-        window.styleMask = [.titled, .closable, .miniaturizable]
-        window.toolbarStyle = .preference
+    /// Builds the Settings window. Internal so the snapshot harness can render it.
+    func makeWindow(viewModel: SboxViewModel) -> NSWindow {
+        let host = NSHostingController(rootView: SettingsRootView(viewModel: viewModel, navigation: navigation))
+        // The window, not SwiftUI, owns its size: it opens at defaultContentSize and can grow.
+        host.sizingOptions = []
+        let window = SettingsWindow(contentViewController: host)
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+        window.toolbar = NSToolbar(identifier: "SboxSettings")
+        window.toolbarStyle = .unified
+        window.contentMinSize = Self.minimumContentSize
+        window.setContentSize(Self.defaultContentSize)
         window.isReleasedWhenClosed = false
         window.delegate = self
+        titleSubscription = navigation.$selection.sink { [weak window] tab in
+            window?.title = (tab ?? .agents).title
+        }
         self.window = window
         return window
     }
@@ -2601,7 +3206,7 @@ private final class SettingsWindow: NSWindow {
     }
 }
 
-/// Shows the busy state and the current error or confirmation at the top of a Settings form.
+/// Shows the busy state and the current error or confirmation near the top of a Settings form.
 private struct SettingsMessagesSection: View {
     @ObservedObject var viewModel: SboxViewModel
 
@@ -2652,49 +3257,81 @@ private struct AgentsSettingsView: View {
 
     var body: some View {
         Form {
+            SettingsPaneHeader(tab: .agents, vmName: viewModel.vmName)
             SettingsMessagesSection(viewModel: viewModel)
 
             Section {
-                Toggle("Claude Code (claude)", isOn: viewModel.agentBinding("claude"))
-                Toggle("Codex CLI (codex)", isOn: viewModel.agentBinding("codex"))
-                Toggle("Antigravity (agy)", isOn: viewModel.agentBinding("agy"))
+                Group {
+                    ForEach(SboxViewModel.canonicalAgentOrder, id: \.self) { agent in
+                        agentRow(agent)
+                    }
+                }
+                .disabled(controlsDisabled)
+
+                if viewModel.hasAgentChanges {
+                    PendingChangesRow(
+                        applyTitle: "Apply Changes…",
+                        canApply: !viewModel.draftAgents.isEmpty && !viewModel.isBusy,
+                        revert: { viewModel.revertAgentChanges() },
+                        apply: { viewModel.applyAgentChanges() }
+                    )
+                    .disabled(viewModel.isBusy)
+                }
             } header: {
-                Text("Enabled agents")
+                Text("Installed in \(viewModel.vmName)")
             } footer: {
                 Text(viewModel.draftAgents.isEmpty
                      ? "Select at least one agent."
                      : "Newly enabled agents install into the base image and open sign-in in Terminal.")
                     .foregroundStyle(viewModel.draftAgents.isEmpty ? Color.orange : Color.secondary)
             }
-            .disabled(controlsDisabled)
 
             Section {
-                HStack {
-                    Spacer()
-                    Button("Revert") {
-                        viewModel.revertAgentChanges()
-                    }
-                    .disabled(!viewModel.hasAgentChanges || viewModel.isBusy)
-                    Button("Apply Changes…") {
-                        viewModel.applyAgentChanges()
-                    }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(!viewModel.hasAgentChanges || viewModel.draftAgents.isEmpty || viewModel.isBusy)
-                }
-            }
-
-            Section("Sign-in") {
-                LabeledContent {
+                SettingsActionRow(title: "Sign in to agents", subtitle: "Opens in Terminal") {
                     Button("Sign In…") {
                         viewModel.openInTerminal(.login)
                     }
-                } label: {
-                    Text("Sign in to agents")
-                    Text("Opens in Terminal")
                 }
             }
         }
         .formStyle(.grouped)
+    }
+
+    /// An agent row: its icon, name and command on the left, a switch centred on the right.
+    private func agentRow(_ agent: String) -> some View {
+        let title = SboxViewModel.agentDisplayName(agent)
+        return HStack(spacing: 10) {
+            AgentIcon(agent: agent, appIcon: viewModel.desktopAppIcon(for: agent), showsTerminalBadge: true, size: 28)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                Text(agent)
+                    .font(.system(.subheadline, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+            .accessibilityHidden(true)
+            Spacer(minLength: 8)
+            Toggle("\(title) (\(agent))", isOn: viewModel.agentBinding(agent))
+                .labelsHidden()
+                .toggleStyle(.switch)
+        }
+    }
+}
+
+/// Small borderless icon buttons for list rows, in the secondary colour.
+private struct RowIconButton: View {
+    let systemImage: String
+    let label: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 15))
+                .foregroundStyle(.secondary)
+        }
+        .buttonStyle(.borderless)
+        .help(label)
+        .accessibilityLabel(label)
     }
 }
 
@@ -2709,68 +3346,90 @@ private struct FoldersSettingsView: View {
 
     var body: some View {
         Form {
+            SettingsPaneHeader(tab: .folders, vmName: viewModel.vmName)
             SettingsMessagesSection(viewModel: viewModel)
 
             Section {
-                LabeledContent {
-                    Button("Change…") {
-                        Task { await viewModel.changeDefaultWorkspaceFlow() }
-                    }
-                    .disabled(viewModel.isBusy || status == nil)
-                } label: {
-                    Text("Default folder")
-                    Text(SboxViewModel.displayPath(status?.defaultWorkspace ?? "~/sbox-workspace"))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-            } footer: {
-                Text("The folder sbox opens in when you have not chosen another one.")
-                    .foregroundStyle(.secondary)
-            }
-
-            Section("Mounted in \(viewModel.vmName)") {
                 if mounts.isEmpty {
                     Text("No folders are mounted.")
                         .foregroundStyle(.secondary)
                 }
                 ForEach(mounts, id: \.path) { entry in
-                    HStack(spacing: 8) {
-                        Label {
-                            Text(SboxViewModel.displayPath(entry.path))
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        } icon: {
-                            Image(systemName: entry.isDefault ? "folder.fill" : "folder")
-                        }
-                        if entry.isDefault {
-                            Text("Default")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer(minLength: 8)
-                        Button("Show in Finder") {
-                            viewModel.revealInFinder(entry.path)
-                        }
-                        .controlSize(.small)
-                        if !entry.isDefault {
-                            Button("Unmount") {
-                                Task { await viewModel.unmountFolderFlow(entry.path) }
-                            }
-                            .controlSize(.small)
-                            .disabled(viewModel.isBusy)
-                        }
-                    }
+                    mountRow(entry)
                 }
+            } header: {
                 HStack {
+                    Text("Mounted in \(viewModel.vmName)")
                     Spacer()
                     Button("Mount Folder…") {
                         Task { await viewModel.mountFolderFlow() }
                     }
+                    .controlSize(.small)
                     .disabled(viewModel.isBusy || status == nil)
                 }
+            } footer: {
+                Text("sbox opens in the default folder when you have not chosen another one.")
+                    .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
+    }
+
+    @ViewBuilder
+    private func defaultActions(_ entry: (path: String, isDefault: Bool)) -> some View {
+        Button("Use as Default") {
+            Task { await viewModel.useAsDefaultWorkspace(entry.path) }
+        }
+        .disabled(entry.isDefault || viewModel.isBusy || status == nil)
+        Button("Choose Another Default Folder…") {
+            Task { await viewModel.changeDefaultWorkspaceFlow() }
+        }
+        .disabled(viewModel.isBusy || status == nil)
+    }
+
+    private func mountRow(_ entry: (path: String, isDefault: Bool)) -> some View {
+        let name = URL(fileURLWithPath: entry.path).lastPathComponent
+        return HStack(spacing: 8) {
+            Image(systemName: "folder.fill")
+                .foregroundStyle(Color.accentColor)
+                .imageScale(.large)
+                .frame(width: 24)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(name)
+                    if entry.isDefault {
+                        Text("Default")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(.quaternary))
+                    }
+                }
+                Text(SboxViewModel.displayPath(entry.path))
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer(minLength: 8)
+            RowIconButton(systemImage: "magnifyingglass.circle.fill", label: "Show \(name) in Finder") {
+                viewModel.revealInFinder(entry.path)
+            }
+            if !entry.isDefault {
+                RowIconButton(systemImage: "eject.circle.fill", label: "Unmount \(name)") {
+                    Task { await viewModel.unmountFolderFlow(entry.path) }
+                }
+                .disabled(viewModel.isBusy)
+            }
+            RowActionsMenu(accessibilityLabel: "More actions for \(name)") {
+                defaultActions(entry)
+            }
+        }
+        .contextMenu {
+            defaultActions(entry)
+        }
     }
 }
 
@@ -2781,6 +3440,7 @@ private struct StrictSandboxesSettingsView: View {
 
     var body: some View {
         Form {
+            SettingsPaneHeader(tab: .strict, vmName: viewModel.vmName)
             SettingsMessagesSection(viewModel: viewModel)
 
             Section {
@@ -2790,13 +3450,24 @@ private struct StrictSandboxesSettingsView: View {
                 }
                 ForEach(vms) { vm in
                     HStack(spacing: 8) {
+                        Image(systemName: "lock.shield")
+                            .foregroundStyle(.secondary)
+                            .imageScale(.large)
+                            .frame(width: 24)
+                            .accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(vm.name)
-                            Text("\(vm.status) · \(SboxViewModel.displayPath(vm.workspace))")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(vm.status == "Running" ? Color.green : Color.secondary)
+                                    .frame(width: 6, height: 6)
+                                    .accessibilityHidden(true)
+                                Text("\(vm.status) · \(SboxViewModel.displayPath(vm.workspace))")
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
                         }
                         Spacer(minLength: 8)
                         Button("Export Patch…") {
@@ -2804,24 +3475,26 @@ private struct StrictSandboxesSettingsView: View {
                         }
                         .controlSize(.small)
                         .help("Export the sandbox's changes as a patch in Terminal")
-                        Button("Destroy…", role: .destructive) {
-                            Task { await viewModel.destroyStrictVM(vm) }
+                        RowActionsMenu(accessibilityLabel: "More actions for \(vm.name)") {
+                            Button("Destroy…", role: .destructive) {
+                                Task { await viewModel.destroyStrictVM(vm) }
+                            }
+                            .disabled(viewModel.isBusy)
                         }
-                        .controlSize(.small)
-                        .disabled(viewModel.isBusy)
                     }
                 }
+            } header: {
                 HStack {
+                    Text("Sandboxes")
                     Spacer()
                     Button("New Strict Sandbox…") {
                         Task { await viewModel.newStrictSandboxFlow() }
                     }
+                    .controlSize(.small)
                     .disabled(viewModel.isBusy)
                 }
-            } header: {
-                Text("Strict sandboxes")
             } footer: {
-                Text("A strict sandbox is a separate VM with a read-only copy of one repository. Export a patch to bring its changes back.")
+                Text("Each strict sandbox copies one repository read-only into its own VM. Export a patch to bring its changes back.")
                     .foregroundStyle(.secondary)
             }
         }
@@ -2836,6 +3509,7 @@ private struct PortForwardingSettingsView: View {
 
     var body: some View {
         Form {
+            SettingsPaneHeader(tab: .ports, vmName: viewModel.vmName)
             SettingsMessagesSection(viewModel: viewModel)
 
             Section("Active forwards") {
@@ -2845,25 +3519,55 @@ private struct PortForwardingSettingsView: View {
                 }
                 ForEach(forwards) { forward in
                     HStack(spacing: 8) {
-                        Text("localhost:\(forward.hostPort) → \(viewModel.vmName):\(forward.guestPort)")
-                            .monospacedDigit()
+                        Image(systemName: "arrow.left.arrow.right")
+                            .foregroundStyle(.secondary)
+                            .imageScale(.large)
+                            .frame(width: 24)
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Button {
+                                viewModel.openPortInBrowser(forward.hostPort)
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Text(verbatim: "localhost:\(forward.hostPort)")
+                                        .monospacedDigit()
+                                    Image(systemName: "arrow.up.forward")
+                                        .font(.caption.weight(.semibold))
+                                }
+                            }
+                            .buttonStyle(.link)
+                            .help("Open in Browser")
+                            .accessibilityLabel("Open localhost port \(String(forward.hostPort)) in browser")
+                            Text(verbatim: "to \(viewModel.vmName):\(forward.guestPort)")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
                         Spacer(minLength: 8)
-                        Button("Open in Browser") {
-                            viewModel.openPortInBrowser(forward.hostPort)
+                        RowActionsMenu(accessibilityLabel: "More actions for port \(String(forward.hostPort))") {
+                            Button("Open in Browser") {
+                                viewModel.openPortInBrowser(forward.hostPort)
+                            }
+                            Divider()
+                            Button("Stop Forwarding", role: .destructive) {
+                                Task { await viewModel.removePortForward(forward.hostPort) }
+                            }
+                            .disabled(viewModel.isBusy)
                         }
-                        .controlSize(.small)
-                        Button("Stop") {
-                            Task { await viewModel.removePortForward(forward.hostPort) }
-                        }
-                        .controlSize(.small)
-                        .disabled(viewModel.isBusy)
                     }
                 }
             }
 
             Section {
                 HStack(spacing: 8) {
-                    TextField("Port", text: $viewModel.portInput, prompt: Text("3000 or 8080:3000"))
+                    Text("Port")
+                        .accessibilityHidden(true)
+                    Spacer(minLength: 8)
+                    TextField("Port", text: $viewModel.portInput, prompt: Text(verbatim: "3000 or 8080:3000"))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .multilineTextAlignment(.leading)
+                        .frame(width: 160)
                         .onSubmit {
                             Task { await viewModel.addPortForward() }
                         }
@@ -2900,32 +3604,43 @@ private struct VMSettingsView: View {
 
     var body: some View {
         Form {
+            SettingsPaneHeader(
+                tab: .vm,
+                vmName: viewModel.vmName,
+                status: "\(viewModel.vmName): \(viewModel.vmStateDescription)",
+                statusIsWarning: viewModel.vmNeedsAttention
+            )
             SettingsMessagesSection(viewModel: viewModel)
 
             Section {
-                resourceRow("CPUs", value: "\(viewModel.draftCpus)") {
-                    Stepper("CPUs", value: viewModel.draftCpusBinding, in: 1...viewModel.maxHostCpus)
-                }
-                resourceRow("Memory", value: "\(viewModel.draftMemoryGib) GiB") {
-                    Stepper("Memory", value: viewModel.draftMemoryBinding, in: 2...viewModel.maxVmMemoryGib)
-                }
-                resourceRow("Disk", value: "\(viewModel.draftDiskGib) GiB") {
-                    Stepper("Disk", value: viewModel.draftDiskBinding, in: viewModel.minVmDiskGib...2000, step: 10)
-                }
-                HStack {
-                    Spacer()
-                    Button("Apply Resources…") {
-                        Task { await viewModel.applyResourceChanges() }
+                Group {
+                    resourceRow("CPUs", detail: "Up to \(viewModel.maxHostCpus)", value: "\(viewModel.draftCpus)") {
+                        Stepper("CPUs", value: viewModel.draftCpusBinding, in: 1...viewModel.maxHostCpus)
                     }
-                    .disabled(!viewModel.hasResourceChanges || viewModel.isBusy)
+                    resourceRow("Memory", detail: "Up to \(viewModel.maxVmMemoryGib) GiB", value: "\(viewModel.draftMemoryGib) GiB") {
+                        Stepper("Memory", value: viewModel.draftMemoryBinding, in: 2...viewModel.maxVmMemoryGib)
+                    }
+                    resourceRow("Disk", detail: "Can only grow", value: "\(viewModel.draftDiskGib) GiB") {
+                        Stepper("Disk", value: viewModel.draftDiskBinding, in: viewModel.minVmDiskGib...2000, step: 10)
+                    }
+                }
+                .disabled(controlsDisabled)
+
+                if viewModel.hasResourceChanges {
+                    PendingChangesRow(
+                        applyTitle: "Apply Resources…",
+                        canApply: !viewModel.isBusy,
+                        revert: { viewModel.revertResourceChanges() },
+                        apply: { Task { await viewModel.applyResourceChanges() } }
+                    )
+                    .disabled(viewModel.isBusy)
                 }
             } header: {
-                Text("\(viewModel.vmName) resources")
+                Text("Resources")
             } footer: {
-                Text("Applying new resources restarts \(viewModel.vmName). Disk size can only grow.")
+                Text("Applying new resources restarts \(viewModel.vmName).")
                     .foregroundStyle(.secondary)
             }
-            .disabled(controlsDisabled)
 
             Section {
                 Picker("Idle auto-sleep", selection: viewModel.idleTimeoutBinding) {
@@ -2949,8 +3664,13 @@ private struct VMSettingsView: View {
         .formStyle(.grouped)
     }
 
-    private func resourceRow<S: View>(_ title: String, value: String, @ViewBuilder stepper: () -> S) -> some View {
-        LabeledContent(title) {
+    private func resourceRow<S: View>(
+        _ title: String,
+        detail: String,
+        value: String,
+        @ViewBuilder stepper: () -> S
+    ) -> some View {
+        SettingsActionRow(title: title, subtitle: detail) {
             HStack(spacing: 8) {
                 Text(value)
                     .monospacedDigit()
@@ -2958,6 +3678,7 @@ private struct VMSettingsView: View {
                     .labelsHidden()
             }
         }
+        .accessibilityElement(children: .contain)
     }
 }
 
@@ -2968,50 +3689,52 @@ private struct MaintenanceSettingsView: View {
 
     var body: some View {
         Form {
+            SettingsPaneHeader(tab: .maintenance, vmName: viewModel.vmName)
             SettingsMessagesSection(viewModel: viewModel)
 
             Section {
-                LabeledContent("Version", value: status?.sboxVersion ?? "Unknown")
+                LabeledContent("Version") {
+                    Text(status?.sboxVersion ?? "Unknown")
+                        .textSelection(.enabled)
+                }
 
-                LabeledContent {
+                SettingsActionRow(
+                    title: "Base image",
+                    subtitle: status?.staleImage == true ? "Update available. Opens in Terminal." : "Opens in Terminal",
+                    subtitleIsWarning: status?.staleImage == true
+                ) {
                     Button("Update…") {
                         viewModel.openInTerminal(.update)
                     }
-                } label: {
-                    Text("Base image")
-                    Text(status?.staleImage == true ? "Update available. Opens in Terminal." : "Opens in Terminal")
                 }
 
-                LabeledContent {
+                SettingsActionRow(title: "Rebuild \(viewModel.vmName)", subtitle: "Opens in Terminal") {
                     Button("Rebuild…") {
                         viewModel.openInTerminal(.refresh)
                     }
-                } label: {
-                    Text("Rebuild \(viewModel.vmName)")
-                    Text("Opens in Terminal")
                 }
 
-                LabeledContent {
+                SettingsActionRow(
+                    title: "Security boundaries",
+                    subtitle: "Checks that \(viewModel.vmName) is isolated as expected"
+                ) {
                     Button("Verify") {
                         Task { await viewModel.verifySecurityBoundaries() }
                     }
                     .disabled(viewModel.isBusy)
-                } label: {
-                    Text("Security boundaries")
-                    Text("Checks that \(viewModel.vmName) is isolated as expected")
                 }
             }
 
             Section {
-                LabeledContent {
+                SettingsActionRow(title: "Uninstall sbox", subtitle: "Your folders are not touched") {
                     Button("Uninstall…", role: .destructive) {
                         Task { await viewModel.uninstallSboxFlow() }
                     }
                     .disabled(viewModel.isBusy)
-                } label: {
-                    Text("Uninstall sbox")
-                    Text("Removes sbox VMs, the SSH broker and shell hooks. Your folders are not touched.")
                 }
+            } footer: {
+                Text("Removes sbox VMs, the SSH broker and shell hooks.")
+                    .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
