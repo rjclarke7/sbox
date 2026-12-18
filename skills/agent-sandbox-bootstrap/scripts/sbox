@@ -3073,7 +3073,10 @@ def _ensure_dev_vm_locked(cfg: Optional[Dict[str, object]] = None) -> str:
                 signal.signal(signal.SIGINT, old_int)
                 signal.signal(signal.SIGTERM, old_term)
                 if not completed:
-                    rollback_clone(DEV_INSTANCE)
+                    if os.environ.get("SBOX_DEBUG_KEEP_FAILED") == "1":
+                        sys.stderr.write(f"SBOX_DEBUG_KEEP_FAILED=1: leaving '{DEV_INSTANCE}' in place for inspection.\n")
+                    else:
+                        rollback_clone(DEV_INSTANCE)
 
         sys.stderr.write(f"Created shared sandbox '{DEV_INSTANCE}' (default workspace: {dw}).\n")
         return DEV_INSTANCE
