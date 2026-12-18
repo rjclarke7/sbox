@@ -586,7 +586,25 @@ def _lima_instance_errors(target: str) -> str:
             if errs:
                 return "; errors: " + " | ".join(str(e) for e in errs)[:600]
     if r.stderr.strip():
-        return "; limactl: " + r.stderr.strip().splitlines()[-1][:300]
+        msg = "; limactl: " + r.stderr.strip().splitlines()[-1][:300]
+        if "token too long" in r.stderr:
+            # Lima reads some instance files line by line (64 KiB limit); name the culprit.
+            long_files = []
+            root = get_lima_home()
+            for dirpath, _dirs, files in os.walk(root):
+                for fn in files:
+                    fp = os.path.join(dirpath, fn)
+                    try:
+                        if os.path.islink(fp) or os.path.getsize(fp) > 64 * 1024 * 1024:
+                            continue
+                        with open(fp, "rb") as fh:
+                            if any(len(line) > 65535 for line in fh):
+                                long_files.append(os.path.relpath(fp, root))
+                    except OSError:
+                        continue
+            if long_files:
+                msg += "; lines over 64 KiB in: " + ", ".join(sorted(long_files)[:8])
+        return msg
     return ""
 
 
