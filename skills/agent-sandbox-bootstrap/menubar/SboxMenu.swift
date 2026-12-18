@@ -332,6 +332,602 @@ final class BrokerSupervisor {
     }
 }
 
+// MARK: - Sudo Approvals
+
+/// Lenient decoding for broker records: a missing or mistyped field never drops the whole record.
+private extension KeyedDecodingContainer {
+    func string(_ key: Key) -> String {
+        ((try? decodeIfPresent(String.self, forKey: key)) ?? nil) ?? ""
+    }
+
+    func optionalString(_ key: Key) -> String? {
+        let value = (try? decodeIfPresent(String.self, forKey: key)) ?? nil
+        return (value?.isEmpty ?? true) ? nil : value
+    }
+
+    func int(_ key: Key) -> Int? {
+        if let value = (try? decodeIfPresent(Int.self, forKey: key)) ?? nil { return value }
+        if let value = (try? decodeIfPresent(Double.self, forKey: key)) ?? nil, value.isFinite {
+            return Int(value)
+        }
+        return nil
+    }
+
+    func bool(_ key: Key) -> Bool {
+        ((try? decodeIfPresent(Bool.self, forKey: key)) ?? nil) ?? false
+    }
+}
+
+/// A pending sudo request, as the broker relays it from the guest. Every string came from the VM:
+/// the broker has made it inert, but it is still untrusted, so it is only ever shown verbatim.
+struct ApprovalRequest: Decodable, Identifiable, Equatable, Sendable {
+    let requestID: String
+    let nonce: String
+    let instance: String
+    let vmID: String
+    let user: String
+    let uid: Int?
+    let runasUser: String
+    let runasUID: Int?
+    let commandLine: String
+    let truncated: Bool
+    let cwd: String
+    let tty: String
+    let noninteractive: Bool
+    let sessionKey: String?
+    let sessionShort: String?
+    let agent: String
+    let expiresIn: Int
+    /// Set when the snapshot arrives: expires_in counts from then.
+    var deadline: Date = .distantFuture
+
+    /// Requests are keyed by (instance, id) in the broker.
+    var id: String { "\(instance)/\(requestID)" }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, nonce, instance, user, uid, cwd, tty, noninteractive, agent, truncated
+        case vmID = "vm_id"
+        case runasUser = "runas_user"
+        case runasUID = "runas_uid"
+        case commandLine = "command_line"
+        case sessionKey = "session_key"
+        case sessionShort = "session_short"
+        case expiresIn = "expires_in"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        requestID = c.string(.id)
+        nonce = c.string(.nonce)
+        instance = c.string(.instance)
+        vmID = c.string(.vmID)
+        user = c.string(.user)
+        uid = c.int(.uid)
+        runasUser = c.string(.runasUser)
+        runasUID = c.int(.runasUID)
+        commandLine = c.string(.commandLine)
+        truncated = c.bool(.truncated)
+        cwd = c.string(.cwd)
+        tty = c.string(.tty)
+        noninteractive = c.bool(.noninteractive)
+        sessionKey = c.optionalString(.sessionKey)
+        sessionShort = c.optionalString(.sessionShort)
+        agent = c.string(.agent)
+        expiresIn = max(0, c.int(.expiresIn) ?? 0)
+    }
+
+    var canOpenWindow: Bool { sessionKey != nil && !noninteractive }
+}
+
+/// A 15 minute window: any root command from one session is allowed until it expires.
+struct ApprovalWindow: Decodable, Identifiable, Equatable, Sendable {
+    let vmID: String
+    let sessionKey: String
+    let sessionShort: String
+    let instance: String
+    let agent: String
+    let expires: Int
+    let expiresIn: Int
+    var deadline: Date = .distantFuture
+
+    var id: String { "\(vmID)/\(sessionKey)" }
+
+    private enum CodingKeys: String, CodingKey {
+        case instance, agent, expires
+        case vmID = "vm_id"
+        case sessionKey = "session_key"
+        case sessionShort = "session_short"
+        case expiresIn = "expires_in"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        vmID = c.string(.vmID)
+        sessionKey = c.string(.sessionKey)
+        sessionShort = c.string(.sessionShort)
+        instance = c.string(.instance)
+        agent = c.string(.agent)
+        expires = c.int(.expires) ?? 0
+        expiresIn = max(0, c.int(.expiresIn) ?? 0)
+    }
+}
+
+/// One of the broker's recent decisions (newest first).
+struct ApprovalRecord: Decodable, Identifiable, Equatable, Sendable {
+    let time: Int
+    let instance: String
+    let requestID: String
+    let commandLine: String
+    let agent: String
+    let decision: String
+    let decidedBy: String
+    let openedWindow: Bool
+
+    var id: String { "\(instance)/\(requestID)/\(time)" }
+
+    private enum CodingKeys: String, CodingKey {
+        case time, instance, id, agent, decision, window
+        case commandLine = "command_line"
+        case decidedBy = "decided_by"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        time = c.int(.time) ?? 0
+        instance = c.string(.instance)
+        requestID = c.string(.id)
+        commandLine = c.string(.commandLine)
+        agent = c.string(.agent)
+        decision = c.string(.decision)
+        decidedBy = c.string(.decidedBy)
+        openedWindow = c.contains(.window) && !((try? c.decodeNil(forKey: .window)) ?? true)
+    }
+
+    var isAllowed: Bool { decision == "allow" }
+
+    /// For example "Allowed once", "Allowed for 15 minutes in Terminal" or "Timed out".
+    var outcome: String {
+        let base: String
+        switch decision {
+        case "allow":
+            if openedWindow { base = "Allowed for 15 minutes" }
+            else if decidedBy == "window" { base = "Allowed by an open 15 minute window" }
+            else { base = "Allowed once" }
+        case "deny":
+            base = decidedBy == "noninteractive" ? "Denied (sudo -n outside a window)" : "Denied"
+        case "timeout":
+            return "Timed out, so denied"
+        case "cancelled":
+            return "Cancelled in the VM"
+        default:
+            base = "Decided"
+        }
+        if decidedBy == "user:cli" { return base + " in Terminal" }
+        if decidedBy == "another approver" { return base + " elsewhere" }
+        return base
+    }
+}
+
+struct ApprovalRelay: Decodable, Equatable, Sendable {
+    let instance: String
+    let connected: Bool
+
+    private enum CodingKeys: String, CodingKey { case instance, connected }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        instance = c.string(.instance)
+        connected = c.bool(.connected)
+    }
+}
+
+/// The reply to approvals.wait and approvals.list.
+struct ApprovalSnapshot: Decodable, Sendable {
+    let ok: Bool
+    let error: String?
+    let seq: Int
+    let epoch: String
+    let pending: [ApprovalRequest]
+    let windows: [ApprovalWindow]
+    let recent: [ApprovalRecord]
+    let relays: [ApprovalRelay]
+
+    private enum CodingKeys: String, CodingKey { case ok, error, seq, epoch, pending, windows, recent, relays }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = c.bool(.ok)
+        error = c.optionalString(.error)
+        seq = c.int(.seq) ?? -1
+        epoch = c.string(.epoch)
+        pending = ((try? c.decodeIfPresent([ApprovalRequest].self, forKey: .pending)) ?? nil) ?? []
+        windows = ((try? c.decodeIfPresent([ApprovalWindow].self, forKey: .windows)) ?? nil) ?? []
+        recent = ((try? c.decodeIfPresent([ApprovalRecord].self, forKey: .recent)) ?? nil) ?? []
+        relays = ((try? c.decodeIfPresent([ApprovalRelay].self, forKey: .relays)) ?? nil) ?? []
+    }
+}
+
+enum ApprovalChoice: String, Sendable {
+    case deny, once, window
+}
+
+/// Wording shared by the panel, the pane and Settings.
+enum ApprovalText {
+    /// The agent label is what the VM reports from process ancestry, so only known labels get a name.
+    static func agentName(_ raw: String) -> String? {
+        switch raw {
+        case "claude": return "Claude Code"
+        case "codex": return "Codex CLI"
+        case "agy": return "Antigravity CLI"
+        case "gemini": return "Gemini CLI"
+        case "cursor": return "Cursor Agent"
+        default: return nil
+        }
+    }
+
+    static func title(for request: ApprovalRequest) -> String {
+        let who = agentName(request.agent) ?? "A process in \(request.instance)"
+        let target = request.runasUser.isEmpty || request.runasUser == "root" ? "root" : request.runasUser
+        return "\(who) wants to run a command as \(target)"
+    }
+
+    static func countdown(_ seconds: Int) -> String {
+        String(format: "%d:%02d", max(0, seconds) / 60, max(0, seconds) % 60)
+    }
+
+    static func minutesLeft(_ seconds: Int) -> String {
+        if seconds < 60 { return "less than a minute left" }
+        let minutes = Int((Double(seconds) / 60).rounded(.up))
+        return minutes == 1 ? "1 minute left" : "\(minutes) minutes left"
+    }
+
+    static func remaining(until deadline: Date, now: Date) -> Int {
+        max(0, Int(deadline.timeIntervalSince(now).rounded(.up)))
+    }
+
+    private static let london = TimeZone(identifier: "Europe/London") ?? .current
+
+    /// UK time: "14:27" today, otherwise "17/12/2026 14:27".
+    static func ukTime(_ unix: Int, now: Date = Date()) -> String {
+        let date = Date(timeIntervalSince1970: TimeInterval(unix))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = london
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_GB")
+        formatter.timeZone = london
+        formatter.dateFormat = calendar.isDate(date, inSameDayAs: now) ? "HH:mm" : "dd/MM/yyyy HH:mm"
+        return formatter.string(from: date)
+    }
+}
+
+/// JSON-line RPC over the broker's Unix socket (broker.sock, mode 0600). The broker checks our uid;
+/// we check that the socket's peer is our own uid too. Blocking: call it off the main actor.
+enum BrokerRPC {
+    static let maxResponseBytes = 8 << 20
+
+    static var socketPath: String { "\(SboxViewModel.resolveStateRoot())/broker.sock" }
+
+    static func call(path: String, method: String, params: [String: Any], timeout: TimeInterval) -> Data? {
+        let pathBytes = Array(path.utf8)
+        guard !pathBytes.isEmpty, pathBytes.count < MemoryLayout.size(ofValue: sockaddr_un().sun_path) else { return nil }
+        guard let body = try? JSONSerialization.data(withJSONObject: ["method": method, "params": params]) else { return nil }
+
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+
+        var on: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        var tv = timeval(tv_sec: Int(timeout), tv_usec: Int32((timeout - floor(timeout)) * 1_000_000))
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var addr = sockaddr_un()
+        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        addr.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+            raw.initializeMemory(as: UInt8.self, repeating: 0)
+            pathBytes.withUnsafeBytes { src in
+                if let dst = raw.baseAddress, let s = src.baseAddress { Darwin.memcpy(dst, s, pathBytes.count) }
+            }
+        }
+        let connected = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) == 0
+            }
+        }
+        guard connected else { return nil }
+
+        var peerUID: uid_t = 0
+        var peerGID: gid_t = 0
+        guard getpeereid(fd, &peerUID, &peerGID) == 0, peerUID == getuid() else { return nil }
+
+        var request = body
+        request.append(0x0A)
+        let sent = request.withUnsafeBytes { raw -> Bool in
+            var offset = 0
+            while offset < raw.count {
+                let n = Darwin.send(fd, raw.baseAddress!.advanced(by: offset), raw.count - offset, 0)
+                if n <= 0 { return false }
+                offset += n
+            }
+            return true
+        }
+        guard sent else { return nil }
+
+        var response = Data()
+        var buffer = [UInt8](repeating: 0, count: 65536)
+        while response.count <= maxResponseBytes {
+            let n = buffer.withUnsafeMutableBytes { Darwin.recv(fd, $0.baseAddress, $0.count, 0) }
+            if n <= 0 { break }
+            if let newline = buffer[0..<n].firstIndex(of: 0x0A) {
+                response.append(contentsOf: buffer[0..<newline])
+                return response
+            }
+            response.append(contentsOf: buffer[0..<n])
+        }
+        return nil
+    }
+}
+
+/// Keeps the app's view of pending sudo requests current. One long-poll (approvals.wait) is always
+/// outstanding while the app runs, because a pending request blocks an agent in the VM.
+@MainActor
+final class ApprovalCenter: ObservableObject {
+    static let shared = ApprovalCenter()
+
+    @Published private(set) var pending: [ApprovalRequest] = []
+    @Published private(set) var windows: [ApprovalWindow] = []
+    @Published private(set) var recent: [ApprovalRecord] = []
+    @Published private(set) var relays: [ApprovalRelay] = []
+    /// False while the broker cannot be reached or does not offer approvals.
+    @Published private(set) var isReachable = false
+    /// Requests with a decision in flight.
+    @Published private(set) var deciding: Set<String> = []
+    /// The last decide error for a request, shown inline in the panel.
+    @Published var errors: [String: String] = [:]
+    @Published private(set) var revoking: Set<String> = []
+
+    private var task: Task<Void, Never>?
+    private static let backoffSeconds: [Double] = [1, 2, 5, 10]
+
+    init() {}
+
+    #if SBOX_SNAPSHOT
+    /// Snapshot harness only: fixed state, no polling.
+    init(snapshotPending: [ApprovalRequest], windows: [ApprovalWindow] = [], recent: [ApprovalRecord] = [],
+         relays: [ApprovalRelay] = [], errors: [String: String] = [:]) {
+        let now = Date()
+        pending = snapshotPending.map { var r = $0; r.deadline = now.addingTimeInterval(TimeInterval(r.expiresIn)); return r }
+        self.windows = windows.map { var w = $0; w.deadline = now.addingTimeInterval(TimeInterval(w.expiresIn)); return w }
+        self.recent = recent
+        self.relays = relays
+        self.errors = errors
+        isReachable = true
+    }
+    #endif
+
+    func start() {
+        guard task == nil else { return }
+        task = Task { [weak self] in await self?.run() }
+    }
+
+    private func run() async {
+        var since = -1
+        var failures = 0
+        while !Task.isCancelled {
+            let path = BrokerRPC.socketPath
+            // since_seq -1 never matches, so the first call (and any after a failure) returns at once.
+            let params: [String: Any] = ["since_seq": since, "timeout": since < 0 ? 0 : 25]
+            let data = await Task.detached(priority: .userInitiated) {
+                BrokerRPC.call(path: path, method: "approvals.wait", params: params, timeout: 35)
+            }.value
+            if let data, let snap = try? JSONDecoder().decode(ApprovalSnapshot.self, from: data), snap.ok {
+                apply(snap)
+                // A new epoch is a restarted broker: its snapshot is complete, so taking it resyncs.
+                since = snap.seq
+                failures = 0
+                continue
+            }
+            // Broker down, restarting or without approvals: forget what can no longer be decided.
+            since = -1
+            if isReachable || !pending.isEmpty || !windows.isEmpty {
+                isReachable = false
+                pending = []
+                windows = []
+                relays = []
+            }
+            let delay = Self.backoffSeconds[min(failures, Self.backoffSeconds.count - 1)]
+            failures += 1
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+        }
+    }
+
+    private func apply(_ snap: ApprovalSnapshot) {
+        let now = Date()
+        let newPending = snap.pending.filter { !$0.requestID.isEmpty && !$0.nonce.isEmpty }.map { request -> ApprovalRequest in
+            var r = request
+            r.deadline = now.addingTimeInterval(TimeInterval(r.expiresIn))
+            return r
+        }
+        let newWindows = snap.windows.map { window -> ApprovalWindow in
+            var w = window
+            w.deadline = now.addingTimeInterval(TimeInterval(w.expiresIn))
+            return w
+        }
+        isReachable = true
+        pending = newPending
+        windows = newWindows
+        recent = Array(snap.recent.prefix(10))
+        relays = snap.relays
+        let live = Set(newPending.map(\.id))
+        errors = errors.filter { live.contains($0.key) }
+    }
+
+    /// Sends a decision. Returns true when the VM has it; otherwise the error shows in the panel.
+    @discardableResult
+    func decide(_ request: ApprovalRequest, _ choice: ApprovalChoice) async -> Bool {
+        guard !deciding.contains(request.id) else { return false }
+        deciding.insert(request.id)
+        errors[request.id] = nil
+        defer { deciding.remove(request.id) }
+        let path = BrokerRPC.socketPath
+        let params: [String: Any] = ["id": request.requestID, "nonce": request.nonce,
+                                     "decision": choice.rawValue, "by": "menubar"]
+        let data = await Task.detached(priority: .userInitiated) {
+            BrokerRPC.call(path: path, method: "approvals.decide", params: params, timeout: 30)
+        }.value
+        guard let data,
+              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            errors[request.id] = "sbox did not answer. The request is still waiting."
+            return false
+        }
+        if object["ok"] as? Bool == true {
+            pending.removeAll { $0.id == request.id }
+            return true
+        }
+        let message = (object["error"] as? String).map { String($0.prefix(300)) } ?? "The decision was not accepted."
+        errors[request.id] = message.prefix(1).uppercased() + message.dropFirst()
+        return false
+    }
+
+    func revoke(_ window: ApprovalWindow) async {
+        guard !revoking.contains(window.id) else { return }
+        revoking.insert(window.id)
+        defer { revoking.remove(window.id) }
+        let path = BrokerRPC.socketPath
+        let params: [String: Any] = ["vm_id": window.vmID, "session_key": window.sessionKey]
+        let data = await Task.detached(priority: .userInitiated) {
+            BrokerRPC.call(path: path, method: "approvals.revoke", params: params, timeout: 10)
+        }.value
+        if let data, let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           object["ok"] as? Bool == true {
+            windows.removeAll { $0.id == window.id }
+        }
+    }
+}
+
+/// Which request the panel shows, and whether its Allow buttons are armed yet.
+@MainActor
+final class ApprovalSelection: ObservableObject {
+    @Published var currentID: String?
+    /// Allow buttons stay disabled briefly after a request appears, so a click or key press meant for
+    /// another window cannot approve it.
+    @Published private(set) var isArmed = false
+    private var armWork: DispatchWorkItem?
+
+    func show(_ id: String?, armImmediately: Bool = false) {
+        guard id != currentID || armImmediately else { return }
+        currentID = id
+        armWork?.cancel()
+        if armImmediately {
+            isArmed = true
+            return
+        }
+        isArmed = false
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.currentID == id else { return }
+            self.isArmed = true
+        }
+        armWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
+    }
+}
+
+/// A floating panel on every Space. It takes key (for Esc and Return, which both deny) without
+/// activating the app.
+private final class ApprovalPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+/// Shows the approval panel whenever requests are pending, and closes it when none are left.
+@MainActor
+final class ApprovalPanelController: NSObject {
+    static let shared = ApprovalPanelController()
+
+    let selection = ApprovalSelection()
+    private var panel: ApprovalPanel?
+    private var center: ApprovalCenter?
+    private var subscription: AnyCancellable?
+    private var lastIndex = 0
+
+    func attach(_ center: ApprovalCenter) {
+        guard self.center == nil else { return }
+        self.center = center
+        subscription = center.$pending
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] pending in self?.update(pending) }
+    }
+
+    /// Brings the panel forward, on a given request if one is named.
+    func show(requestID: String? = nil) {
+        guard let center, !center.pending.isEmpty else { return }
+        if let requestID, center.pending.contains(where: { $0.id == requestID }) {
+            selection.show(requestID)
+        }
+        present()
+    }
+
+    private func update(_ pending: [ApprovalRequest]) {
+        guard !pending.isEmpty else {
+            selection.show(nil)
+            panel?.orderOut(nil)
+            return
+        }
+        if let current = selection.currentID, let index = pending.firstIndex(where: { $0.id == current }) {
+            lastIndex = index
+        } else {
+            // The shown request was decided or expired: show the one that took its place.
+            let index = min(lastIndex, pending.count - 1)
+            selection.show(pending[index].id)
+        }
+        present()
+    }
+
+    private func present() {
+        guard let center else { return }
+        let panel = self.panel ?? makePanel(center: center)
+        self.panel = panel
+        if !panel.isVisible {
+            position(panel)
+        }
+        panel.orderFrontRegardless()
+        panel.makeKey()
+    }
+
+    private func makePanel(center: ApprovalCenter) -> ApprovalPanel {
+        let host = NSHostingController(rootView: ApprovalPanelView(center: center, selection: selection))
+        host.sizingOptions = [.preferredContentSize]
+        let panel = ApprovalPanel(
+            contentRect: NSRect(x: 0, y: 0, width: ApprovalPanelView.width, height: 360),
+            styleMask: [.titled, .nonactivatingPanel, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        panel.contentViewController = host
+        panel.title = "Root Request"
+        panel.titleVisibility = .hidden
+        panel.titlebarAppearsTransparent = true
+        panel.isMovableByWindowBackground = true
+        panel.level = .floating
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.becomesKeyOnlyIfNeeded = false
+        return panel
+    }
+
+    /// Top centre of the screen with the mouse, below the menu bar, where an alert would appear.
+    private func position(_ panel: NSPanel) {
+        let mouse = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main
+        guard let visible = screen?.visibleFrame else { panel.center(); return }
+        let size = panel.frame.size
+        panel.setFrameOrigin(NSPoint(x: visible.midX - size.width / 2, y: visible.maxY - size.height - 60))
+    }
+}
+
 // MARK: - App Entrypoint
 
 @MainActor
@@ -355,6 +951,9 @@ final class SboxAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         BrokerSupervisor.shared.startIfNeeded()
+        // Always running: a pending sudo request blocks an agent in the VM until someone answers.
+        ApprovalCenter.shared.start()
+        ApprovalPanelController.shared.attach(ApprovalCenter.shared)
     }
 
     /// The single quit confirmation, covering the pane's Quit row, ⌘Q, the app menu and AppleScript quit.
@@ -416,28 +1015,34 @@ final class SboxAppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-// The snapshot harness (menubar/snapshot) compiles this file with -D SBOX_SNAPSHOT and supplies its own entry point.
-#if !SBOX_SNAPSHOT
-@main
-struct SboxMenuApp: App {
-    @NSApplicationDelegateAdaptor(SboxAppDelegate.self) private var appDelegate
-    @StateObject private var viewModel = SboxViewModel()
+/// The status item: the padlock, with a dot cut into its corner while a root request waits.
+private struct MenuBarLabel: View {
+    @ObservedObject var viewModel: SboxViewModel
+    @ObservedObject var approvals: ApprovalCenter
 
-    var body: some Scene {
-        MenuBarExtra {
-            SboxPopoverView(viewModel: viewModel)
-        } label: {
-            if let img = Self.menuBarNSImage(enabled: viewModel.enabled) {
-                Image(nsImage: img)
-            } else {
-                Image(systemName: viewModel.enabled ? "lock.fill" : "lock.open.fill")
-                    .accessibilityLabel("sbox Sandbox")
-            }
+    var body: some View {
+        let waiting = approvals.pending.count
+        if let img = MenuBarIcon.image(enabled: viewModel.enabled, waitingRequests: waiting) {
+            Image(nsImage: img)
+        } else {
+            Image(systemName: viewModel.enabled ? "lock.fill" : "lock.open.fill")
+                .accessibilityLabel(MenuBarIcon.description(waitingRequests: waiting))
         }
-        .menuBarExtraStyle(.window)
+    }
+}
+
+enum MenuBarIcon {
+    static func description(waitingRequests: Int) -> String {
+        switch waitingRequests {
+        case 0: return "sbox Sandbox"
+        case 1: return "sbox Sandbox, 1 root request waiting"
+        default: return "sbox Sandbox, \(waitingRequests) root requests waiting"
+        }
     }
 
-    private static func menuBarNSImage(enabled: Bool) -> NSImage? {
+    /// A template image, so the menu bar tints it. The badge is a dot with a clear ring around it,
+    /// as system status items draw theirs.
+    static func image(enabled: Bool, waitingRequests: Int) -> NSImage? {
         let symbolName = enabled ? "lock.fill" : "lock.open.fill"
         guard let base = NSImage(systemSymbolName: symbolName, accessibilityDescription: "sbox Sandbox"),
               let configured = base.withSymbolConfiguration(
@@ -445,6 +1050,7 @@ struct SboxMenuApp: App {
               ) else {
             return nil
         }
+        let badged = waitingRequests > 0
         // Center the narrow padlock glyph inside a standard macOS 22x18 menu bar canvas
         // so horizontal spacing matches neighboring system and app status bar icons.
         let canvasSize = NSSize(width: 22, height: 18)
@@ -457,11 +1063,37 @@ struct SboxMenuApp: App {
                 height: symSize.height
             )
             configured.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+            if badged {
+                let centre = NSPoint(x: drawRect.maxX - 0.5, y: rect.maxY - 4.5)
+                let ring = NSRect(x: centre.x - 4.5, y: centre.y - 4.5, width: 9, height: 9)
+                NSGraphicsContext.current?.compositingOperation = .clear
+                NSBezierPath(ovalIn: ring).fill()
+                NSGraphicsContext.current?.compositingOperation = .sourceOver
+                NSColor.black.setFill()
+                NSBezierPath(ovalIn: ring.insetBy(dx: 1.5, dy: 1.5)).fill()
+            }
             return true
         }
         canvas.isTemplate = true
-        canvas.accessibilityDescription = "sbox Sandbox"
+        canvas.accessibilityDescription = description(waitingRequests: waitingRequests)
         return canvas
+    }
+}
+
+// The snapshot harness (menubar/snapshot) compiles this file with -D SBOX_SNAPSHOT and supplies its own entry point.
+#if !SBOX_SNAPSHOT
+@main
+struct SboxMenuApp: App {
+    @NSApplicationDelegateAdaptor(SboxAppDelegate.self) private var appDelegate
+    @StateObject private var viewModel = SboxViewModel()
+
+    var body: some Scene {
+        MenuBarExtra {
+            SboxPopoverView(viewModel: viewModel)
+        } label: {
+            MenuBarLabel(viewModel: viewModel, approvals: viewModel.approvals)
+        }
+        .menuBarExtraStyle(.window)
     }
 }
 #endif
@@ -497,6 +1129,9 @@ final class SboxViewModel: ObservableObject {
 
     @Published private(set) var consecutiveStatusFailures: Int = 0
     @Published private(set) var lastStatusSuccess: Date?
+
+    /// Pending sudo requests and open windows, from the broker.
+    let approvals: ApprovalCenter
 
     /// The folder row the arrow keys have moved to (shown only while the folder list has keyboard focus).
     @Published var folderKeyboardHighlight: String?
@@ -672,6 +1307,7 @@ final class SboxViewModel: ObservableObject {
     }
 
     init() {
+        approvals = ApprovalCenter.shared
         recentFolders = Self.loadRecentFolders()
         storedCurrentFolder = UserDefaults.standard.string(forKey: Self.currentFolderDefaultsKey)
         Self.current = self
@@ -697,8 +1333,10 @@ final class SboxViewModel: ObservableObject {
         claudeDesktopInstalled: Bool = false,
         claudeDesktopNeedsUpdate: Bool = false,
         antigravityDesktopInstalled: Bool = false,
-        folderKeyboardHighlight: String? = nil
+        folderKeyboardHighlight: String? = nil,
+        approvals: ApprovalCenter? = nil
     ) {
+        self.approvals = approvals ?? ApprovalCenter(snapshotPending: [])
         status = snapshotStatus
         self.folderKeyboardHighlight = folderKeyboardHighlight
         forcesFolderKeyboardHighlight = folderKeyboardHighlight != nil
@@ -755,6 +1393,15 @@ final class SboxViewModel: ObservableObject {
 
     func openSettings() {
         SettingsWindowController.shared.show(viewModel: self)
+    }
+
+    func openSettings(tab: SettingsTab) {
+        SettingsWindowController.shared.navigation.selection = tab
+        SettingsWindowController.shared.show(viewModel: self)
+    }
+
+    func showApprovalPanel(requestID: String? = nil) {
+        ApprovalPanelController.shared.show(requestID: requestID)
     }
 
     /// Called by the Settings window just before it is shown.
@@ -2256,6 +2903,7 @@ struct SboxControlPaneView: View {
         VStack(alignment: .leading, spacing: PaneMetrics.groupSpacing) {
             StatusModule(viewModel: viewModel)
             PaneNoticesView(viewModel: viewModel)
+            RootRequestsModule(viewModel: viewModel, approvals: viewModel.approvals)
             FolderListModule(viewModel: viewModel)
             LaunchModuleGrid(viewModel: viewModel)
             PaneFooterRows(viewModel: viewModel)
@@ -3200,6 +3848,7 @@ private struct BadgeLabelStyle: LabelStyle {
 enum SettingsTab: String, CaseIterable, Identifiable {
     case agents
     case folders
+    case rootAccess
     case strict
     case ports
     case vm
@@ -3211,6 +3860,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         switch self {
         case .agents: return "Agents"
         case .folders: return "Folders"
+        case .rootAccess: return "Root Access"
         case .strict: return "Strict Sandboxes"
         case .ports: return "Port Forwarding"
         case .vm: return "Virtual Machine"
@@ -3222,6 +3872,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         switch self {
         case .agents: return "sparkles"
         case .folders: return "folder.fill"
+        case .rootAccess: return "hand.raised.fill"
         case .strict: return "lock.shield.fill"
         case .ports: return "network"
         case .vm: return "server.rack"
@@ -3233,6 +3884,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         switch self {
         case .agents: return .purple
         case .folders: return .blue
+        case .rootAccess: return .red
         case .strict: return .orange
         case .ports: return .teal
         case .vm: return .indigo
@@ -3244,6 +3896,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         switch self {
         case .agents: return "Choose which coding agents are installed in \(vmName), and sign in to them."
         case .folders: return "Folders on your Mac that agents in \(vmName) can read and write."
+        case .rootAccess: return "Agents in \(vmName) run commands as root only after you allow them here."
         case .strict: return "Separate VMs that each work on a read-only copy of one repository."
         case .ports: return "Reach servers running in \(vmName) from your Mac."
         case .vm: return "The resources \(vmName) uses, and when it sleeps."
@@ -3256,6 +3909,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         switch self {
         case .agents: return AnyView(AgentsSettingsView(viewModel: viewModel))
         case .folders: return AnyView(FoldersSettingsView(viewModel: viewModel))
+        case .rootAccess: return AnyView(RootAccessSettingsView(viewModel: viewModel, approvals: viewModel.approvals))
         case .strict: return AnyView(StrictSandboxesSettingsView(viewModel: viewModel))
         case .ports: return AnyView(PortForwardingSettingsView(viewModel: viewModel))
         case .vm: return AnyView(VMSettingsView(viewModel: viewModel))
@@ -4127,5 +4781,550 @@ private struct WindowKeyObserver: NSViewRepresentable {
                 }
             }
         }
+    }
+}
+
+// MARK: Approval Panel
+
+/// The panel's content: one request at a time, with Deny as the default (Return and Esc).
+struct ApprovalPanelView: View {
+    static let width: CGFloat = 500
+
+    @ObservedObject var center: ApprovalCenter
+    @ObservedObject var selection: ApprovalSelection
+
+    private var index: Int? {
+        guard let id = selection.currentID else { return center.pending.isEmpty ? nil : 0 }
+        return center.pending.firstIndex { $0.id == id } ?? (center.pending.isEmpty ? nil : 0)
+    }
+
+    var body: some View {
+        Group {
+            if let index {
+                ApprovalRequestView(
+                    request: center.pending[index],
+                    position: index + 1,
+                    count: center.pending.count,
+                    isDeciding: center.deciding.contains(center.pending[index].id),
+                    isArmed: selection.isArmed,
+                    error: center.errors[center.pending[index].id],
+                    onPage: { step in page(from: index, by: step) },
+                    onDecide: { choice in decide(center.pending[index], choice) }
+                )
+            } else {
+                Text("No requests are waiting.")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 80)
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 22)
+        .padding(.bottom, 18)
+        .frame(width: Self.width)
+    }
+
+    private func page(from index: Int, by step: Int) {
+        let count = center.pending.count
+        guard count > 1 else { return }
+        selection.show(center.pending[(index + step + count) % count].id)
+    }
+
+    private func decide(_ request: ApprovalRequest, _ choice: ApprovalChoice) {
+        Task { await center.decide(request, choice) }
+    }
+}
+
+private struct CommandHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+private final class MeasuredHeight: ObservableObject {
+    @Published var value: CGFloat = 0
+}
+
+private struct ApprovalRequestView: View {
+    let request: ApprovalRequest
+    let position: Int
+    let count: Int
+    let isDeciding: Bool
+    let isArmed: Bool
+    let error: String?
+    let onPage: (Int) -> Void
+    let onDecide: (ApprovalChoice) -> Void
+
+    private static let commandMaxHeight: CGFloat = 180
+
+    @StateObject private var commandHeight = MeasuredHeight()
+
+    var body: some View {
+        TimelineView(.periodic(from: Date(), by: 1)) { context in
+            let left = ApprovalText.remaining(until: request.deadline, now: context.date)
+            content(secondsLeft: left)
+        }
+    }
+
+    private func content(secondsLeft: Int) -> some View {
+        let expired = secondsLeft == 0
+        let canAllow = isArmed && !isDeciding && !expired && !request.noninteractive
+        return VStack(alignment: .leading, spacing: 14) {
+            header
+
+            commandBox
+
+            if request.truncated {
+                Label("This command is longer than sbox can show, so what you see is cut short.",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            details
+
+            HStack(spacing: 6) {
+                Image(systemName: expired ? "clock.badge.xmark" : "clock")
+                    .accessibilityHidden(true)
+                Text(expired ? "Expired. The VM denies it." : "Denied automatically in \(ApprovalText.countdown(secondsLeft))")
+                    .monospacedDigit()
+            }
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .accessibilityElement(children: .combine)
+
+            if let error {
+                Label {
+                    Text(verbatim: error).fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: "exclamationmark.octagon.fill")
+                }
+                .font(.callout)
+                .foregroundStyle(.red)
+            }
+
+            Divider()
+
+            buttons(canAllow: canAllow)
+        }
+    }
+
+    private var header: some View {
+        HStack(alignment: .top, spacing: 12) {
+            SettingsIcon(systemImage: "hand.raised.fill", tint: .red, size: 40)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(ApprovalText.title(for: request))
+                    .font(.headline)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(ApprovalText.agentName(request.agent) == nil
+                     ? "The VM could not tell which agent started it."
+                     : "Agent name as reported by \(request.instance).")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 8)
+            if count > 1 {
+                HStack(spacing: 2) {
+                    Button { onPage(-1) } label: { Image(systemName: "chevron.left") }
+                        .accessibilityLabel("Previous request")
+                    Text("\(position) of \(count)")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .frame(minWidth: 44)
+                    Button { onPage(1) } label: { Image(systemName: "chevron.right") }
+                        .accessibilityLabel("Next request")
+                }
+                .buttonStyle(.borderless)
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("Request \(position) of \(count)")
+            }
+        }
+    }
+
+    /// The whole command, monospaced and selectable. It wraps and scrolls; it is never cut short here.
+    private var commandBox: some View {
+        let text = Text(verbatim: request.commandLine.isEmpty ? "(empty command)" : request.commandLine)
+            .font(.system(.callout, design: .monospaced))
+            .textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(10)
+        return ScrollView(.vertical) {
+            text.background(
+                GeometryReader { proxy in
+                    Color.clear.preference(key: CommandHeightKey.self, value: proxy.size.height)
+                }
+            )
+        }
+        // As tall as the command, up to a limit; longer commands scroll.
+        .frame(height: min(max(commandHeight.value, 36), Self.commandMaxHeight))
+        .onPreferenceChange(CommandHeightKey.self) { commandHeight.value = $0 }
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color(nsColor: .textBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color(nsColor: .separatorColor))
+        )
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Command")
+        .accessibilityValue(request.commandLine)
+    }
+
+    private var details: some View {
+        Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 5) {
+            detailRow("Run as", runAs)
+            detailRow("Folder", request.cwd.isEmpty ? "Unknown" : request.cwd)
+            detailRow("Requested by", requestedBy)
+            detailRow("VM", request.instance)
+            detailRow("Session", request.sessionShort ?? "None (not from a terminal session)")
+        }
+        .font(.callout)
+    }
+
+    private var runAs: String {
+        let name = request.runasUser.isEmpty ? "root" : request.runasUser
+        return request.runasUID.map { "\(name) (uid \($0))" } ?? name
+    }
+
+    private var requestedBy: String {
+        var text = request.user.isEmpty ? "Unknown user" : request.user
+        if let uid = request.uid { text += " (uid \(uid))" }
+        if !request.tty.isEmpty { text += " on \(request.tty)" }
+        return text
+    }
+
+    private func detailRow(_ label: String, _ value: String) -> some View {
+        GridRow {
+            Text(label)
+                .foregroundStyle(.secondary)
+                .gridColumnAlignment(.trailing)
+            Text(verbatim: value)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func buttons(canAllow: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if request.noninteractive {
+                Text("This came from sudo -n, which is only ever allowed inside a 15 minute window.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            HStack(alignment: .center, spacing: 8) {
+                if request.canOpenWindow {
+                    Button("Allow for 15 Minutes") { onDecide(.window) }
+                        .disabled(!canAllow)
+                        .help("Any root command from this session, without asking, for 15 minutes")
+                }
+                Spacer(minLength: 8)
+                if isDeciding {
+                    ProgressView().controlSize(.small)
+                }
+                Button("Allow Once") { onDecide(.once) }
+                    .disabled(!canAllow)
+                Button("Deny") { onDecide(.deny) }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(isDeciding)
+            }
+            .background {
+                // Esc denies too.
+                Button("") { onDecide(.deny) }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(isDeciding)
+                    .opacity(0)
+                    .accessibilityHidden(true)
+            }
+            if request.canOpenWindow {
+                Text("Allow for 15 Minutes: any root command from this session (\(request.sessionShort ?? "")) runs without asking.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if !request.noninteractive {
+                Text("Not from a terminal session, so it can only be allowed once.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+// MARK: Root Requests Module
+
+/// Shown in the pane only while a request is waiting or a 15 minute window is open.
+private struct RootRequestsModule: View {
+    @ObservedObject var viewModel: SboxViewModel
+    @ObservedObject var approvals: ApprovalCenter
+
+    var body: some View {
+        if !approvals.pending.isEmpty || !approvals.windows.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                PaneSectionLabel(title: "Root Access")
+                TimelineView(.periodic(from: Date(), by: 1)) { context in
+                    VStack(spacing: 0) {
+                        ForEach(approvals.pending) { request in
+                            PendingRequestRow(request: request, now: context.date) {
+                                viewModel.showApprovalPanel(requestID: request.id)
+                            }
+                        }
+                        ForEach(approvals.windows) { window in
+                            OpenWindowRow(
+                                window: window,
+                                now: context.date,
+                                isRevoking: approvals.revoking.contains(window.id)
+                            ) {
+                                Task { await approvals.revoke(window) }
+                            }
+                        }
+                        Divider()
+                            .padding(.horizontal, PaneMetrics.moduleInset)
+                        PaneMenuRow(title: "Root Access Settings…") {
+                            viewModel.openSettings(tab: .rootAccess)
+                        }
+                        .padding(4)
+                    }
+                }
+                .padding(.vertical, 4)
+                .moduleBackground()
+            }
+        }
+    }
+}
+
+private struct PendingRequestRow: View {
+    let request: ApprovalRequest
+    let now: Date
+    let action: () -> Void
+
+    @StateObject private var hover = HoverState()
+
+    var body: some View {
+        let left = ApprovalText.remaining(until: request.deadline, now: now)
+        Button(action: action) {
+            HStack(spacing: 8) {
+                ModuleIcon(systemImage: "hand.raised.fill", tint: .red)
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 6) {
+                        Text(ApprovalText.agentName(request.agent) ?? request.instance)
+                            .font(.callout.weight(.semibold))
+                        Text("waiting")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(verbatim: request.commandLine)
+                        .font(.system(.subheadline, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .truncationMode(.tail)
+                }
+                .lineLimit(1)
+                Spacer(minLength: 8)
+                Text(ApprovalText.countdown(left))
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 44)
+            .contentShape(Rectangle())
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(hover.isHovered ? AnyShapeStyle(.quaternary) : AnyShapeStyle(Color.clear))
+                    .padding(.horizontal, 4)
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { hover.isHovered = $0 }
+        .help("Review this request")
+        .accessibilityLabel("\(ApprovalText.title(for: request)). \(ApprovalText.countdown(left)) left")
+        .accessibilityHint("Opens the request so you can allow or deny it")
+    }
+}
+
+private struct OpenWindowRow: View {
+    let window: ApprovalWindow
+    let now: Date
+    let isRevoking: Bool
+    let revoke: () -> Void
+
+    var body: some View {
+        let left = ApprovalText.remaining(until: window.deadline, now: now)
+        HStack(spacing: 8) {
+            ModuleIcon(systemImage: "lock.open.fill", tint: .orange)
+            ModuleText(
+                title: "\(ApprovalText.agentName(window.agent) ?? "Session") · \(window.sessionShort)",
+                subtitle: "Any root command, \(ApprovalText.minutesLeft(left))"
+            )
+            Spacer(minLength: 8)
+            Button("Revoke", action: revoke)
+                .controlSize(.small)
+                .disabled(isRevoking)
+                .help("End this window now. Root commands from the session ask again.")
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 44)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+// MARK: Root Access Settings
+
+private struct RootAccessSettingsView: View {
+    @ObservedObject var viewModel: SboxViewModel
+    @ObservedObject var approvals: ApprovalCenter
+
+    private var statusLine: (String, Bool) {
+        if !approvals.isReachable { return ("sbox is not responding, so requests cannot reach this Mac", true) }
+        let connected = approvals.relays.filter(\.connected).map(\.instance)
+        if connected.isEmpty { return ("No VM is connected for approvals", false) }
+        return ("Connected to \(connected.joined(separator: ", "))", false)
+    }
+
+    var body: some View {
+        TimelineView(.periodic(from: Date(), by: 1)) { context in
+            Form {
+                SettingsPaneHeader(
+                    tab: .rootAccess,
+                    vmName: viewModel.vmName,
+                    status: statusLine.0,
+                    statusIsWarning: statusLine.1
+                )
+
+                Section {
+                    explanation("Each sudo in \(viewModel.vmName) waits for you on this Mac. A panel shows the full command, and Deny is the default.")
+                    explanation("Allow Once runs that command only. Allow for 15 Minutes lets the same terminal session run any root command without asking until the time runs out.")
+                    explanation("Requests you do not answer within 2 minutes are denied. sudo -n is denied unless a window is open.")
+                } header: {
+                    Text("How approval works")
+                }
+
+                if !approvals.pending.isEmpty {
+                    Section("Waiting for you") {
+                        ForEach(approvals.pending) { request in
+                            HStack(spacing: 8) {
+                                Image(systemName: "hand.raised.fill")
+                                    .foregroundStyle(.red)
+                                    .imageScale(.large)
+                                    .frame(width: 24)
+                                    .accessibilityHidden(true)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(ApprovalText.title(for: request))
+                                    Text(verbatim: request.commandLine)
+                                        .font(.system(.subheadline, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                }
+                                Spacer(minLength: 8)
+                                Text(ApprovalText.countdown(ApprovalText.remaining(until: request.deadline, now: context.date)))
+                                    .foregroundStyle(.secondary)
+                                    .monospacedDigit()
+                                Button("Review…") {
+                                    viewModel.showApprovalPanel(requestID: request.id)
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                }
+
+                Section {
+                    if approvals.windows.isEmpty {
+                        Text("No session can run root commands without asking.")
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(approvals.windows) { window in
+                        let left = ApprovalText.remaining(until: window.deadline, now: context.date)
+                        HStack(spacing: 8) {
+                            Image(systemName: "lock.open")
+                                .foregroundStyle(.secondary)
+                                .imageScale(.large)
+                                .frame(width: 24)
+                                .accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(ApprovalText.agentName(window.agent) ?? "Unknown agent") in \(window.instance), session \(window.sessionShort)")
+                                Text("Until \(ApprovalText.ukTime(window.expires)), \(ApprovalText.minutesLeft(left))")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 8)
+                            Button("Revoke") {
+                                Task { await approvals.revoke(window) }
+                            }
+                            .controlSize(.small)
+                            .disabled(approvals.revoking.contains(window.id))
+                        }
+                    }
+                } header: {
+                    Text("Open windows")
+                } footer: {
+                    Text("Revoke ends a window early. The session's next root command asks again.")
+                        .foregroundStyle(.secondary)
+                }
+
+                Section {
+                    if approvals.recent.isEmpty {
+                        Text("No decisions yet.")
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(approvals.recent) { record in
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Image(systemName: record.isAllowed ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                .foregroundStyle(record.isAllowed ? Color.green : Color.secondary)
+                                .frame(width: 24)
+                                .accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(verbatim: record.commandLine)
+                                    .font(.system(.callout, design: .monospaced))
+                                    .textSelection(.enabled)
+                                    .lineLimit(3)
+                                    .truncationMode(.tail)
+                                Text("\(record.outcome) · \(ApprovalText.agentName(record.agent) ?? "Unknown agent") · \(record.instance) · \(ApprovalText.ukTime(record.time, now: context.date))")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .accessibilityElement(children: .combine)
+                    }
+                } header: {
+                    Text("Recent decisions")
+                } footer: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("The last 10 since sbox started. Times are UK time.")
+                        Self.terminalHint
+                    }
+                    .foregroundStyle(.secondary)
+                }
+            }
+            .formStyle(.grouped)
+        }
+    }
+
+    /// "In Terminal, run sbox approvals …" with the commands in monospace.
+    private static var terminalHint: Text {
+        let parts: [(String, Bool)] = [
+            ("In Terminal, run ", false), ("sbox approvals", true), (" to see requests, then ", false),
+            ("sbox approve <id>", true), (" or ", false), ("sbox deny <id>", true), (".", false),
+        ]
+        var text = Text(verbatim: "")
+        for (part, isCode) in parts {
+            let piece = Text(verbatim: part)
+            text = text + (isCode ? piece.font(.system(.subheadline, design: .monospaced)) : piece)
+        }
+        return text
+    }
+
+    private func explanation(_ text: String) -> some View {
+        Text(text)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }

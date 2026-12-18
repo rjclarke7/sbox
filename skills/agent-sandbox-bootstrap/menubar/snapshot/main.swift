@@ -66,6 +66,81 @@ enum Fixture {
         ].prefix(count))
     }
 
+    /// A pending sudo request, decoded from broker JSON like the app's long-poll replies.
+    static func request(
+        id: String,
+        agent: String = "claude",
+        command: String,
+        cwd: String? = nil,
+        expiresIn: Int = 102,
+        truncated: Bool = false,
+        session: String? = "4f2a9c"
+    ) -> ApprovalRequest {
+        var json: [String: Any] = [
+            "id": id, "nonce": String(repeating: "ab", count: 32), "instance": "sbox-dev", "vm_id": "a1b2c3d4",
+            "user": "rob", "uid": 501, "runas_user": "root", "runas_uid": 0, "command": "/usr/bin/apt-get",
+            "argv": command.split(separator: " ").map(String.init), "command_line": command, "truncated": truncated,
+            "cwd": cwd ?? repo, "tty": "/dev/pts/2", "noninteractive": false, "agent": agent, "pid": 48211,
+            "created": 1_797_000_000, "expires": 1_797_000_120, "expires_in": expiresIn,
+        ]
+        if let session {
+            json["session_key"] = "48190:1203344"
+            json["session_short"] = session
+        } else {
+            json["session_key"] = NSNull()
+            json["session_short"] = ""
+        }
+        return decode(json)
+    }
+
+    static func window(agent: String = "codex", session: String = "9d31e0", expiresIn: Int = 754) -> ApprovalWindow {
+        decode([
+            "vm_id": "a1b2c3d4", "session_key": "51022:1209911", "session_short": session, "instance": "sbox-dev",
+            "agent": agent, "expires": Int(Date().timeIntervalSince1970) + expiresIn, "expires_in": expiresIn,
+        ])
+    }
+
+    static func record(_ command: String, decision: String, by: String = "user:menubar", window: Bool = false,
+                       agent: String = "claude", minutesAgo: Int) -> ApprovalRecord {
+        decode([
+            "time": Int(Date().timeIntervalSince1970) - minutesAgo * 60, "instance": "sbox-dev", "vm_id": "a1b2c3d4",
+            "id": String(format: "%08x", command.hashValue & 0xffffffff), "command_line": command, "agent": agent,
+            "decision": decision, "decided_by": by, "window": window ? ["session": "9d31e0"] : NSNull(),
+        ])
+    }
+
+    static func relay() -> ApprovalRelay {
+        decode(["instance": "sbox-dev", "vm_id": "a1b2c3d4", "connected": true, "signer": "SHA256:x"])
+    }
+
+    static func decode<T: Decodable>(_ json: [String: Any]) -> T {
+        let data = try! JSONSerialization.data(withJSONObject: json)
+        return try! JSONDecoder().decode(T.self, from: data)
+    }
+
+    static let longCommand = """
+        bash -c set -euo pipefail; for pkg in build-essential libssl-dev pkg-config protobuf-compiler \
+        libpq-dev postgresql-client redis-tools; do apt-get install -y --no-install-recommends "$pkg"; done; \
+        curl -fsSL https://deb.nodesource.com/setup_22.x | bash -; apt-get install -y nodejs; \
+        npm install -g pnpm@9 typescript@5.6 tsx; echo 'export PNPM_HOME=/usr/local/share/pnpm' >> /etc/profile.d/pnpm.sh; \
+        systemctl daemon-reload; systemctl enable --now postgresql redis-server; \
+        sed -i 's/^#listen_addresses.*/listen_addresses = '"'"'localhost'"'"'/' /etc/postgresql/17/main/postgresql.conf; \
+        update-ca-certificates --fresh; chown -R rob:rob /home/rob.linux/.cache /home/rob.linux/.npm; \
+        ln -sf /usr/local/share/pnpm/pnpm /usr/local/bin/pnpm; install -m 0755 ./scripts/dev-proxy /usr/local/bin/dev-proxy; \
+        printf '%s\n' 'net.ipv4.ip_unprivileged_port_start=0' > /etc/sysctl.d/90-dev.conf; sysctl --system
+        """
+
+    static var recentDecisions: [ApprovalRecord] {
+        [
+            record("apt-get install -y ripgrep", decision: "allow", minutesAgo: 3),
+            record("systemctl restart docker", decision: "allow", window: true, agent: "codex", minutesAgo: 6),
+            record("rm -rf /var/lib/apt/lists/*", decision: "deny", minutesAgo: 14),
+            record("tee /etc/hosts", decision: "timeout", minutesAgo: 31),
+            record("nft list ruleset", decision: "deny", by: "noninteractive", agent: "agy", minutesAgo: 52),
+            record("apt-get update", decision: "allow", by: "user:cli", minutesAgo: 75),
+        ]
+    }
+
     static var settingsStatus: SboxStatus {
         status(
             staleImage: true,
@@ -247,6 +322,55 @@ enum Snapshot {
         }
     }
 
+    /// The approval panel's content on the window background, at its real width.
+    static func panel(_ name: String, _ make: () -> (ApprovalCenter, ApprovalSelection)) {
+        for appearance in appearances {
+            let (center, selection) = make()
+            let root = ApprovalPanelView(center: center, selection: selection)
+                .background(Color(nsColor: .windowBackgroundColor))
+            let host = NSHostingView(rootView: root)
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: ApprovalPanelView.width, height: 400),
+                styleMask: [.borderless], backing: .buffered, defer: false
+            )
+            window.appearance = NSAppearance(named: appearance.name)
+            window.contentView = host
+            settle()
+            window.setContentSize(host.fittingSize)
+            host.layoutSubtreeIfNeeded()
+            settle()
+            write(host, name: "panel-\(name)-\(appearance.suffix)")
+        }
+    }
+
+    /// The status item image, plain and badged, enlarged on a menu bar coloured strip.
+    static func menuBarIcons() {
+        for appearance in appearances {
+            let row = HStack(spacing: 18) {
+                ForEach([0, 1], id: \.self) { waiting in
+                    Image(nsImage: MenuBarIcon.image(enabled: true, waitingRequests: waiting)!)
+                        .renderingMode(.template)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 66, height: 54)
+                        .foregroundStyle(.primary)
+                }
+            }
+            .padding(14)
+            .background(Color(nsColor: .windowBackgroundColor))
+            let host = NSHostingView(rootView: row)
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 90),
+                                  styleMask: [.borderless], backing: .buffered, defer: false)
+            window.appearance = NSAppearance(named: appearance.name)
+            window.contentView = host
+            settle()
+            window.setContentSize(host.fittingSize)
+            host.layoutSubtreeIfNeeded()
+            settle()
+            write(host, name: "menubar-icon-\(appearance.suffix)")
+        }
+    }
+
     /// The real Settings window (sidebar and toolbar included), one image per pane.
     static func settings(_ tab: SettingsTab, _ makeModel: () -> SboxViewModel) {
         for appearance in appearances {
@@ -255,6 +379,10 @@ enum Snapshot {
             let window = controller.makeWindow(viewModel: model)
             window.appearance = NSAppearance(named: appearance.name)
             controller.navigation.selection = tab
+            if tab == .rootAccess {
+                // Tall enough to show every section of this pane in one image.
+                window.setContentSize(NSSize(width: SettingsWindowController.defaultContentSize.width, height: 1180))
+            }
             // Never ordered in: it stays off screen, and ordering in would let the window server
             // constrain its frame to whatever screen this process can see.
             settle()
@@ -380,6 +508,46 @@ struct SnapshotMain {
             return model
         }
 
+        // Sudo approvals.
+        Snapshot.pane("root-requests") {
+            SboxViewModel(
+                snapshotStatus: Fixture.status(mounts: Fixture.mounts(2)),
+                currentFolder: Fixture.repo,
+                claudeDesktopInstalled: true,
+                approvals: ApprovalCenter(
+                    snapshotPending: [Fixture.request(id: "7c1e09ab", command: "apt-get install -y postgresql-17 redis-server")],
+                    windows: [Fixture.window()],
+                    relays: [Fixture.relay()]
+                )
+            )
+        }
+        Snapshot.panel("one") {
+            let request = Fixture.request(id: "7c1e09ab", command: "apt-get install -y postgresql-17 redis-server")
+            let selection = ApprovalSelection()
+            selection.show(request.id, armImmediately: true)
+            return (ApprovalCenter(snapshotPending: [request]), selection)
+        }
+        Snapshot.panel("long") {
+            let request = Fixture.request(id: "0b44d2e1", command: Fixture.longCommand, cwd: Fixture.home + "/code/infra/terraform-modules/environments/staging", truncated: true)
+            let selection = ApprovalSelection()
+            selection.show(request.id, armImmediately: true)
+            return (ApprovalCenter(snapshotPending: [request]), selection)
+        }
+        Snapshot.panel("queue") {
+            let requests = [
+                Fixture.request(id: "11aa22bb", command: "systemctl restart nginx", expiresIn: 41),
+                Fixture.request(id: "33cc44dd", agent: "codex", command: "chown -R rob:rob /srv/app", expiresIn: 88, session: "9d31e0"),
+                Fixture.request(id: "55ee66ff", agent: "unknown", command: "mount -t tmpfs tmpfs /mnt/scratch", expiresIn: 117, session: nil),
+            ]
+            let selection = ApprovalSelection()
+            selection.show(requests[1].id, armImmediately: true)
+            return (ApprovalCenter(
+                snapshotPending: requests,
+                errors: [requests[1].id: "The VM did not acknowledge the decision in time"]
+            ), selection)
+        }
+        Snapshot.menuBarIcons()
+
         // Settings panes, with 3 mounts, 2 strict VMs and 2 port forwards.
         for tab in SettingsTab.allCases {
             Snapshot.settings(tab) {
@@ -387,7 +555,13 @@ struct SnapshotMain {
                     snapshotStatus: Fixture.settingsStatus,
                     currentFolder: Fixture.repo,
                     claudeDesktopInstalled: true,
-                    antigravityDesktopInstalled: true
+                    antigravityDesktopInstalled: true,
+                    approvals: tab == .rootAccess ? ApprovalCenter(
+                        snapshotPending: [Fixture.request(id: "7c1e09ab", command: "apt-get install -y postgresql-17")],
+                        windows: [Fixture.window()],
+                        recent: Fixture.recentDecisions,
+                        relays: [Fixture.relay()]
+                    ) : nil
                 )
                 if tab == .agents {
                     // Show an unapplied change, so Revert and Apply are enabled.
