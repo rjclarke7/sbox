@@ -481,7 +481,10 @@ def check_lima_version() -> str:
 
 
 def lima_instance_status(target: str) -> Optional[str]:
-    r = subprocess.run(["limactl", "list", "--json"], capture_output=True, text=True)
+    try:
+        r = subprocess.run(["limactl", "list", "--json"], capture_output=True, text=True)
+    except FileNotFoundError:
+        return None
     for line in r.stdout.splitlines():
         line = line.strip()
         if not line:
