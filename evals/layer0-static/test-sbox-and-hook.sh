@@ -137,6 +137,19 @@ printf 'HOST_OUT:%s\n' "$*"
 EOF
 chmod 0755 "$HOOK_HOME/mock-host-bin/claude"
 
+# Stub limactl for Part 1 so _gate -> cmd_mount never depends on (or touches) host Lima
+HOOK_MOCK_BIN="$TMP_ROOT/hook-mock-bin"
+mkdir -p "$HOOK_MOCK_BIN"
+cat <<'EOF' > "$HOOK_MOCK_BIN/limactl"
+#!/usr/bin/env bash
+if [[ "${1:-}" == "list" ]]; then
+  exit 0
+fi
+echo "unexpected limactl call in Part 1: $*" >&2
+exit 1
+EOF
+chmod 0755 "$HOOK_MOCK_BIN/limactl"
+
 # Configure RC files with alias hijack attempt BEFORE the hook block
 cat <<'EOF' > "$HOOK_HOME/.bashrc"
 alias claude='echo HIJACKED'
@@ -233,7 +246,7 @@ run_hook_nontty() {
   local shell_bin="$1"
   local cwd="$2"
   local cmd="$3"
-  local path_val="${4:-$HOOK_HOME/mock-host-bin:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin}"
+  local path_val="${4:-$HOOK_MOCK_BIN:$HOOK_HOME/mock-host-bin:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin}"
   local out_file="$TMP_ROOT/hook-out.$$"
   local err_file="$TMP_ROOT/hook-err.$$"
   local rc=0
@@ -383,11 +396,11 @@ run_hook_pty() {
   local out_file="$TMP_ROOT/pty-out.$$"
   local err_file="$TMP_ROOT/pty-err.$$"
   local rc=0
-  python3 - "$shell_bin" "$cwd" "$cmd" "$input_data" "$HOOK_HOME" "$HOOK_STATE" "$HOOK_LIMA" "$SBOX_BIN" "$MOCK_SBOX_LOG" "$MOCK_HOST_LOG" "$out_file" "$err_file" <<'PY' || rc=$?
+  python3 - "$shell_bin" "$cwd" "$cmd" "$input_data" "$HOOK_HOME" "$HOOK_STATE" "$HOOK_LIMA" "$SBOX_BIN" "$MOCK_SBOX_LOG" "$MOCK_HOST_LOG" "$HOOK_MOCK_BIN" "$out_file" "$err_file" <<'PY' || rc=$?
 import fcntl, os, pty, select, subprocess, sys, termios, time
 
 (shell_bin, cwd, cmd, input_data, hook_home, hook_state, hook_lima,
- real_sbox_bin, sbox_log, host_log, out_file, err_file) = sys.argv[1:]
+ real_sbox_bin, sbox_log, host_log, hook_mock_bin, out_file, err_file) = sys.argv[1:]
 
 master, slave = pty.openpty()
 err_r, err_w = os.pipe()
@@ -404,7 +417,7 @@ env = {
     "REAL_SBOX_BIN": real_sbox_bin,
     "MOCK_SBOX_LOG": sbox_log,
     "MOCK_HOST_LOG": host_log,
-    "PATH": f"{hook_home}/mock-host-bin:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
+    "PATH": f"{hook_mock_bin}:{hook_home}/mock-host-bin:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
     "TERM": "xterm-256color",
 }
 
