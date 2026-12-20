@@ -15,8 +15,32 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 SBOX_BIN="$REPO_ROOT/skills/agent-sandbox-bootstrap/scripts/sbox"
 
-TMP_LIMA="$(mktemp -d /tmp/asb-l1-XXXXXX)"
-TMP_ROOT="$(mktemp -d /tmp/asb-l1-ws-XXXXXX)"
+REUSE_DIR=""
+KEEP_VM=0
+ONLY="all"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --reuse-dir) REUSE_DIR="$2"; shift 2 ;;
+    --keep-vm) KEEP_VM=1; shift ;;
+    --only) ONLY="$2"; shift 2 ;;
+    *) echo "Unknown option: $1" >&2; exit 1 ;;
+  esac
+done
+
+want() {
+  [[ "$ONLY" == "all" ]] || [[ ",$ONLY," == *",$1,"* ]]
+}
+
+if [[ -n "$REUSE_DIR" ]]; then
+  mkdir -p "$REUSE_DIR/lima" "$REUSE_DIR/root"
+  TMP_LIMA="$(cd "$REUSE_DIR/lima" && pwd)"
+  TMP_ROOT="$(cd "$REUSE_DIR/root" && pwd)"
+  KEEP_VM=1
+else
+  TMP_LIMA="$(mktemp -d /tmp/asb-l1-XXXXXX)"
+  TMP_ROOT="$(mktemp -d /tmp/asb-l1-ws-XXXXXX)"
+fi
 TMP_HOME="$TMP_ROOT/home"
 TMP_STATE="$TMP_ROOT/state"
 DEFAULT_WS="$TMP_HOME/sbox-workspace"
@@ -41,10 +65,14 @@ cleanup() {
     kill -TERM "$BROKER_PID" 2>/dev/null || true
     wait "$BROKER_PID" 2>/dev/null || true
   fi
+  if [[ "$KEEP_VM" -eq 1 ]]; then
+    echo "Keeping Layer 1 VMs and state (LIMA_HOME=$TMP_LIMA, TMP_ROOT=$TMP_ROOT)"
+    return 0
+  fi
   if command -v limactl >/dev/null 2>&1 && [[ -d "$TMP_LIMA" ]]; then
     local vm_names
     vm_names="$(
-      LIMA_HOME="$TMP_LIMA" limactl list --json 2>/dev/null | python3 -c '
+      LIMA_HOME="$TMP_LIMA" limactl list --format '{"name":{{json .Name}},"status":{{json .Status}}}' 2>/dev/null | python3 -c '
 import json, sys
 for line in sys.stdin:
     line = line.strip()
@@ -87,7 +115,7 @@ run_sbox_in() {
   (
     cd "$cwd"
     HOME="$TMP_HOME" AGENT_SANDBOX_STATE_ROOT="$TMP_STATE" LIMA_HOME="$TMP_LIMA" SBOX_NO_LAUNCHD=1 \
-      "$SBOX_BIN" "$@" </dev/null
+      SBOX_SUDO_TIMEOUT="${SBOX_SUDO_TIMEOUT:-10}" "$SBOX_BIN" "$@" </dev/null
   )
 }
 
@@ -97,18 +125,22 @@ run_sbox() {
 
 echo "=== Layer 1 Live sbox Evals (LIMA_HOME=$TMP_LIMA) ==="
 
-# Initialize clean git repo in SCATTERED_WS
-git -C "$SCATTERED_WS" init -q
-git -C "$SCATTERED_WS" config user.email "eval@sandbox.local"
-git -C "$SCATTERED_WS" config user.name "Sandbox Eval"
-echo "seed-alpha" > "$SCATTERED_WS/README.md"
-git -C "$SCATTERED_WS" add README.md
-git -C "$SCATTERED_WS" commit -q -m "initial seed"
+# Initialize clean git repo in SCATTERED_WS (idempotent under --reuse-dir)
+if [[ ! -d "$SCATTERED_WS/.git" ]]; then
+  git -C "$SCATTERED_WS" init -q
+  git -C "$SCATTERED_WS" config user.email "eval@sandbox.local"
+  git -C "$SCATTERED_WS" config user.name "Sandbox Eval"
+  echo "seed-alpha" > "$SCATTERED_WS/README.md"
+  git -C "$SCATTERED_WS" add README.md
+  git -C "$SCATTERED_WS" commit -q -m "initial seed"
+fi
 DEFAULT_WS_REAL="$(realpath "$DEFAULT_WS")"
 SCATTERED_REAL="$(realpath "$SCATTERED_WS")"
 
-# 1. sbox update -> sealed Stopped sbox-base and sbox-base-clean
-if run_sbox update --no-login; then
+# 1. sbox update -> sealed Stopped sbox-base and sbox-base-clean (skipped if reusing sealed bases)
+if [[ -n "$REUSE_DIR" ]] && [[ -f "$TMP_STATE/sbox-base.seal" ]] && [[ -f "$TMP_STATE/sbox-base-clean.seal" ]] && [[ -d "$TMP_LIMA/sbox-base" ]]; then
+  pass "Reusing sealed sbox-base and sbox-base-clean from $REUSE_DIR"
+elif run_sbox update --no-login; then
   pass "sbox update completed"
 else
   fail "sbox update failed"
@@ -121,7 +153,7 @@ else
 fi
 
 BASE_STATUS="$(
-  LIMA_HOME="$TMP_LIMA" limactl list --json 2>/dev/null | python3 -c '
+  LIMA_HOME="$TMP_LIMA" limactl list --format '{"name":{{json .Name}},"status":{{json .Status}}}' 2>/dev/null | python3 -c '
 import json, sys
 for line in sys.stdin:
     line = line.strip()
@@ -151,6 +183,7 @@ else
   fail "Failed to mount scattered dir into sbox-dev"
 fi
 
+if want core; then
 if run_sbox verify sbox-dev --expected-mount "$DEFAULT_WS_REAL" --expected-mount "$SCATTERED_REAL" >/dev/null; then
   pass "sbox verify sbox-dev passed with both host and mirrored mounts"
 else
@@ -163,6 +196,12 @@ else
   fail "test-security.sh failed for shared sbox-dev"
 fi
 
+if HOME="$TMP_HOME" LIMA_HOME="$TMP_LIMA" "$SCRIPT_DIR/test-capabilities.sh" sbox-dev "$SCATTERED_REAL"; then
+  pass "test-capabilities.sh passed for shared sbox-dev"
+else
+  fail "test-capabilities.sh failed for shared sbox-dev"
+fi
+
 if LIMA_HOME="$TMP_LIMA" limactl shell --tty=false sbox-dev -- bash -euo pipefail -c '
   h_dw="$1"
   h_sc="$2"
@@ -173,7 +212,7 @@ if LIMA_HOME="$TMP_LIMA" limactl shell --tty=false sbox-dev -- bash -euo pipefai
   printf "mirrored-live-edit\n" > "$HOME/scattered/project-alpha/.live-sync-test.txt"
   test -f /etc/agent-sandbox-provisioned
   for tool in claude codex agy; do
-    test -x "/usr/local/bin/$tool"
+    test -x "$HOME/.local/bin/$tool"
   done
   [[ "$(df -T /tmp | awk "NR==2 {print \$2}")" == "ext4" ]]
   [[ "$(stat -c "%a" /tmp)" == "1777" ]]
@@ -191,10 +230,110 @@ if [[ -f "$SCATTERED_REAL/.live-sync-test.txt" ]] && grep -Fxq "mirrored-live-ed
 else
   fail "Live edit in mirrored guest dir did not sync to host"
 fi
+fi # want core
 
+# 2b. Locked default guest root, `sbox root on/off/status`, and rootless Docker
+ROOT_KEY="$TMP_STATE/root/host_ed25519"
+if want root; then
+if [[ "$(stat -f %Lp "$ROOT_KEY" 2>/dev/null || stat -c %a "$ROOT_KEY" 2>/dev/null)" == "600" ]] && \
+   [[ "$(stat -f %Lp "$TMP_STATE/root" 2>/dev/null || stat -c %a "$TMP_STATE/root" 2>/dev/null)" == "700" ]]; then
+  pass "Host root key exists (0600 in a 0700 dir)"
+else
+  fail "Host root key missing or with loose permissions: $ROOT_KEY"
+fi
+
+if LIMA_HOME="$TMP_LIMA" limactl shell --tty=false sbox-dev -- bash -euo pipefail -c '
+  status_out="$(socat -t 10 -u UNIX-CONNECT:/run/sbox-status.sock STDOUT)"
+  grep -qx "sudo_model=root-toggle-v1" <<< "$status_out"
+  grep -qx "root_mode=locked" <<< "$status_out"
+  grep -qx "root_unlocked=no" <<< "$status_out"
+  ! sudo -n true >/dev/null 2>&1
+  # Lima public param.env probe still works when locked
+  test -n "$(sudo -n /usr/bin/cat /mnt/lima-cidata/param.env)"
+'; then
+  pass "sbox-dev starts with guest sudo locked (only param.env allowed)"
+else
+  fail "sbox-dev guest sudo was not locked by default"
+fi
+
+if run_sbox root status --json | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("root_unlocked") is False else 1)'; then
+  pass "sbox root status --json reports locked"
+else
+  fail "sbox root status --json did not report locked"
+fi
+
+if run_sbox root on --minutes 1 >/dev/null && \
+   LIMA_HOME="$TMP_LIMA" limactl shell --tty=false sbox-dev -- sudo -n true && \
+   run_sbox root status --json | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("root_unlocked") is True and d.get("root_expires_in", 0) > 0 else 1)'; then
+  pass "sbox root on --minutes 1 unlocks guest sudo and sets expiry"
+else
+  fail "sbox root on failed to unlock guest sudo"
+fi
+
+if run_sbox root off >/dev/null && \
+   ! LIMA_HOME="$TMP_LIMA" limactl shell --tty=false sbox-dev -- sudo -n true >/dev/null 2>&1 && \
+   run_sbox root status --json | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("root_unlocked") is False else 1)'; then
+  pass "sbox root off immediately re-locks guest sudo"
+else
+  fail "sbox root off failed to lock guest sudo"
+fi
+
+if LIMA_HOME="$TMP_LIMA" limactl shell --tty=false sbox-dev -- bash -euo pipefail -c '
+  ! id -nG | tr " " "\n" | grep -qx docker
+  ! systemctl is-active docker.service >/dev/null 2>&1
+  [[ -S "/run/user/$(id -u)/docker.sock" ]]
+  [[ "${DOCKER_HOST:-}" == "unix:///run/user/$(id -u)/docker.sock" ]]
+  docker run --rm -p 18081:80 -d --name sbox-l1-port alpine:3.20 sh -c "while true; do printf \"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok\" | nc -l -p 80 >/dev/null; done" >/dev/null
+  trap "docker rm -f sbox-l1-port >/dev/null 2>&1 || true" EXIT
+  for _ in $(seq 1 20); do curl -fsS --max-time 2 http://127.0.0.1:18081 >/dev/null && break; sleep 0.25; done
+  curl -fsS --max-time 5 http://127.0.0.1:18081 >/dev/null
+'; then
+  pass "Rootless Docker verified (no docker group, user socket, port publish works)"
+else
+  fail "Rootless Docker check failed"
+fi
+fi # want root
+
+if want lifecycle; then
+
+# 2c. Stop/start re-locks any temporary root unlock and preserves mounts
+run_sbox root on --minutes 5 >/dev/null || true
+if run_sbox stop >/dev/null && run_sbox ensure >/dev/null && \
+   run_sbox verify sbox-dev --expected-mount "$DEFAULT_WS_REAL" --expected-mount "$SCATTERED_REAL" >/dev/null && \
+   ! LIMA_HOME="$TMP_LIMA" limactl shell --tty=false sbox-dev -- sudo -n true >/dev/null 2>&1; then
+  pass "Stop/start of sbox-dev succeeded cleanly and re-locked guest sudo"
+else
+  fail "sbox-dev stop/start failed or left guest sudo unlocked"
+fi
+
+# 2d. Mirror symlink race: a symlink planted where a mirror directory will be created is never followed
+RACE_WS="$TMP_HOME/race/proj"
+mkdir -p "$RACE_WS"
+RACE_REAL="$(realpath "$RACE_WS")"
+LIMA_HOME="$TMP_LIMA" limactl shell --tty=false sbox-dev -- bash -c 'ln -sfn /etc "$HOME/race"'
+run_sbox mount -- "$RACE_REAL" --restart >/dev/null 2>&1 || true
+if LIMA_HOME="$TMP_LIMA" limactl shell --tty=false sbox-dev -- bash -euo pipefail -c '
+  [[ -L "$HOME/race" ]]
+  [[ ! -e /etc/proj ]]
+  ! findmnt -rn -o TARGET | grep -qE "^/etc(/|$)"
+'; then
+  pass "Mirror helper did not follow a planted symlink (no /etc/proj, no mount under /etc)"
+else
+  fail "Mirror helper followed a planted symlink"
+fi
+LIMA_HOME="$TMP_LIMA" limactl shell --tty=false sbox-dev -- bash -c 'rm -f "$HOME/race"' || true
+if run_sbox unmount -- "$RACE_REAL" --restart >/dev/null && \
+   run_sbox verify sbox-dev --expected-mount "$DEFAULT_WS_REAL" --expected-mount "$SCATTERED_REAL" >/dev/null; then
+  pass "Removed the race mount; sbox-dev verifies again"
+else
+  fail "Could not restore sbox-dev after the mirror race test"
+fi
+fi # want lifecycle
+
+if want core; then
 # 3. Guest sshd -T hardening & pre-seeded remote IDE settings
 if LIMA_HOME="$TMP_LIMA" limactl shell --tty=false sbox-dev -- bash -euo pipefail -c '
-  sshd_t="$(sudo /usr/sbin/sshd -T)"
+  sshd_t="$(socat -t 10 -u UNIX-CONNECT:/run/sbox-status.sock STDOUT | sed -n "/^--- sshd$/,/^--- end$/p")"
   for directive in \
     "allowtcpforwarding local" \
     "allowstreamlocalforwarding no" \
@@ -233,7 +372,9 @@ if grep -Fq "sbox-base" <<< "$LIST_OUT" && \
 else
   fail "sbox list output missing expected entries: $LIST_OUT"
 fi
+fi # want core
 
+if want broker; then
 # 5. Live sbox _broker --foreground: auto-wake via ssh Host sbox, forward, sbox off/on
 BROKER_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
 run_sbox config --broker-port "$BROKER_PORT" --no-restart >/dev/null
@@ -266,7 +407,7 @@ run_sbox exec rm -f "$FWD_READY" >/dev/null 2>&1 || true
 
 (
   cd "$SCATTERED_WS" && exec env HOME="$TMP_HOME" AGENT_SANDBOX_STATE_ROOT="$TMP_STATE" LIMA_HOME="$TMP_LIMA" SBOX_NO_LAUNCHD=1 \
-    "$SBOX_BIN" exec python3 - "$FWD_READY" <<'PYEOF'
+    "$SBOX_BIN" exec python3 -c '
 import http.server, socketserver, sys
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -278,7 +419,7 @@ with socketserver.TCPServer(("127.0.0.1", 18080), H) as srv:
         f.write("ready\n")
     srv.timeout = 20
     srv.handle_request()
-PYEOF
+' "$FWD_READY"
 ) >/dev/null 2>&1 &
 GUEST_SRV_PID=$!
 
@@ -351,7 +492,9 @@ fi
 kill -TERM "$BROKER_PID" 2>/dev/null || true
 wait "$BROKER_PID" 2>/dev/null || true
 BROKER_PID=""
+fi # want broker
 
+if want refresh; then
 # 6. sbox refresh -y preserves desktop OAuth token safely (and --clean-auth omits it) + refreshes known_hosts
 SYNTH_TOKEN="SYNTHETIC-JETSKI-OAUTH-TOKEN-$(date +%s)"
 run_sbox exec bash -euo pipefail -c '
@@ -384,7 +527,9 @@ if run_sbox refresh -y --clean-auth >/dev/null && \
 else
   fail "sbox refresh -y --clean-auth did not omit desktop token"
 fi
+fi # want refresh
 
+if want strict; then
 # 7. --strict mode unchanged: sbox-mirror-mounts.service skipped, single RO mount, zero credentials, export-patch works
 if run_sbox --strict exec bash -euo pipefail -c '
   if [[ -e /etc/sbox/host-home ]]; then
@@ -395,6 +540,10 @@ if run_sbox --strict exec bash -euo pipefail -c '
     echo "Unexpected credential in --strict VM" >&2
     exit 1
   fi
+  # Strict mode is "open": sudo works without unlocking, and staging needed no sudo.
+  grep -qx "root_mode=open" <<<"$(socat -t 10 -u UNIX-CONNECT:/run/sbox-status.sock STDOUT)"
+  sudo -n true
+  [[ "$(stat -c %U /workspace-rw)" == "$(id -un)" ]]
   echo "strict-committed" >> README.md
   git add README.md
   git commit -q -m "agent local commit"
@@ -423,8 +572,10 @@ if run_sbox --strict export-patch --out "$PATCH_DIR_OUT" && [[ -s "$PATCH_FILE" 
 else
   fail "sbox --strict export-patch failed or produced invalid patch"
 fi
+fi # want strict
 
 # 8. sbox destroy (--strict and --name sbox-dev -y)
+if [[ "$KEEP_VM" -eq 0 ]] && want destroy; then
 if run_sbox --strict destroy && run_sbox destroy --name sbox-dev -y; then
   pass "sbox --strict destroy and sbox destroy --name sbox-dev -y succeeded"
 else
@@ -437,6 +588,7 @@ if ! grep -Fq "sbox-dev" <<< "$POST_DESTROY_LIST" && ! grep -Fq "$SCATTERED_REAL
 else
   fail "Destroyed VM still present in sbox list: $POST_DESTROY_LIST"
 fi
+fi # destroy
 
 echo ""
 echo "Layer 1 Live sbox Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed."

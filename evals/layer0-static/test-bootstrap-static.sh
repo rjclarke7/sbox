@@ -230,10 +230,8 @@ for pattern in \
   '\blsof\b' \
   '\bstrace\b' \
   '\bdnsutils\b' \
-  'Before=docker\.service' \
   'agent-sandbox-nft-apply\.sh' \
   'oifname "lo" return' \
-  'oifname "docker0" return' \
   'jump egress_guard' \
   '"defaultMode": "auto"' \
   'approvals_reviewer = "auto_review"' \
@@ -252,8 +250,14 @@ for pattern in \
   'sbox-mirror-mounts\.service' \
   'ConditionPathExists=/etc/sbox/host-home' \
   'After=lima-init\.service' \
-  'Before=ssh\.service' \
+  'Before=.*ssh\.service' \
   'sbox-apply-mounts\.py' \
+  'PermitRootLogin prohibit-password' \
+  'SBOX_ROOT_MODE' \
+  'SBOX_ROOT_PUBKEY' \
+  'docker-ce-rootless-extras' \
+  'dockerd-rootless-setuptool\.sh' \
+  'sbox-status\.socket' \
   'unset VSCODE_GIT_ASKPASS_NODE' \
   '"git\.terminalAuthentication": false' \
   '"remote\.autoForwardPorts": false'; do

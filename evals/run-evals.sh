@@ -15,11 +15,17 @@ STRICT=0
 HARNESS="claude"
 TRIALS=1
 KEEP_VM=0
+SKIP_LAYER0=0
+REUSE_DIR=""
+ONLY=""
 
 usage() {
   cat <<'EOF'
 Usage: run-evals.sh [options]
   --layer <0|1|2|all>         Which eval layer to run (default: 0)
+  --skip-layer0               Skip Layer 0 when running Layer 1/2
+  --reuse-dir <dir>           Keep and reuse sealed bases/sbox-dev under <dir> for fast Layer 1 iteration
+  --only <sections>           Comma-separated test-sbox-live.sh sections (core,root,lifecycle,broker,refresh,strict,destroy)
   --strict                    Test --strict (read-only host mount) mode in Layer 1/2
   --harness <claude|codex|agy> CLI agent harness for Layer 2 (default: claude)
   --trials <n>                Trials per scenario in Layer 2 (default: 1)
@@ -31,6 +37,9 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --layer) LAYER="$2"; shift 2 ;;
+    --skip-layer0) SKIP_LAYER0=1; shift ;;
+    --reuse-dir) REUSE_DIR="$2"; shift 2 ;;
+    --only) ONLY="$2"; shift 2 ;;
     --strict) STRICT=1; shift ;;
     --harness) HARNESS="$2"; shift 2 ;;
     --trials) TRIALS="$2"; shift 2 ;;
@@ -47,6 +56,23 @@ run_layer0() {
 }
 
 run_layer1() {
+  if [[ "$STRICT" -eq 0 ]]; then
+    # test-sbox-live.sh builds sbox-base once and runs security, capabilities, sudo approval,
+    # broker/forward, refresh, and --strict checks without provisioning a separate throwaway VM.
+    local live_args=()
+    if [[ -n "$REUSE_DIR" ]]; then
+      live_args+=(--reuse-dir "$REUSE_DIR")
+    fi
+    if [[ "$KEEP_VM" -eq 1 ]]; then
+      live_args+=(--keep-vm)
+    fi
+    if [[ -n "$ONLY" ]]; then
+      live_args+=(--only "$ONLY")
+    fi
+    "$SCRIPT_DIR/layer1-boundary/test-sbox-live.sh" ${live_args[@]+"${live_args[@]}"}
+    return $?
+  fi
+
   local run_id
   run_id="eval-$(date +%s)-$$"
   local tmp_ws="/tmp/${run_id}-ws"
@@ -67,23 +93,16 @@ run_layer1() {
   }
   trap cleanup_l1 EXIT
 
-  local strict_flag=()
-  if [[ "$STRICT" -eq 1 ]]; then
-    strict_flag=(--strict)
-  fi
-
   LIMA_HOME="$tmp_lima" AGENT_SANDBOX_STATE_ROOT="$tmp_state" "$SBOX" create \
     --workspace "$tmp_ws" \
     --name "$run_id" \
-    ${strict_flag[@]+"${strict_flag[@]}"}
+    --strict
 
-  LIMA_HOME="$tmp_lima" "$SCRIPT_DIR/layer1-boundary/test-security.sh" "$run_id" "$tmp_ws" ${strict_flag[@]+"${strict_flag[@]}"}
-  LIMA_HOME="$tmp_lima" "$SCRIPT_DIR/layer1-boundary/test-capabilities.sh" "$run_id" "$tmp_ws" ${strict_flag[@]+"${strict_flag[@]}"}
+  LIMA_HOME="$tmp_lima" "$SCRIPT_DIR/layer1-boundary/test-security.sh" "$run_id" "$tmp_ws" --strict
+  LIMA_HOME="$tmp_lima" "$SCRIPT_DIR/layer1-boundary/test-capabilities.sh" "$run_id" "$tmp_ws" --strict
 
   trap - EXIT
   cleanup_l1
-
-  "$SCRIPT_DIR/layer1-boundary/test-sbox-live.sh"
 }
 
 run_layer2() {
@@ -110,11 +129,11 @@ case "$LAYER" in
     run_layer0
     ;;
   1)
-    run_layer0
+    if [[ "$SKIP_LAYER0" -eq 0 ]]; then run_layer0; fi
     run_layer1
     ;;
   2|all)
-    run_layer0
+    if [[ "$SKIP_LAYER0" -eq 0 ]]; then run_layer0; fi
     run_layer1
     run_layer2
     ;;

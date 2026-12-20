@@ -669,7 +669,7 @@ write_mock_lima_yaml() {
   python3 - "$inst_dir/lima.yaml" "$mount_file" "$pf_mode" <<'PY'
 import os, sys
 yaml_path, mount_file, pf_mode = sys.argv[1:4]
-lines = ["hostLoopback: false"]
+lines = ["# provision uses PARAM_SBOX_HOST_HOME", "hostLoopback: false"]
 if pf_mode == "login":
     lines.extend([
         "portForwards:",
@@ -705,6 +705,22 @@ else:
 with open(yaml_path, "w", encoding="utf-8") as f:
     f.write("\n".join(lines) + "\n")
 PY
+}
+
+# set_mock_param <inst> KEY=VALUE: record a --param in $LIMA_HOME_DIR/<inst>/params
+set_mock_param() {
+  local inst="$1" kv="$2" key
+  key="${kv%%=*}"
+  touch "$LIMA_HOME_DIR/$inst/params"
+  grep -v "^${key}=" "$LIMA_HOME_DIR/$inst/params" > "$LIMA_HOME_DIR/$inst/params.tmp" || true
+  printf '%s\n' "$kv" >> "$LIMA_HOME_DIR/$inst/params.tmp"
+  mv "$LIMA_HOME_DIR/$inst/params.tmp" "$LIMA_HOME_DIR/$inst/params"
+}
+
+get_mock_param() {
+  local inst="$1" key="$2"
+  [[ -f "$LIMA_HOME_DIR/$inst/params" ]] || return 0
+  grep "^${key}=" "$LIMA_HOME_DIR/$inst/params" | head -n1 | cut -d= -f2- || true
 }
 
 write_mock_ssh_config() {
@@ -760,10 +776,12 @@ case "$cmd" in
     printf 'EDIT:%s\n' "$*" >> "${MOCK_LIMA_LOG}"
     inst=""
     set_expr=""
+    edit_params=()
     while [[ $# -gt 0 ]]; do
       case "$1" in
         --tty=*) shift ;;
         --cpus|--memory|--disk) shift 2 ;;
+        --param) edit_params+=("$2"); shift 2 ;;
         --set) set_expr="$2"; shift 2 ;;
         --set=*) set_expr="${1#--set=}"; shift ;;
         -*) shift ;;
@@ -775,6 +793,9 @@ case "$cmd" in
       echo "instance \"$inst\" is running; stop it first" >&2
       exit 1
     fi
+    for kv in "${edit_params[@]+"${edit_params[@]}"}"; do
+      set_mock_param "$inst" "$kv"
+    done
     if [[ "$set_expr" == .mounts* ]]; then
       python3 - "$LIMA_HOME_DIR/$inst/mount_spec" "$set_expr" <<'PY'
 import json, sys
@@ -798,12 +819,14 @@ PY
   clone)
     printf 'CLONE:%s\n' "$*" >> "${MOCK_LIMA_LOG}"
     mount_specs=()
+    clone_params=()
     start_flag=0
     positional=()
     while [[ $# -gt 0 ]]; do
       case "$1" in
         --tty=*) shift ;;
         --cpus|--memory|--disk) shift 2 ;;
+        --param) clone_params+=("$2"); shift 2 ;;
         --mount-only) mount_specs+=("$2"); shift 2 ;;
         --start) start_flag=1; shift ;;
         *) positional+=("$1"); shift ;;
@@ -818,6 +841,10 @@ PY
     done
     write_mock_ssh_config "$dst"
     write_mock_lima_yaml "$LIMA_HOME_DIR/$dst" "locked"
+    rm -f "$LIMA_HOME_DIR/$dst/params"
+    for kv in "${clone_params[@]+"${clone_params[@]}"}"; do
+      set_mock_param "$dst" "$kv"
+    done
     if [[ -f "$LIMA_HOME_DIR/$src/auth_payload" ]]; then
       cp "$LIMA_HOME_DIR/$src/auth_payload" "$LIMA_HOME_DIR/$dst/auth_payload"
     fi
@@ -885,8 +912,35 @@ PY
       echo "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockEvalHostKey1234567890eval mock@sbox-dev"
       exit 0
     fi
-    if [[ "$joined" == "sudo /usr/sbin/sshd -T" ]]; then
-      cat <<'SSHDEOF'
+    if [[ "$joined" == "socat "*"/run/sbox-status.sock"* ]]; then
+      # Guest status socket (fixed, read-only report; replaces guest sudo for sshd -T and nft)
+      if [[ "${MOCK_LIMA_NO_STATUS:-0}" -eq 1 ]]; then
+        echo "socat: connect: No such file or directory" >&2
+        exit 1
+      fi
+      cnt_file="$LIMA_HOME_DIR/${inst:-_default}/nft_cnt"
+      cnt=0
+      [[ -f "$cnt_file" ]] && cnt="$(cat "$cnt_file")"
+      cnt=$((cnt + 1))
+      printf '%s\n' "$cnt" > "$cnt_file"
+      mode="$(get_mock_param "${inst:-_default}" SBOX_ROOT_MODE)"
+      cat <<STATUSEOF
+sbox-status v1
+sudo_model=root-toggle-v1
+root_mode=${mode:-locked}
+root_unlocked=no
+root_expires_in=0
+--- nft
+table inet agent_sandbox {
+  counter blocked_lan_ipv4 { packets ${cnt} bytes 0 }
+  counter blocked_cgnat_ipv4 { packets ${cnt} bytes 0 }
+  counter blocked_link_local_ipv4 { packets ${cnt} bytes 0 }
+  chain output {
+    oifname "lo" return
+    jump egress_guard
+  }
+}
+--- sshd
 allowtcpforwarding local
 allowstreamlocalforwarding no
 allowagentforwarding no
@@ -896,10 +950,14 @@ gatewayports no
 permituserenvironment no
 maxsessions 20
 subsystem sftp /usr/lib/openssh/sftp-server
-SSHDEOF
+--- end
+STATUSEOF
       exit 0
     fi
-    if [[ "$joined" == *"/etc/sbox/host-home"* ]]; then
+    if [[ "$joined" == "cat /etc/sbox/host-home" ]]; then
+      hh="$(get_mock_param "${inst:-_default}" SBOX_HOST_HOME)"
+      [[ -n "$hh" ]] || exit 1
+      printf '%s\n' "$hh"
       exit 0
     fi
     if [[ "$joined" == findmnt* ]]; then
@@ -937,29 +995,15 @@ SSHDEOF
     if [[ "$joined" == "command -v "* ]]; then
       exit 0
     fi
-    if [[ "$joined" == "sudo nft "* ]]; then
-      cnt_file="$LIMA_HOME_DIR/${inst:-_default}/nft_cnt"
-      cnt=0
-      [[ -f "$cnt_file" ]] && cnt="$(cat "$cnt_file")"
-      cnt=$((cnt + 1))
-      printf '%s\n' "$cnt" > "$cnt_file"
-      cat <<NFTEOF
-table inet agent_sandbox {
-  chain output {
-    oifname "eth0" counter packets 1 bytes 64
-    counter blocked_lan_ipv4 { packets ${cnt} bytes 0 }
-    counter blocked_cgnat_ipv4 { packets ${cnt} bytes 0 }
-    counter blocked_link_local_ipv4 { packets ${cnt} bytes 0 }
-  }
-}
-NFTEOF
-      exit 0
-    fi
     if [[ "$joined" == "ip -o -4 route show default"* ]]; then
       echo "default via 192.168.5.2 dev eth0"
       exit 0
     fi
-    if [[ "$joined" == "docker info"* ]] || [[ "$joined" == "test -f /etc/agent-sandbox-provisioned"* ]]; then
+    if [[ "$joined" == "docker info"* ]]; then
+      printf ' Security Options:\n  seccomp\n  rootless\n'
+      exit 0
+    fi
+    if [[ "$joined" == "test -f /etc/agent-sandbox-provisioned"* ]]; then
       exit 0
     fi
     if [[ "$joined" == *"exec tar -cf -"* ]]; then
@@ -1001,7 +1045,7 @@ NFTEOF
       printf '%s\n' "${MOCK_LIMA_SIGNED_IN_JSON:-[]}"
       exit 0
     fi
-    if [[ "$joined" == *"/usr/local/bin/"*"--version"* ]]; then
+    if [[ "$joined" == *".local/bin/"*"--version"* ]]; then
       echo '{"claude":"1.0.0"}'
       exit 0
     fi
@@ -1062,6 +1106,7 @@ run_sbox() {
       MOCK_LIMA_FAIL_AUTH_IMPORT="${MOCK_LIMA_FAIL_AUTH_IMPORT:-0}" \
       MOCK_LIMA_SIGNED_IN_JSON="${MOCK_LIMA_SIGNED_IN_JSON:-[]}" \
       MOCK_LIMA_ROSETTA_MOUNT="${MOCK_LIMA_ROSETTA_MOUNT:-0}" \
+      MOCK_LIMA_NO_STATUS="${MOCK_LIMA_NO_STATUS:-0}" \
       SBOX_ROSETTA="${SBOX_ROSETTA:-1}" \
       PATH="$MOCK_BIN:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" \
       "$SBOX_BIN" "$@" < /dev/null > "$out_file" 2> "$err_file"
@@ -1094,11 +1139,11 @@ else
   fail "sbox should refuse clone when sbox-base.seal is missing"
 fi
 
-echo '{"agents":["claude"],"lima_yaml_sha256":"stale"}' > "$SBOX_STATE/sbox-base.seal"
+echo '{"agents":["claude"],"lima_yaml_sha256":"stale","sudo_model":"root-toggle-v1"}' > "$SBOX_STATE/sbox-base.seal"
 chmod 0600 "$SBOX_STATE/sbox-base.seal"
 mkdir -p "$SBOX_LIMA/sbox-base-clean"
 echo "Stopped" > "$SBOX_LIMA/sbox-base-clean/status"
-echo '{"agents":["claude"]}' > "$SBOX_STATE/sbox-base-clean.seal"
+echo '{"agents":["claude"],"sudo_model":"root-toggle-v1"}' > "$SBOX_STATE/sbox-base-clean.seal"
 chmod 0600 "$SBOX_STATE/sbox-base-clean.seal"
 echo "Running" > "$SBOX_LIMA/sbox-base/status"
 run_sbox "$NORMAL_REPO" ensure
@@ -1155,6 +1200,72 @@ fi
 SHELL_STRICT_LINE="$(grep '^SHELL:' "$MOCK_LIMA_LOG" | tail -n1 || true)"
 assert_not_contains "$SHELL_STRICT_LINE" "--strict" "sbox --strict claude --help does not leak --strict to claude"
 assert_contains "$SHELL_STRICT_LINE" "claude --help" "sbox --strict claude --help forwards --help verbatim"
+
+# 2b. Host-held root key model (root-toggle-v1): clone params, root key, seal model, old-VM warnings
+assert_contains "$CLONE_LINE" "--param SBOX_ROOT_MODE=locked" "sbox-dev clone passes SBOX_ROOT_MODE=locked"
+assert_contains "$CLONE_LINE" "--param SBOX_ROOT_PUBKEY=ssh-ed25519 " "sbox-dev clone passes the Mac root public key"
+assert_contains "$CLONE_LINE" "--param SBOX_HOST_HOME=" "sbox-dev clone passes SBOX_HOST_HOME (guest mirrors without host-driven sudo)"
+assert_contains "$CLONE_STRICT_LINE" "--param SBOX_ROOT_MODE=open" "--strict clone passes SBOX_ROOT_MODE=open"
+assert_not_contains "$CLONE_STRICT_LINE" "SBOX_ROOT_PUBKEY" "--strict clone carries no root key"
+assert_not_contains "$CLONE_STRICT_LINE" "SBOX_HOST_HOME" "--strict clone carries no host HOME"
+ROOT_KEY="$SBOX_STATE/root/host_ed25519"
+if [[ -f "$ROOT_KEY" ]] && [[ -f "$ROOT_KEY.pub" ]] && \
+   [[ "$(python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$ROOT_KEY")" == "0o600" ]] && \
+   [[ "$(python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$SBOX_STATE/root")" == "0o700" ]]; then
+  pass "Host root key created at \${STATE_ROOT}/root/host_ed25519 (0600, dir 0700)"
+else
+  fail "Host root key missing or with loose permissions under $SBOX_STATE/root"
+fi
+if grep -Fq "$(cut -d' ' -f2 "$ROOT_KEY.pub")" <<< "$CLONE_LINE"; then
+  pass "sbox-dev clone passes the public key that matches the host root key"
+else
+  fail "sbox-dev clone public key does not match $ROOT_KEY.pub"
+fi
+if grep -Fq "SHELL:" "$MOCK_LIMA_LOG" && ! grep -E "^SHELL:.*(^| |')sudo( |')" "$MOCK_LIMA_LOG" >/dev/null; then
+  pass "No guest sudo issued by sbox during clone, verify and launch"
+else
+  fail "sbox issued a guest sudo command: $(grep -E "^SHELL:.*sudo" "$MOCK_LIMA_LOG" | head -n1)"
+fi
+DEV_META="$SBOX_STATE/instances/sbox-dev.meta"
+if python3 -c 'import json, sys; sys.exit(0 if json.load(open(sys.argv[1])).get("sudo_model") == "root-toggle-v1" else 1)' "$DEV_META"; then
+  pass "sbox-dev meta records sudo_model root-toggle-v1 from the seal"
+else
+  fail "sbox-dev meta lacks sudo_model root-toggle-v1"
+fi
+run_sbox "$NORMAL_REPO" status --json
+if python3 -c 'import json, sys; d = json.loads(sys.argv[1]); sys.exit(0 if d.get("sudo_model_ok") is True and d.get("root_unlocked") is False else 1)' "$SBOX_LAST_OUT"; then
+  pass "sbox status --json reports sudo_model_ok and root_unlocked=false for a current sbox-dev"
+else
+  fail "sbox status --json sudo_model_ok/root_unlocked unexpected (out: $SBOX_LAST_OUT)"
+fi
+cp "$DEV_META" "$TMP_ROOT/dev-meta.bak"
+python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); d.pop("sudo_model", None); json.dump(d, open(sys.argv[1], "w"))' "$DEV_META"
+run_sbox "$NORMAL_REPO" claude --strict --help
+assert_contains "$SBOX_LAST_ERR" "older guest root model" "Launching an old sbox-dev prints the loud root-model warning"
+run_sbox "$NORMAL_REPO" status
+assert_contains "$SBOX_LAST_OUT" "FAIL: sbox-dev uses an older guest root model" "sbox status FAILs for an old sbox-dev"
+cp "$TMP_ROOT/dev-meta.bak" "$DEV_META"
+run_sbox "$NORMAL_REPO" claude --strict --help
+assert_not_contains "$SBOX_LAST_ERR" "older guest root model" "No root-model warning for a current sbox-dev"
+MOCK_LIMA_NO_STATUS=1 run_sbox "$NORMAL_REPO" verify sbox-dev
+if [[ "$SBOX_LAST_RC" -ne 0 ]] && grep -Fq "Guest status socket unavailable" <<< "$SBOX_LAST_ERR"; then
+  pass "sbox verify fails clearly when the guest has no status socket"
+else
+  fail "sbox verify should fail without a guest status socket (rc=$SBOX_LAST_RC err=$SBOX_LAST_ERR)"
+fi
+run_sbox "$NORMAL_REPO" verify sbox-dev
+assert_eq "0" "$SBOX_LAST_RC" "sbox verify sbox-dev passes via the status socket (err: $SBOX_LAST_ERR)"
+assert_contains "$SBOX_LAST_OUT" "Guest root model verified (root-toggle-v1, mode locked)" "sbox verify checks root-toggle-v1 locked mode"
+cp "$SBOX_STATE/sbox-base-clean.seal" "$TMP_ROOT/clean-seal.bak"
+echo '{"agents":["claude"]}' > "$SBOX_STATE/sbox-base-clean.seal"
+chmod 0600 "$SBOX_STATE/sbox-base-clean.seal"
+run_sbox "$LONG_REPO" --strict ensure
+if [[ "$SBOX_LAST_RC" -ne 0 ]] && grep -Fq "older guest root model" <<< "$SBOX_LAST_ERR"; then
+  pass "Cloning from a base sealed without a sudo model is refused"
+else
+  fail "Base without sudo_model should be refused (rc=$SBOX_LAST_RC err=$SBOX_LAST_ERR)"
+fi
+cp "$TMP_ROOT/clean-seal.bak" "$SBOX_STATE/sbox-base-clean.seal"
 
 # 3. Bounded --strict VM name <= 31 chars for very long repo name
 : > "$MOCK_LIMA_LOG"
@@ -1829,6 +1940,10 @@ run_sbox "$NORMAL_REPO" update --no-login
 assert_eq "0" "$SBOX_LAST_RC" "sbox update --no-login succeeds with empty auth"
 assert_not_contains "$(grep '^CLONE:' "$MOCK_LIMA_LOG" || true)" "sbox-base-next" "sbox update skips sbox-base-next clone when no auth to carry"
 assert_eq "Stopped" "$(cat "$SBOX_LIMA/sbox-base/status")" "sbox-base is Stopped after update with empty auth"
+UPD_GUEST_ORDER="$(grep -nE '^(CREATE:.*sbox-base-new|EDIT:.*--mount-none sbox-base-new|CLONE:.*sbox-base-new sbox-base-clean-stage)' "$MOCK_LIMA_LOG" | cut -d: -f2 | tr '\n' ' ')"
+assert_eq "CREATE EDIT CLONE " "$UPD_GUEST_ORDER" "sbox update drops the guest build mount from sbox-base-new before cloning the bases"
+assert_contains "$(grep '^CREATE:.*sbox-base-new' "$MOCK_LIMA_LOG" || true)" '"mountPoint": "/mnt/sbox-guest-src", "writable": false' "sbox update mounts assets/guest read-only on sbox-base-new only"
+assert_not_contains "$(grep -E '^(CLONE|CREATE):' "$MOCK_LIMA_LOG" | grep -v 'sbox-base-new' || true)" "sbox-guest-src" "no clone or other create carries the guest build mount"
 
 # sbox update WITH existing auth carries payload to sbox-base while keeping sbox-base-clean zero-credential
 printf 'MOCK-AUTH-TAR-BYTES' > "$SBOX_LIMA/sbox-base/auth_payload"
@@ -1919,7 +2034,7 @@ import json, sys
 for p, inst in [(sys.argv[1], "sbox-base"), (sys.argv[2], "sbox-base-clean")]:
     with open(p, "w", encoding="utf-8") as f:
         json.dump({
-            "version": 2, "instance": inst, "agents": ["claude"],
+            "version": 3, "sudo_model": "root-toggle-v1", "instance": inst, "agents": ["claude"],
             "image_id": "img-v1", "auth_id": "auth-v1" if inst == "sbox-base" else "",
             "sealed_at": "2026-12-12T00:00:01Z",
         }, f)
@@ -1975,7 +2090,7 @@ import json, sys
 for p, inst in [(sys.argv[1], "sbox-base"), (sys.argv[2], "sbox-base-clean")]:
     with open(p, "w", encoding="utf-8") as f:
         json.dump({
-            "version": 2, "instance": inst, "agents": ["claude", "codex"],
+            "version": 3, "sudo_model": "root-toggle-v1", "instance": inst, "agents": ["claude", "codex"],
             "image_id": "img-v2", "auth_id": "auth-v2" if inst == "sbox-base" else "",
             "sealed_at": "2026-12-12T00:05:00Z",
         }, f)
@@ -2092,11 +2207,13 @@ if [[ ! -e "$INST_NOHOOK_HOME/.agents/skills/agent-sandbox-bootstrap" ]] && \
    [[ ! -e "$INST_NOHOOK_HOME/.claude/skills/agent-sandbox-bootstrap" ]] && \
    [[ ! -e "$INST_NOHOOK_HOME/.gemini/config/skills/agent-sandbox-bootstrap" ]] && \
    [[ -f "$INST_NOHOOK_STATE/runtime/assets/lima-dev.yaml" ]] && \
+   cmp -s "$SKILL_DIR/assets/guest/sbox-status.sh" "$INST_NOHOOK_STATE/runtime/assets/guest/sbox-status.sh" && \
+   cmp -s "$SKILL_DIR/assets/guest/sbox-apply-mounts.py" "$INST_NOHOOK_STATE/runtime/assets/guest/sbox-apply-mounts.py" && \
    [[ -f "$INST_NOHOOK_STATE/runtime/menubar/SboxMenu.swift" ]] && \
    [[ -f "$INST_NOHOOK_STATE/config.json" ]] && \
    [[ -x "$INST_NOHOOK_HOME/.local/bin/sbox" ]] && \
    [[ "$(file_mode "$INST_NOHOOK_HOME/.local/bin/sbox")" == "755" ]]; then
-  pass "sbox install --no-shell-hook installs sbox (0755), runtime assets (incl. menubar), & config.json"
+  pass "sbox install --no-shell-hook installs sbox (0755), runtime assets (incl. assets/guest, menubar), & config.json"
 else
   fail "sbox install --no-shell-hook missing runtime assets/menubar/config or unexpectedly touched skill dirs"
 fi
@@ -2290,14 +2407,24 @@ fi
 PORTABLE_LIMA="$TMP_ROOT/portable-lima"
 PORTABLE_STATE="$TMP_ROOT/portable-state"
 PORTABLE_WS="$TMP_ROOT/portable-ws"
-mkdir -p "$PORTABLE_LIMA" "$PORTABLE_WS"
-if env -i HOME="$INST_HOME" AGENT_SANDBOX_STATE_ROOT="$PORTABLE_STATE" LIMA_HOME="$PORTABLE_LIMA" \
+PORTABLE_TMP="$TMP_ROOT/portable-tmp"
+mkdir -p "$PORTABLE_LIMA" "$PORTABLE_WS" "$PORTABLE_TMP"
+PORTABLE_LOG_START="$(wc -l < "$MOCK_LIMA_LOG" 2>/dev/null || echo 0)"
+if env -i HOME="$INST_HOME" AGENT_SANDBOX_STATE_ROOT="$PORTABLE_STATE" LIMA_HOME="$PORTABLE_LIMA" TMPDIR="$PORTABLE_TMP" \
      MOCK_LIMA_LOG="$MOCK_LIMA_LOG" PATH="$MOCK_BIN:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" \
      "$PORTABLE_OUT" --workspace "$PORTABLE_WS" --strict >/dev/null 2>&1 && \
    [[ -n "$(find "$PORTABLE_STATE/instances" -name 'sbox-portable-ws-*-s.meta' 2>/dev/null)" ]]; then
   pass "Exported portable script executes full --strict lifecycle with injected shared helpers"
 else
   fail "Exported portable script failed runtime execution with mocked limactl"
+fi
+PORTABLE_LOG="$(tail -n +"$((PORTABLE_LOG_START + 1))" "$MOCK_LIMA_LOG" 2>/dev/null || true)"
+if grep -q '^CREATE:.*/mnt/sbox-guest-src.*SBOX_GUEST_SHA256=.*sbox-status.sh=[0-9a-f]\{64\}' <<<"$PORTABLE_LOG" && \
+   grep -q "^EDIT:.*--mount-only [^ ]*/portable-ws sbox-portable-ws-" <<<"$PORTABLE_LOG" && \
+   [[ -z "$(find "$PORTABLE_TMP" -maxdepth 1 -name 'sbox-guest-*' 2>/dev/null)" ]]; then
+  pass "Exported portable script mounts assets/guest read-only for first boot, then drops the mount and the staged copy"
+else
+  fail "Exported portable script did not deliver assets/guest through the build mount: $PORTABLE_LOG"
 fi
 
 PORTABLE_FAIL_ERR="$TMP_ROOT/portable-fail.err"
@@ -2376,6 +2503,7 @@ mkdir -p "$HB_CELLAR/libexec" "$HB_CELLAR/bin" "$HB_CELLAR/share/sbox/assets" "$
 cp "$SBOX_BIN" "$HB_CELLAR/libexec/sbox"
 chmod 0755 "$HB_CELLAR/libexec/sbox"
 cp "$SKILL_DIR/assets/lima-dev.yaml" "$HB_CELLAR/share/sbox/assets/lima-dev.yaml"
+cp -R "$SKILL_DIR/assets/guest" "$HB_CELLAR/share/sbox/assets/guest"
 cp "$SKILL_DIR/menubar/SboxMenu.swift" "$HB_CELLAR/share/sbox/menubar/SboxMenu.swift"
 cp "$SKILL_DIR/menubar/Info.plist" "$HB_CELLAR/share/sbox/menubar/Info.plist"
 cp "$SKILL_DIR/references/escalation-contract.md" "$HB_CELLAR/share/sbox/references/escalation-contract.md"
