@@ -11,13 +11,53 @@ on:
         required: true
         type: string
 
-permissions:
-  contents: write
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
+  verify:
+    name: Verify tag is on main and passes Layer 0
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Resolve tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: echo "tag=${INPUT_TAG:-$REF_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout tagged ref (full history)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Require tag commit to be on main
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "refs/tags/${TAG}^{commit}" origin/main; then
+            echo "::error::Tag ${TAG} is not on main; refusing to release."
+            exit 1
+          fi
+
+      - name: Run Layer 0 verification suite
+        run: ./evals/run-evals.sh --layer 0
+
   release:
     name: Release & Update Homebrew Tap
+    needs: verify
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
       - name: Resolve tag
         id: meta
@@ -96,9 +136,9 @@ jobs:
           SHA256: ${{ steps.formula.outputs.sha256 }}
         run: |
           if [[ -z "${HOMEBREW_TAP_TOKEN}" ]]; then
-            echo "HOMEBREW_TAP_TOKEN secret is not set; skipping automatic tap push." >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::HOMEBREW_TAP_TOKEN secret is not set; the tap was NOT updated."
             echo "Target tap: \`${TAP_REPO}\`, tag: \`${TAG}\`, sha256: \`${SHA256}\`" >> "$GITHUB_STEP_SUMMARY"
-            exit 0
+            exit 1
           fi
 
           git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${TAP_REPO}.git" /tmp/homebrew-tap

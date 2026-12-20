@@ -37,6 +37,14 @@ class Sbox < Formula
       sbox setup installs one lightweight Menu Bar helper (~15 MB RAM, ~0% idle CPU)
       to toggle global sandboxing, auto-wake the VM when Antigravity connects over SSH,
       and sleep the VM when idle. Pass --no-menubar to run CLI-only.
+
+      To remove sbox completely, run this BEFORE `brew uninstall sbox`
+      (Homebrew cannot remove the VMs, SSH host, shell hooks or menu bar app):
+        sbox uninstall
+
+      Already ran `brew uninstall` first? Finish with:
+        ~/.local/state/agent-sandbox/runtime/scripts/sbox uninstall
+      or use "Finish Uninstalling sbox…" in the menu bar.
     EOS
   end
 
