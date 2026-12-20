@@ -3158,7 +3158,8 @@ def _confirm_restart_if_needed(
             return 25
         sys.stderr.write(
             f"{active} active session(s) connected to sbox-dev. "
-            "Restarting (~8s) will briefly disconnect them. Restart now? [y/N]: "
+            "Restarting takes about 10 seconds and ends terminal sessions in the VM "
+            "(resume a Claude conversation with 'claude --continue'). Restart now? [y/N]: "
         )
         sys.stderr.flush()
         try:
