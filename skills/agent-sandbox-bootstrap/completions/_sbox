@@ -191,8 +191,10 @@ _sbox() {
         '--default-workspace[Default sandbox workspace directory]:directory:_files -/' \
         '--shell-hook[Enable interactive terminal prompt]' \
         '--no-shell-hook[Skip interactive terminal prompt]' \
-        '--no-login[Skip sign-in step]' \
+        '--no-login[No-op (kept for compatibility; setup no longer runs inline login)]' \
         '--no-menubar[Skip SboxMenu.app setup]' \
+        '--restart[Restart sbox-dev without prompting if default workspace changes]' \
+        '--no-restart[Abort without restarting sbox-dev if default workspace changes]' \
         '(-h --help)'{-h,--help}'[Show help]'
       ;;
     update)

@@ -128,7 +128,7 @@ _sbox_completions() {
       elif [[ "$prev" == "--default-workspace" ]]; then
         _sbox_reply_dirs "$cur"
       else
-        _sbox_reply_words "$cur" "--agents --default-workspace --shell-hook --no-shell-hook --no-login --no-menubar --help -h"
+        _sbox_reply_words "$cur" "--agents --default-workspace --shell-hook --no-shell-hook --no-login --no-menubar --restart --no-restart --help -h"
       fi
       ;;
     update)
