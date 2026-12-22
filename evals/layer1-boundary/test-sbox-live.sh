@@ -115,7 +115,7 @@ run_sbox_in() {
   (
     cd "$cwd"
     HOME="$TMP_HOME" AGENT_SANDBOX_STATE_ROOT="$TMP_STATE" LIMA_HOME="$TMP_LIMA" SBOX_NO_LAUNCHD=1 \
-      SBOX_SUDO_TIMEOUT="${SBOX_SUDO_TIMEOUT:-10}" "$SBOX_BIN" "$@" </dev/null
+      "$SBOX_BIN" "$@" </dev/null
   )
 }
 

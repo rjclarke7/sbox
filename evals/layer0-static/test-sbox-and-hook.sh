@@ -946,6 +946,7 @@ allowstreamlocalforwarding no
 allowagentforwarding no
 x11forwarding no
 permittunnel no
+permitrootlogin without-password
 gatewayports no
 permituserenvironment no
 maxsessions 20

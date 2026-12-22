@@ -4,21 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import collections
 from contextlib import contextmanager
 import datetime
 import errno
 import fcntl
 import glob
 import hashlib
-import hmac
 import inspect
 import json
 import os
 from pathlib import Path
 import plistlib
 import re
-import shlex
 import shutil
 import signal
 import socket
@@ -578,10 +575,10 @@ def _sensitive_reason(path_real: str, home_real: str) -> Optional[str]:
             return f"Refusing to mount sensitive hidden dotfile/dotdir under HOME: {path_real}"
         if top_low in ("go", "bin", "workspaces"):
             return f"Refusing to mount sensitive HOME directory '{top_low}': {path_real}"
-    # ${STATE_ROOT} holds the sudo approval key: never mount it, anything inside it, or any parent of it.
+    # ${STATE_ROOT} holds the host-only root key: never mount it, anything inside it, or any parent of it.
     sr_low = os.path.realpath(get_state_root()).lower()
     if sr_low not in ("", "/") and (_matches_prefix(ws_low, sr_low) or sr_low.startswith(ws_low.rstrip("/") + "/")):
-        return f"Refusing to mount sbox state (holds the sudo approval key) or a folder containing it: {path_real}"
+        return f"Refusing to mount sbox state (holds the host-only root key) or a folder containing it: {path_real}"
     return None
 
 
@@ -1042,7 +1039,6 @@ def broker_rpc(
     params: Optional[Dict[str, object]] = None,
     *,
     timeout: float = 5.0,
-    max_bytes: int = 65536,
 ) -> Optional[Dict[str, object]]:
     """Send a JSON-line RPC to ${STATE_ROOT}/broker.sock. Returns None if broker is unavailable."""
     sock_path = os.path.join(get_state_root(), "broker.sock")
@@ -1062,7 +1058,7 @@ def broker_rpc(
         sock.sendall(req.encode("utf-8"))
         chunks: List[bytes] = []
         total = 0
-        while total < max_bytes:
+        while total < 65536:
             data = sock.recv(65536)
             if not data:
                 break
@@ -1600,7 +1596,7 @@ def _ensure_dev_guest_mirrors(instance: str, home_real: str) -> None:
     if have != home_real.rstrip("/"):
         raise StepFailedError(
             f"'{instance}' does not mirror host folders for {home_real} (guest has {have or 'none'}). "
-            "This VM predates guest sudo approval or was created for another HOME; run 'sbox update', then 'sbox refresh'."
+            "This VM predates host-key root toggling or was created for another HOME; run 'sbox update', then 'sbox refresh'."
         )
 
 
@@ -2163,7 +2159,7 @@ def read_guest_status(instance: str) -> Dict[str, object]:
     lines = r.stdout.splitlines()
     if r.returncode != 0 or not lines or lines[0].strip() != "sbox-status v1":
         raise StepFailedError(
-            f"Guest status socket unavailable in '{instance}': this VM predates guest sudo approval "
+            f"Guest status socket unavailable in '{instance}': this VM predates host-key root toggling "
             "(or provisioning failed). Run 'sbox update', then 'sbox refresh'.",
             (r.stderr or r.stdout or "").strip(),
         )
@@ -2351,6 +2347,7 @@ def verify_instance(
             "allowagentforwarding": "no",
             "x11forwarding": "no",
             "permittunnel": "no",
+            "permitrootlogin": "without-password",
         }
         for wk, wv in want_sshd.items():
             if sshd_vals.get(wk) != wv:  # type: ignore[union-attr]
@@ -2776,7 +2773,7 @@ def ensure_project_vm(mode: str, project_root: str) -> str:
                 expected_mount_paths=[project_root],
                 strict=(mode == "strict"),
                 quiet=True,
-                expect_sudo_mode=("open" if mode == "strict" else "approve"),
+                expect_sudo_mode=("open" if mode == "strict" else "locked"),
             ),
         )
         if mode == "strict":
@@ -3737,7 +3734,7 @@ def cmd_status(args: List[str]) -> None:
                 dev_sudo_model = str(mdata.get("sudo_model") or "")
         except Exception:
             stale_image = False
-    # An existing sbox-dev without guest sudo approval gives agents unrestricted guest root.
+    # An existing sbox-dev without root-toggle-v1 gives agents unrestricted guest root.
     sudo_model_ok = vm_status == "NotCreated" or dev_sudo_model == SUDO_MODEL
 
     bstat = kickstart_broker_if_stale(broker_rpc("status"))
@@ -4464,7 +4461,6 @@ class _SboxBroker:
         self._auth_sync_task: Optional[asyncio.Task[None]] = None
         self._idle_task: Optional[asyncio.Task[None]] = None
         self._prev_vm_status = ""
-        self._last_idle_check = time.monotonic()
 
     def _test_upstream_port(self) -> Optional[int]:
         raw = os.environ.get("SBOX_BROKER_TEST_UPSTREAM_PORT", "").strip()
@@ -4982,8 +4978,7 @@ class _SboxBroker:
                 sys.stderr.write(f"broker: idle check error: {exc}\n")
 
     async def _idle_check(self) -> None:
-        # Activity is broker SSH connections, CLI session locks and port forwards only. The approval
-        # relays are none of these, so they never keep sbox-dev awake.
+        # Activity is broker SSH connections, CLI session locks and port forwards only.
         self._prune_forwards()
         # A Stopped to Running transition seen here means something started the VM outside
         # the broker; restart the idle timer so a long-stopped VM is not reaped immediately.

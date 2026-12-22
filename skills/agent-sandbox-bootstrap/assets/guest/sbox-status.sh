@@ -16,10 +16,10 @@ expires_in=0
 if [[ "$mode" == "open" ]]; then
   unlocked=yes
 elif [[ -f /etc/sudoers.d/99-sbox-temp ]]; then
+  unlocked=yes
   now="$(date +%s)"
   until_ts="$(head -c 32 /etc/sbox/root-unlock-until | tr -cd '0-9')"
   if [[ -n "$until_ts" ]] && (( until_ts > now )); then
-    unlocked=yes
     expires_in=$((until_ts - now))
   fi
 fi
