@@ -36,6 +36,15 @@ MIN_LIMA_VERSION = "2.3.0"
 ALLOWED_AGENTS = ("claude", "codex", "agy")
 BASE_NAMES = ("sbox-base", "sbox-base-clean", "sbox-base-new", "sbox-base-next", "sbox-base-stage", "sbox-base-clean-stage")
 DEV_INSTANCE = "sbox-dev"
+# Guest root model sealed into bases and copied to instance meta. "root-toggle-v1": the guest
+# user has no sudo by default (only Lima's exact param.env probe); `sbox root on/off` connects
+# using the Mac's host-only root key to toggle a time-limited sudoers drop-in.
+SUDO_MODEL = "root-toggle-v1"
+SEAL_VERSION = 3
+ROOT_PUBKEY_RE = re.compile(r"\Assh-ed25519 [A-Za-z0-9+/=]+\Z")
+ROOT_UNLOCK_DEFAULT_MINUTES = 15
+ROOT_UNLOCK_MAX_MINUTES = 60
+GUEST_STATUS_CMD = ("socat", "-t", "10", "-u", "UNIX-CONNECT:/run/sbox-status.sock", "STDOUT")
 ALLOWED_LOCK_NAMES = frozenset({"sbox-dev", "base", "broker"})
 DESKTOP_AUTH_PATHS = (
     ".gemini/jetski-standalone-oauth-token-unified",
@@ -138,6 +147,50 @@ def get_lima_home() -> str:
     return os.environ.get("LIMA_HOME") or os.path.expanduser("~/.lima")
 
 
+def root_key_path() -> str:
+    """Private key the Mac uses for `sbox root on/off` (never mounted, never sent to a guest)."""
+    return os.path.join(get_state_root(), "root", "host_ed25519")
+
+
+def ensure_root_key() -> str:
+    """Create ${STATE_ROOT}/root/host_ed25519 (0600 in a 0700 dir) if missing; return the public key."""
+    state_root = get_state_root()
+    key_dir = os.path.dirname(root_key_path())
+    key = root_key_path()
+    for d in (state_root, key_dir):
+        if os.path.islink(d):
+            die(f"Refusing symlinked root key directory: {d}")
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        st = os.lstat(d)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            die(f"Unsafe root key directory ownership or type: {d}")
+        os.chmod(d, 0o700)
+    if not os.path.lexists(key):
+        if not shutil.which("ssh-keygen"):
+            die("ssh-keygen not found; it is needed to create the host root key.")
+        r = subprocess.run(
+            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "sbox-root", "-f", key],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+        )
+        if r.returncode != 0:
+            die(f"Could not create the host root key: {(r.stderr or r.stdout).strip()}")
+    for path in (key, key + ".pub"):
+        if not is_owned_regular_file(path):
+            die(f"Missing or unsafe host root key file: {path}")
+    os.chmod(key, 0o600)
+    return read_root_pubkey()
+
+
+def read_root_pubkey() -> str:
+    pub_path = root_key_path() + ".pub"
+    if not is_owned_regular_file(pub_path):
+        return ""
+    with open(pub_path, "r", encoding="ascii", errors="replace") as fh:
+        parts = fh.read(4096).split()
+    pub = " ".join(parts[:2])
+    return pub if ROOT_PUBKEY_RE.match(pub) else ""
+
+
 def usage() -> None:
     sys.stdout.write(
         """Usage:
@@ -163,6 +216,11 @@ Global Switch, Mounts, Config & Status:
   sbox config [--default-workspace <dir>] [--idle-timeout <min>] [--cpus <n>] [--memory <gib>] [--disk <gib>] [--broker-port <p>] [--restart|--no-restart] [--json]
                                           View or update sbox configuration
   sbox ui [start|stop|rebuild|status]     Manage the macOS Menu Bar app (SboxMenu.app)
+
+Guest root access (sudo is locked by default in sbox-dev):
+  sbox root status [--json]               Show whether guest sudo is locked or temporarily unlocked
+  sbox root on [--minutes N] [--json]     Temporarily enable guest sudo (default 15 min, auto-locks)
+  sbox root off [--json]                  Lock guest sudo immediately
 
 Port Forwarding & Lifecycle:
   sbox [--strict|--vm-dev] [--allow-strict] forward <port|host:guest>...
@@ -383,6 +441,101 @@ def prepare_lima_yaml_for_host(yaml_content: str) -> str:
     return updated
 
 
+# Guest components (assets/guest) reach a guest only while a fresh image is built: the temporary
+# base VM of `sbox update`, or a VM made by an exported bootstrap script. They are copied to a new
+# private temp dir (never under the state root) that is mounted read-only at /mnt/sbox-guest-src
+# for first-boot provisioning, which checks them against SBOX_GUEST_SHA256 and bakes them into the
+# image. The mount is removed before the image is sealed or handed over, so clones never see it.
+GUEST_FILES = ("sbox-status.sh", "sbox-apply-mounts.py")
+
+
+def read_guest_files(skill_dir: Path) -> Dict[str, bytes]:
+    src = skill_dir / "assets" / "guest"
+    out: Dict[str, bytes] = {}
+    for name in GUEST_FILES:
+        p = src / name
+        if p.is_symlink() or not p.is_file():
+            die(f"Missing guest component: {p} (reinstall sbox)")
+        out[name] = p.read_bytes()
+    return out
+
+
+def guest_files_digest(guest_dir: Path) -> str:
+    """One sha256 over the guest components (for the seal); '' if any is missing."""
+    h = hashlib.sha256()
+    for name in GUEST_FILES:
+        p = guest_dir / name
+        if p.is_symlink() or not p.is_file():
+            return ""
+        h.update(name.encode("ascii") + b"\0" + hashlib.sha256(p.read_bytes()).hexdigest().encode("ascii") + b"\n")
+    return h.hexdigest()
+
+
+def stage_guest_files(files: Dict[str, bytes], state_root: str) -> Tuple[str, List[str]]:
+    """Write the guest components to a new private temp dir for the read-only build mount.
+
+    Returns (dir, extra `limactl create` args). The dir is never the state root or inside it.
+    """
+    tmp = os.path.realpath(tempfile.mkdtemp(prefix="sbox-guest-"))
+    root = os.path.realpath(state_root)
+    if tmp == root or tmp.startswith(root.rstrip("/") + "/") or root.startswith(tmp + "/"):
+        shutil.rmtree(tmp, ignore_errors=True)
+        die(f"Refusing to stage guest components at {tmp}: it overlaps the state root {root}")
+    sums: List[str] = []
+    for name in sorted(files):
+        path = os.path.join(tmp, name)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(files[name])
+        sums.append(f"{name}={hashlib.sha256(files[name]).hexdigest()}")
+    mount = {"location": tmp, "mountPoint": "/mnt/sbox-guest-src", "writable": False}
+    return tmp, ["--set", ".mounts += [" + json.dumps(mount) + "]", "--param", "SBOX_GUEST_SHA256=" + " ".join(sums)]
+
+
+def check_guest_build(inst: str, files: Dict[str, bytes]) -> str:
+    """In a freshly provisioned guest, check the baked guest components match `files`. Returns '' or an error."""
+    script = (
+        'fail() { echo "ERROR: $*" >&2; exit 1; }\n'
+        '[[ -f /etc/agent-sandbox-provisioned ]] || fail "first-boot provisioning did not complete"\n'
+        'cd /usr/local/share/sbox/guest || fail "guest components were not baked into the image"\n'
+        'sha256sum --quiet --strict -c SHA256SUMS || fail "baked guest components fail their sha256 check"\n'
+        '[[ "$(wc -l < SHA256SUMS)" -eq "$#" ]] || fail "baked guest manifest has the wrong number of entries"\n'
+        'for want in "$@"; do grep -qxF -- "$want" SHA256SUMS || fail "baked guest manifest lacks: $want"; done\n'
+        'cmp -s sbox-status.sh /usr/local/sbin/sbox-status \\\n'
+        '  && cmp -s sbox-apply-mounts.py /usr/local/sbin/sbox-apply-mounts.py || fail "installed guest components differ from the baked copy"\n'
+    )
+    want = [f"{hashlib.sha256(files[n]).hexdigest()}  {n}" for n in sorted(files)]
+    r = subprocess.run(
+        ["limactl", "shell", "--tty=false", inst, "--", "bash", "-euo", "pipefail", "-c", script, "_", *want],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True,
+    )
+    if r.returncode != 0:
+        return f"Guest components in '{inst}' failed verification: " + ((r.stderr or r.stdout).strip() or f"exit {r.returncode}")
+    return ""
+
+
+def drop_guest_build_mount(inst: str, guest_dir: str, keep_mounts: Sequence[str]) -> str:
+    """Remove the read-only guest build mount from stopped instance `inst`. Returns '' or an error."""
+    cmd = ["limactl", "edit", "--tty=false"]
+    for m in keep_mounts:
+        cmd.extend(["--mount-only", m])
+    if not keep_mounts:
+        cmd.append("--mount-none")
+    cmd.append(inst)
+    r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    if r.returncode != 0:
+        return f"Could not remove the guest build mount from '{inst}': " + ((r.stderr or r.stdout).strip() or f"exit {r.returncode}")
+    cfg = os.path.join(get_lima_home(), inst, "lima.yaml")
+    try:
+        with open(cfg, "r", encoding="utf-8", errors="surrogateescape") as f:
+            text = f.read()
+    except OSError as exc:
+        return f"Could not read {cfg} to confirm the guest build mount is gone: {exc}"
+    if guest_dir in text:
+        return f"'{inst}' still lists the guest build mount {guest_dir} after removal"
+    return ""
+
+
 def _matches_prefix(low_path: str, prefix: str) -> bool:
     return low_path == prefix or low_path.startswith(prefix + "/")
 
@@ -422,6 +575,10 @@ def _sensitive_reason(path_real: str, home_real: str) -> Optional[str]:
             return f"Refusing to mount sensitive hidden dotfile/dotdir under HOME: {path_real}"
         if top_low in ("go", "bin", "workspaces"):
             return f"Refusing to mount sensitive HOME directory '{top_low}': {path_real}"
+    # ${STATE_ROOT} holds the host-only root key: never mount it, anything inside it, or any parent of it.
+    sr_low = os.path.realpath(get_state_root()).lower()
+    if sr_low not in ("", "/") and (_matches_prefix(ws_low, sr_low) or sr_low.startswith(ws_low.rstrip("/") + "/")):
+        return f"Refusing to mount sbox state (holds the host-only root key) or a folder containing it: {path_real}"
     return None
 
 
@@ -480,9 +637,20 @@ def check_lima_version() -> str:
     return ver
 
 
+# Lima 2.3.1's `limactl list --json` puts each instance's full config on one line and fails with
+# "bufio.Scanner: token too long" once that line passes 64 KiB, which lima-dev.yaml now does.
+# Ask only for the fields sbox reads, in the same one-JSON-object-per-line shape.
+def lima_list_cmd() -> List[str]:
+    return [
+        "limactl", "list", "--format",
+        '{"name":{{json .Name}},"status":{{json .Status}},"disk":{{json .Disk}},'
+        '"errors":[{{range $i, $e := .Errors}}{{if $i}},{{end}}{{json (printf "%v" $e)}}{{end}}]}',
+    ]
+
+
 def lima_instance_status(target: str) -> Optional[str]:
     try:
-        r = subprocess.run(["limactl", "list", "--json"], capture_output=True, text=True)
+        r = subprocess.run(lima_list_cmd(), capture_output=True, text=True)
     except FileNotFoundError:
         return None
     for line in r.stdout.splitlines():
@@ -499,6 +667,23 @@ def lima_instance_status(target: str) -> Optional[str]:
         if name == target:
             return str(obj.get("status") or obj.get("Status") or "Unknown")
     return None
+
+
+def _lima_instance_errors(target: str) -> str:
+    """Lima's own errors for an instance, formatted for an error message ('' when none)."""
+    r = subprocess.run(lima_list_cmd(), capture_output=True, text=True)
+    for line in r.stdout.splitlines():
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if isinstance(obj, dict) and obj.get("name") == target:
+            errs = obj.get("errors") or []
+            if errs:
+                return "; errors: " + " | ".join(str(e) for e in errs)[:600]
+    if r.stderr.strip():
+        return "; limactl: " + r.stderr.strip().splitlines()[-1][:300]
+    return ""
 
 
 def refresh_control_master(inst: str) -> None:
@@ -874,7 +1059,7 @@ def broker_rpc(
         chunks: List[bytes] = []
         total = 0
         while total < 65536:
-            data = sock.recv(4096)
+            data = sock.recv(65536)
             if not data:
                 break
             chunks.append(data)
@@ -1381,26 +1566,38 @@ def validate_dev_vm_prestart(cfg: Dict[str, object]) -> None:
         )
 
 
+def _instance_uses_param(instance: str, name: str) -> bool:
+    """True when the instance's lima.yaml declares and uses PARAM_<name> (Lima rejects unused params)."""
+    lima_inst_yaml = os.path.join(get_lima_home(), instance, "lima.yaml")
+    if not is_owned_regular_file(lima_inst_yaml):
+        return False
+    with open(lima_inst_yaml, "r", encoding="utf-8", errors="surrogateescape") as f:
+        return f"PARAM_{name}" in f.read()
+
+
 def _apply_lima_mounts(instance: str, mounts: Sequence[str]) -> None:
     payload = [{"location": m, "writable": True} for m in mounts]
     expr = f".mounts = {json.dumps(payload)}"
-    _run_checked(["limactl", "edit", "--tty=false", instance, "--set", expr], capture=True)
+    cmd = ["limactl", "edit", "--tty=false", instance, "--set", expr]
+    if instance == DEV_INSTANCE and _instance_uses_param(instance, "SBOX_HOST_HOME"):
+        # The guest writes /etc/sbox/host-home from this param at boot (no guest sudo from the host).
+        cmd.extend(["--param", f"SBOX_HOST_HOME={canonicalize_dir(os.path.expanduser('~'))}"])
+    _run_checked(cmd, capture=True)
 
 
 def _ensure_dev_guest_mirrors(instance: str, home_real: str) -> None:
-    script = (
-        'want="$1"\n'
-        'cur="$(cat /etc/sbox/host-home 2>/dev/null || true)"\n'
-        'if [ "$cur" != "$want" ]; then\n'
-        '  sudo mkdir -p /etc/sbox\n'
-        '  printf "%s\\n" "$want" | sudo tee /etc/sbox/host-home >/dev/null\n'
-        'fi\n'
-        'sudo /usr/bin/python3 /usr/local/sbin/sbox-apply-mounts.py\n'
+    """Check that the guest mirrors this host HOME. Provisioning sets it up from SBOX_HOST_HOME at boot."""
+    r = subprocess.run(
+        ["limactl", "shell", "--tty=false", instance, "--", "cat", "/etc/sbox/host-home"],
+        capture_output=True,
+        text=True,
     )
-    _run_checked(
-        ["limactl", "shell", "--tty=false", instance, "--", "bash", "-euo", "pipefail", "-c", script, "_", home_real],
-        capture=True,
-    )
+    have = r.stdout.strip().rstrip("/") if r.returncode == 0 else ""
+    if have != home_real.rstrip("/"):
+        raise StepFailedError(
+            f"'{instance}' does not mirror host folders for {home_real} (guest has {have or 'none'}). "
+            "This VM predates host-key root toggling or was created for another HOME; run 'sbox update', then 'sbox refresh'."
+        )
 
 
 def _get_guest_home(instance: str) -> str:
@@ -1658,6 +1855,8 @@ def write_instance_meta(inst: str, workspace: str, mode: str, base_seal_file: st
                 meta["base_sealed_at"] = str(sdata["sealed_at"])
             if sdata.get("image_id"):
                 meta["base_image_id"] = str(sdata["image_id"])
+            if sdata.get("sudo_model"):
+                meta["sudo_model"] = str(sdata["sudo_model"])
             if mode == "vm-dev" and sdata.get("auth_id"):
                 meta["base_auth_id"] = str(sdata["auth_id"])
     meta_path = os.path.join(get_state_root(), "instances", f"{inst}.meta")
@@ -1747,12 +1946,14 @@ def write_seal(
 ) -> None:
     sealed_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     payload: Dict[str, object] = {
-        "version": 2,
+        "version": SEAL_VERSION,
         "sbox_version": SBOX_VERSION,
+        "sudo_model": SUDO_MODEL,
         "instance": instance,
         "agents": agents_clean.split(","),
         "agent_versions": agent_versions,
         "lima_yaml_sha256": sha256_file(lima_yaml),
+        "guest_sha256": guest_files_digest(lima_yaml.parent / "guest"),
         "contract_sha256": sha256_file(contract_md),
         "lima_version": lima_version,
         "image_id": image_id or uuid.uuid4().hex[:16],
@@ -1773,6 +1974,11 @@ def check_base_seal(seal_file: str, base_name: str, lima_yaml: Path, contract_md
         return
     if not isinstance(data, dict):
         die(f"Seal file {seal_file} is malformed; run 'sbox update' to rebuild '{base_name}'.")
+    if data.get("sudo_model") != SUDO_MODEL:
+        die(
+            f"Base VM '{base_name}' was built with an older guest root model (expected {SUDO_MODEL}). "
+            "Run 'sbox update' to rebuild it, then 'sbox refresh' for existing sandboxes."
+        )
 
     base_lima_yaml = os.path.join(get_lima_home(), base_name, "lima.yaml")
     if os.path.isfile(base_lima_yaml):
@@ -1789,6 +1995,9 @@ def check_base_seal(seal_file: str, base_name: str, lima_yaml: Path, contract_md
     stored_contract = data.get("contract_sha256") or ""
     if stored_yaml and stored_yaml != cur_yaml:
         sys.stderr.write(f"WARNING: Base VM '{base_name}' was built with an older lima-dev.yaml; run 'sbox update' to refresh.\n")
+    stored_guest = data.get("guest_sha256") or ""
+    if stored_guest and stored_guest != guest_files_digest(lima_yaml.parent / "guest"):
+        sys.stderr.write(f"WARNING: Base VM '{base_name}' was built with older guest components; run 'sbox update' to refresh.\n")
     if stored_contract and stored_contract != cur_contract:
         sys.stderr.write(f"WARNING: Base VM '{base_name}' was built with an older escalation contract; run 'sbox update' to refresh.\n")
 
@@ -1938,6 +2147,49 @@ def _unescape_findmnt(s: str) -> str:
     )
 
 
+def read_guest_status(instance: str) -> Dict[str, object]:
+    """Read the guest's fixed, read-only status report (/run/sbox-status.sock). No guest sudo."""
+    try:
+        r = subprocess.run(
+            ["limactl", "shell", "--tty=false", instance, "--", *GUEST_STATUS_CMD],
+            capture_output=True, text=True, timeout=60,
+        )
+    except subprocess.TimeoutExpired:
+        raise StepFailedError(f"Timed out reading the guest status socket in '{instance}'")
+    lines = r.stdout.splitlines()
+    if r.returncode != 0 or not lines or lines[0].strip() != "sbox-status v1":
+        raise StepFailedError(
+            f"Guest status socket unavailable in '{instance}': this VM predates host-key root toggling "
+            "(or provisioning failed). Run 'sbox update', then 'sbox refresh'.",
+            (r.stderr or r.stdout or "").strip(),
+        )
+    kv: Dict[str, str] = {}
+    sections: Dict[str, List[str]] = {}
+    current = ""
+    for ln in lines[1:]:
+        if ln.startswith("--- "):
+            current = ln[4:].strip()
+            sections.setdefault(current, [])
+            continue
+        if current:
+            sections[current].append(ln)
+        else:
+            k, sep, v = ln.partition("=")
+            if sep:
+                kv[k.strip()] = v.strip()
+    sshd_vals: Dict[str, str] = {}
+    for sln in sections.get("sshd", []):
+        k, sep, v = sln.strip().partition(" ")
+        if sep:
+            sshd_vals[k.lower()] = v.strip().lower()
+    return {"kv": kv, "nft": "\n".join(sections.get("nft", [])), "sshd": sshd_vals}
+
+
+def _nft_counter(nft_text: str, name: str) -> int:
+    m = re.search(r"counter\s+" + re.escape(name) + r"\s*\{[^}]*packets\s+(\d+)", nft_text, re.DOTALL)
+    return int(m.group(1)) if m else -1
+
+
 def verify_instance(
     instance: str,
     *,
@@ -1945,6 +2197,7 @@ def verify_instance(
     expected_mount_paths: Optional[Sequence[str]] = None,
     strict: bool = False,
     quiet: bool = False,
+    expect_sudo_mode: Optional[str] = None,
 ) -> None:
     validate_name(instance)
     if not shutil.which("limactl"):
@@ -2001,6 +2254,24 @@ def verify_instance(
     if r_ssh.returncode != 0:
         fail((r_ssh.stderr or r_ssh.stdout or "SSH agent forwarding check failed").strip())
     emit("PASS: SSH agent forwarding disabled")
+
+    # 1b. Guest root model, from the read-only status socket
+    try:
+        guest_status = read_guest_status(instance)
+    except StepFailedError as exc:
+        fail(exc.message)
+    gkv: Dict[str, str] = guest_status["kv"]  # type: ignore[assignment]
+    if gkv.get("sudo_model") != SUDO_MODEL:
+        fail(
+            f"Guest root model is {gkv.get('sudo_model')!r}, expected {SUDO_MODEL!r}; "
+            "run 'sbox update', then 'sbox refresh'"
+        )
+    want_mode = "open" if strict else "locked"
+    if expect_sudo_mode is not None:
+        want_mode = expect_sudo_mode
+    if gkv.get("root_mode") != want_mode:
+        fail(f"Guest root mode is {gkv.get('root_mode')!r}, expected {want_mode!r}")
+    emit(f"PASS: Guest root model verified ({SUDO_MODEL}, mode {gkv.get('root_mode')})")
 
     # 2. Verify /tmp/lima and host HOME are NOT mounted, unescape findmnt \x20 paths, check mount count/target/RO
     r_mnt = subprocess.run(
@@ -2068,29 +2339,19 @@ def verify_instance(
             if len(host_only) != expected_mounts:
                 fail(f"Expected {expected_mounts} host virtiofs mount(s), found {len(host_only)}: {host_only}")
 
-        # Verify hardened guest sshd -T settings
-        r_sshd = subprocess.run(
-            ["limactl", "shell", "--tty=false", instance, "--", "sudo", "/usr/sbin/sshd", "-T"],
-            capture_output=True,
-            text=True,
-        )
-        if r_sshd.returncode != 0:
-            fail(f"Failed to query guest sshd -T inside '{instance}': {(r_sshd.stderr or r_sshd.stdout or '').strip()}")
-        sshd_vals: Dict[str, str] = {}
-        for sln in r_sshd.stdout.splitlines():
-            k, sep, v = sln.strip().partition(" ")
-            if sep:
-                sshd_vals[k.lower()] = v.strip().lower()
+        # Verify hardened guest sshd -T settings (read from the root-owned status socket)
+        sshd_vals = guest_status["sshd"]  # type: ignore[index]
         want_sshd = {
             "allowtcpforwarding": "local",
             "allowstreamlocalforwarding": "no",
             "allowagentforwarding": "no",
             "x11forwarding": "no",
             "permittunnel": "no",
+            "permitrootlogin": "without-password",
         }
         for wk, wv in want_sshd.items():
-            if sshd_vals.get(wk) != wv:
-                fail(f"Guest sshd -T '{wk}' is {sshd_vals.get(wk)!r}, expected {wv!r}")
+            if sshd_vals.get(wk) != wv:  # type: ignore[union-attr]
+                fail(f"Guest sshd -T '{wk}' is {sshd_vals.get(wk)!r}, expected {wv!r}")  # type: ignore[union-attr]
         emit("PASS: Guest sshd hardened (AllowTcpForwarding local; forwarding/X11/tunnel disabled)")
     else:
         if expected_mounts is not None and len(targets) != expected_mounts:
@@ -2151,49 +2412,44 @@ def verify_instance(
         fail(f"Host 127.0.0.1 listener unexpectedly received connection from VM: {'; '.join(hits)}")
     emit(f"PASS: Host loopback unreachable (0 hits on ephemeral 127.0.0.1:{host_port})")
 
-    # 4. nftables agent_sandbox table, egress_guard binding, and drop counter increment
-    nft_script = r'''
-nft_before="$(sudo nft list table inet agent_sandbox)"
-grep -Fq "blocked_lan_ipv4" <<< "$nft_before"
-grep -Fq "blocked_cgnat_ipv4" <<< "$nft_before"
-grep -Fq "blocked_link_local_ipv4" <<< "$nft_before"
-grep -Fq "jump egress_guard" <<< "$nft_before"
-before_pkts="$(python3 -c '
-import re, sys
-m = re.search(r"counter\s+blocked_lan_ipv4\s*\{[^}]*packets\s+(\d+)", sys.stdin.read(), re.DOTALL)
-print(m.group(1) if m else -1)
-' <<< "$nft_before")"
-[[ "$before_pkts" -ge 0 ]] || { echo "Unable to read blocked_lan_ipv4 counter" >&2; exit 1; }
-curl -sS --max-time 1 "http://10.255.255.1:80" >/dev/null 2>&1 || true
-nft_after="$(sudo nft list table inet agent_sandbox)"
-after_pkts="$(python3 -c '
-import re, sys
-m = re.search(r"counter\s+blocked_lan_ipv4\s*\{[^}]*packets\s+(\d+)", sys.stdin.read(), re.DOTALL)
-print(m.group(1) if m else -1)
-' <<< "$nft_after")"
-if [[ "$after_pkts" -le "$before_pkts" ]]; then
-  echo "blocked_lan_ipv4 counter did not increment (before=$before_pkts after=$after_pkts)" >&2
-  exit 1
-fi
-'''
-    r_nft = subprocess.run(
-        ["limactl", "shell", "--tty=false", instance, "--", "bash", "-euo", "pipefail", "-c", nft_script],
+    # 4. nftables agent_sandbox table, egress_guard binding, and drop counter increment (status socket, no sudo)
+    nft_before = str(guest_status["nft"])
+    for marker in ("blocked_lan_ipv4", "blocked_cgnat_ipv4", "blocked_link_local_ipv4", "jump egress_guard"):
+        if marker not in nft_before:
+            fail(f"Guest nftables table inet agent_sandbox is missing '{marker}'")
+    before_pkts = _nft_counter(nft_before, "blocked_lan_ipv4")
+    if before_pkts < 0:
+        fail("Unable to read blocked_lan_ipv4 counter")
+    subprocess.run(
+        ["limactl", "shell", "--tty=false", instance, "--", "bash", "-c",
+         'curl -sS --max-time 1 "http://10.255.255.1:80" >/dev/null 2>&1 || true'],
         capture_output=True,
         text=True,
     )
-    if r_nft.returncode != 0:
-        fail((r_nft.stderr or r_nft.stdout or "nftables egress guard check failed").strip())
+    try:
+        after_pkts = _nft_counter(str(read_guest_status(instance)["nft"]), "blocked_lan_ipv4")
+    except StepFailedError as exc:
+        fail(exc.message)
+    if after_pkts <= before_pkts:
+        fail(f"blocked_lan_ipv4 counter did not increment (before={before_pkts} after={after_pkts})")
     emit("PASS: Uplink nftables egress guard active (verified drop counter increment)")
 
-    # 5. Docker daemon
-    r_docker = subprocess.run(
-        ["limactl", "shell", "--tty=false", instance, "--", "docker", "info"],
-        capture_output=True,
-        text=True,
-    )
+    # 5. Rootless Docker daemon (a user service that may still be starting just after boot)
+    deadline = time.monotonic() + 30
+    while True:
+        r_docker = subprocess.run(
+            ["limactl", "shell", "--tty=false", instance, "--", "docker", "info"],
+            capture_output=True,
+            text=True,
+        )
+        if r_docker.returncode == 0 or time.monotonic() >= deadline:
+            break
+        time.sleep(2)
     if r_docker.returncode != 0:
         fail((r_docker.stderr or r_docker.stdout or "Docker daemon unresponsive").strip())
-    emit("PASS: Private Docker daemon responsive")
+    if "rootless" not in r_docker.stdout.lower():
+        fail("Guest Docker daemon is not rootless")
+    emit("PASS: Private rootless Docker daemon responsive")
 
     # 6. BROWSER=echo and read-only Escalation Contract
     contract_script = r'''
@@ -2320,8 +2576,9 @@ with open(base_file, "w", encoding="utf-8") as f:
 STRICT_STAGE_GUEST_SH = (
     'src="$1"\n'
     'dst="/workspace-rw/$2"\n'
-    'sudo mkdir -p /workspace-rw\n'
-    'sudo chown "$(id -u):$(id -g)" /workspace-rw\n'
+    '# Provisioning pre-creates /workspace-rw owned by the guest user, so staging needs no sudo.\n'
+    '[[ -d /workspace-rw && ! -L /workspace-rw && -w /workspace-rw ]] || '
+    '{ echo "/workspace-rw is missing or not writable; run \'sbox update\' and recreate this sandbox" >&2; exit 1; }\n'
     'if [[ -e "$dst" ]]; then chmod -R u+rwX "$dst" 2>/dev/null || true; rm -rf "$dst"; fi\n'
     'cp -a "$src" "$dst"\n'
     'chmod -R u+rwX "$dst"\n'
@@ -2350,6 +2607,33 @@ def stage_strict_workspaces(instance: str, workspaces: Sequence[str], *, quiet: 
             ["limactl", "shell", "--tty=false", instance, "--", "bash", "-euo", "pipefail", "-c", STRICT_STAGE_GUEST_SH, "_", ws, base_name],
             capture=quiet,
         )
+
+
+def guest_param_args(kind: str) -> List[str]:
+    """`limactl clone --param` flags for a new guest. kind: "dev" (sbox-dev), "project" (vm-dev
+    project VM) or "strict". Only public values: cidata is readable inside the guest."""
+    if kind == "strict":
+        args = ["--param", "SBOX_ROOT_MODE=open"]
+    else:
+        args = ["--param", "SBOX_ROOT_MODE=locked", "--param", f"SBOX_ROOT_PUBKEY={ensure_root_key()}"]
+    if kind == "dev":
+        args += ["--param", f"SBOX_HOST_HOME={canonicalize_dir(os.path.expanduser('~'))}"]
+    return args
+
+
+def warn_if_old_sudo_model(instance: str, meta: Dict[str, object]) -> None:
+    """Loud, every-launch warning for a VM built with an older guest root model."""
+    if meta.get("sudo_model") == SUDO_MODEL:
+        return
+    refresh = "sbox --strict refresh" if instance.endswith("-s") else "sbox refresh"
+    sys.stderr.write(
+        "\n"
+        f"  !! WARNING: '{instance}' was built with an older guest root model (expected {SUDO_MODEL}).\n"
+        "  !! Agents in it may have passwordless root and Docker group access, so they can switch off\n"
+        "  !! the guest firewall that blocks your local network.\n"
+        f"  !! Fix: run 'sbox update', then '{refresh}' (Docker images and volumes in the VM are not kept).\n"
+        "\n"
+    )
 
 
 def ensure_project_vm(mode: str, project_root: str) -> str:
@@ -2383,6 +2667,7 @@ def ensure_project_vm(mode: str, project_root: str) -> str:
 
         stale_image = is_meta_image_stale(meta_data, seal_file)
         stale_auth = (mode == "vm-dev") and is_meta_auth_stale(meta_data, seal_file)
+        warn_if_old_sudo_model(instance, meta_data)
 
         if is_ui_tty():
             sys.stderr.write(f"\n  Arming isolated sandbox ({instance} · {mode})\n")
@@ -2474,7 +2759,8 @@ def ensure_project_vm(mode: str, project_root: str) -> str:
         run_step(
             "Cloning & booting VM",
             lambda: _run_checked(
-                ["limactl", "clone", "--tty=false", "--mount-only", mount_spec, "--start", base_vm, instance],
+                ["limactl", "clone", "--tty=false", "--mount-only", mount_spec,
+                 *guest_param_args("strict" if mode == "strict" else "project"), "--start", base_vm, instance],
                 capture=True,
             ),
         )
@@ -2487,6 +2773,7 @@ def ensure_project_vm(mode: str, project_root: str) -> str:
                 expected_mount_paths=[project_root],
                 strict=(mode == "strict"),
                 quiet=True,
+                expect_sudo_mode=("open" if mode == "strict" else "locked"),
             ),
         )
         if mode == "strict":
@@ -2595,6 +2882,7 @@ def _ensure_dev_vm_locked(cfg: Optional[Dict[str, object]] = None) -> str:
             validate_dev_vm_prestart(cfg)
             stale_image = is_meta_image_stale(meta_data, seal_file)
             stale_auth = is_meta_auth_stale(meta_data, seal_file)
+            warn_if_old_sudo_model(DEV_INSTANCE, meta_data)
 
             if is_ui_tty():
                 sys.stderr.write(f"\n  Arming shared sandbox ({DEV_INSTANCE} · vm-dev)\n")
@@ -2693,6 +2981,7 @@ def _ensure_dev_vm_locked(cfg: Optional[Dict[str, object]] = None) -> str:
                 "--memory", str(cfg["vm_memory_gib"]),
                 "--disk", str(cfg["vm_disk_gib"]),
                 *mount_args,
+                *guest_param_args("dev"),
                 "--start",
                 "sbox-base",
                 DEV_INSTANCE,
@@ -3435,14 +3724,18 @@ def cmd_status(args: List[str]) -> None:
     seal_file = os.path.join(state_root, "sbox-base.seal")
     dev_meta_path = os.path.join(state_root, "instances", f"{DEV_INSTANCE}.meta")
     stale_image = False
+    dev_sudo_model = ""
     if is_owned_regular_file(dev_meta_path):
         try:
             with open(dev_meta_path, "r", encoding="utf-8") as mf:
                 mdata = json.load(mf)
             if isinstance(mdata, dict):
                 stale_image = is_meta_image_stale(mdata, seal_file)
+                dev_sudo_model = str(mdata.get("sudo_model") or "")
         except Exception:
             stale_image = False
+    # An existing sbox-dev without root-toggle-v1 gives agents unrestricted guest root.
+    sudo_model_ok = vm_status == "NotCreated" or dev_sudo_model == SUDO_MODEL
 
     bstat = kickstart_broker_if_stale(broker_rpc("status"))
     broker_running = bstat is not None
@@ -3472,6 +3765,19 @@ def cmd_status(args: List[str]) -> None:
                 "stale_image": is_meta_image_stale(sd, clean_seal),
             })
 
+    root_mode = "locked"
+    root_unlocked = False
+    root_expires_in = 0
+    if vm_status == "Running" and sudo_model_ok:
+        try:
+            gkv = read_guest_status(DEV_INSTANCE)["kv"]  # type: ignore[assignment]
+            root_mode = str(gkv.get("root_mode") or "locked")
+            root_unlocked = gkv.get("root_unlocked") == "yes"
+            raw_exp = str(gkv.get("root_expires_in") or "0")
+            root_expires_in = int(raw_exp) if raw_exp.isdigit() else 0
+        except Exception:
+            pass
+
     enabled_agents_list = load_enabled_agents().split(",")
     payload: Dict[str, object] = {
         "sbox_version": SBOX_VERSION,
@@ -3480,6 +3786,11 @@ def cmd_status(args: List[str]) -> None:
         "vm_name": DEV_INSTANCE,
         "vm_status": vm_status,
         "stale_image": stale_image,
+        "sudo_model": dev_sudo_model or None,
+        "sudo_model_ok": sudo_model_ok,
+        "root_mode": root_mode,
+        "root_unlocked": root_unlocked,
+        "root_expires_in": root_expires_in,
         "vm_cpus": int(cfg["vm_cpus"]),  # type: ignore[arg-type]
         "vm_memory_gib": int(cfg["vm_memory_gib"]),  # type: ignore[arg-type]
         "vm_disk_gib": int(cfg["vm_disk_gib"]),  # type: ignore[arg-type]
@@ -3502,6 +3813,20 @@ def cmd_status(args: List[str]) -> None:
     sys.stdout.write(f"sbox {SBOX_VERSION} — {'ON' if cfg['enabled'] else 'OFF'}\n")
     sys.stdout.write(f"  Agents:        {', '.join(enabled_agents_list)}\n")
     sys.stdout.write(f"  Shared VM:     {DEV_INSTANCE} ({vm_status}{', stale base' if stale_image else ''})\n")
+    if sudo_model_ok:
+        if vm_status != "NotCreated":
+            if root_unlocked and root_expires_in > 0:
+                mins = (root_expires_in + 59) // 60
+                sys.stdout.write(f"  Guest root:    UNLOCKED (~{mins}m left)\n")
+            elif root_unlocked:
+                sys.stdout.write("  Guest root:    open\n")
+            else:
+                sys.stdout.write("  Guest root:    locked ('sbox root on' to unlock temporarily)\n")
+    else:
+        sys.stdout.write(
+            f"  FAIL: {DEV_INSTANCE} uses an older guest root model (agents may have unrestricted guest root). "
+            "Run 'sbox update', then 'sbox refresh'.\n"
+        )
     sys.stdout.write(f"  SSH Broker:    {'running' if broker_running else 'stopped'} (127.0.0.1:{cfg['broker_port']})\n")
     sys.stdout.write(f"  Sessions:      {active_ssh} SSH, {active_cli} CLI\n")
     sys.stdout.write(f"  Idle timeout:  {cfg['idle_timeout_minutes']} min\n")
@@ -3709,6 +4034,8 @@ def cmd_config(args: List[str]) -> int:
             if mounts_changed:
                 payload = [{"location": m, "writable": True} for m in updated["mounts"]]  # type: ignore[attr-defined]
                 edit_cmd.extend(["--set", f".mounts = {json.dumps(payload)}"])
+                if _instance_uses_param(DEV_INSTANCE, "SBOX_HOST_HOME"):
+                    edit_cmd.extend(["--param", f"SBOX_HOST_HOME={canonicalize_dir(os.path.expanduser('~'))}"])
             _run_checked(edit_cmd, capture=True)
             save_config(updated)
             if was_running or restart_opt == "yes":
@@ -3872,6 +4199,134 @@ def cmd_host(args: List[str]) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------------------------
+def _root_ssh_run(instance: str, script: str, timeout: int = 30) -> subprocess.CompletedProcess:
+    """Run a root shell script inside `instance` using the Mac's host-only root_ed25519 key."""
+    key = root_key_path()
+    if not is_owned_regular_file(key):
+        die(f"Host root key missing: {key}. Run 'sbox update', then 'sbox refresh'.")
+    ssh_cfg = os.path.join(get_lima_home(), instance, "ssh.config")
+    if not is_owned_regular_file(ssh_cfg):
+        die(f"Missing or unsafe Lima ssh.config for '{instance}': {ssh_cfg}")
+    return subprocess.run(
+        [
+            "ssh", "-F", ssh_cfg, "-T",
+            "-l", "root",
+            "-i", key,
+            "-o", "IdentitiesOnly=yes",
+            "-o", "BatchMode=yes",
+            "-o", "ControlMaster=no",
+            "-o", "ControlPath=none",
+            "-o", "ConnectTimeout=10",
+            f"lima-{instance}",
+            "bash", "-euo", "pipefail", "-s",
+        ],
+        input=script,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def cmd_root(args: List[str]) -> int:
+    sub = args[0] if args else "status"
+    rest = args[1:] if args else []
+    json_out = "--json" in rest
+    rest = [a for a in rest if a != "--json"]
+    if sub in ("-h", "--help"):
+        sys.stdout.write("Usage: sbox root [status | on [--minutes N] | off] [--json]\n")
+        return 0
+    if sub not in ("status", "on", "off"):
+        die(f"Unknown root subcommand: {sub} (expected status, on, or off)")
+
+    vm_status = lima_instance_status(DEV_INSTANCE) or "NotCreated"
+    if vm_status != "Running":
+        if sub == "status":
+            if json_out:
+                sys.stdout.write(json.dumps({"vm_status": vm_status, "root_mode": "locked", "root_unlocked": False, "root_expires_in": 0}) + "\n")
+            else:
+                sys.stdout.write(f"{DEV_INSTANCE} is {vm_status}; guest root is locked.\n")
+            return 0
+        die(f"{DEV_INSTANCE} is not running ({vm_status}). Start it first with 'sbox ensure'.")
+
+    if sub == "status":
+        try:
+            gkv = read_guest_status(DEV_INSTANCE)["kv"]  # type: ignore[assignment]
+        except StepFailedError as exc:
+            die(exc.message)
+        mode = str(gkv.get("root_mode") or "locked")
+        unlocked = gkv.get("root_unlocked") == "yes"
+        raw_exp = str(gkv.get("root_expires_in") or "0")
+        exp = int(raw_exp) if raw_exp.isdigit() else 0
+        if json_out:
+            sys.stdout.write(json.dumps({"vm_status": vm_status, "root_mode": mode, "root_unlocked": unlocked, "root_expires_in": exp}) + "\n")
+        elif unlocked and exp > 0:
+            sys.stdout.write(f"Guest root in {DEV_INSTANCE} is UNLOCKED ({exp}s remaining).\n")
+        elif unlocked:
+            sys.stdout.write(f"Guest root in {DEV_INSTANCE} is open.\n")
+        else:
+            sys.stdout.write(f"Guest root in {DEV_INSTANCE} is locked.\n")
+        return 0
+
+    if sub == "on":
+        minutes = ROOT_UNLOCK_DEFAULT_MINUTES
+        i = 0
+        while i < len(rest):
+            if rest[i] == "--minutes" and i + 1 < len(rest):
+                if not re.fullmatch(r"[0-9]{1,3}", rest[i + 1]):
+                    die(f"--minutes must be a whole number from 1 to {ROOT_UNLOCK_MAX_MINUTES}")
+                minutes = int(rest[i + 1])
+                i += 2
+            else:
+                die(f"Unexpected argument for 'sbox root on': {rest[i]}")
+        if not 1 <= minutes <= ROOT_UNLOCK_MAX_MINUTES:
+            die(f"--minutes must be between 1 and {ROOT_UNLOCK_MAX_MINUTES}")
+        secs = minutes * 60
+        script = f"""
+guest_user="$(awk -F: '$3 >= 500 && $3 < 65000 && $1 != "nobody" {{print $3 ":" $1}}' /etc/passwd | sort -t: -k1,1n | head -n1 | cut -d: -f2)"
+[[ -n "$guest_user" ]]
+guest_uid="$(id -u "$guest_user")"
+tmp="$(mktemp /etc/sudoers.d/.99-sbox-temp.XXXXXX)"
+printf '#%s ALL=(ALL) NOPASSWD: ALL\\n' "$guest_uid" > "$tmp"
+chmod 0440 "$tmp"
+if ! visudo -cqf "$tmp"; then rm -f "$tmp"; exit 1; fi
+mv -f "$tmp" /etc/sudoers.d/99-sbox-temp
+until_ts="$(( $(date +%s) + {secs} ))"
+printf '%s\\n' "$until_ts" > /etc/sbox/root-unlock-until
+chmod 0644 /etc/sbox/root-unlock-until
+systemctl stop sbox-root-lock.timer >/dev/null 2>&1 || true
+systemctl reset-failed sbox-root-lock.service sbox-root-lock.timer >/dev/null 2>&1 || true
+systemd-run --on-active={secs}s --unit=sbox-root-lock /bin/sh -c 'rm -f /etc/sudoers.d/99-sbox-temp /etc/sbox/root-unlock-until; rm -rf /run/sudo/ts/*' >/dev/null
+printf '%s\\n' "$until_ts"
+"""
+        r = _root_ssh_run(DEV_INSTANCE, script)
+        if r.returncode != 0:
+            die(f"Failed to unlock guest root: {(r.stderr or r.stdout).strip()}")
+        if json_out:
+            sys.stdout.write(json.dumps({"ok": True, "root_unlocked": True, "root_expires_in": secs}) + "\n")
+        else:
+            sys.stdout.write(f"Unlocked guest root in {DEV_INSTANCE} for {minutes} min (auto-locks afterwards).\n")
+        return 0
+
+    # sub == "off"
+    if rest:
+        die(f"Unexpected argument for 'sbox root off': {rest[0]}")
+    script = """
+systemctl stop sbox-root-lock.timer >/dev/null 2>&1 || true
+systemctl reset-failed sbox-root-lock.service sbox-root-lock.timer >/dev/null 2>&1 || true
+rm -f /etc/sudoers.d/99-sbox-temp /etc/sbox/root-unlock-until
+rm -rf /run/sudo/ts/* 2>/dev/null || true
+"""
+    r = _root_ssh_run(DEV_INSTANCE, script)
+    if r.returncode != 0:
+        die(f"Failed to lock guest root: {(r.stderr or r.stdout).strip()}")
+    if json_out:
+        sys.stdout.write(json.dumps({"ok": True, "root_unlocked": False, "root_expires_in": 0}) + "\n")
+    else:
+        sys.stdout.write(f"Locked guest root in {DEV_INSTANCE}.\n")
+    return 0
+
+
 _HTTP_TLS_PROBE_PREFIXES = (
     b"GET ",
     b"POST ",
@@ -3884,6 +4339,7 @@ _HTTP_TLS_PROBE_PREFIXES = (
 _BROKER_MAX_CONNECTIONS = 64
 _BROKER_MAX_FORWARDS = 20
 _BROKER_MAX_RPC_BYTES = 16384
+
 
 
 def _validate_state_root_security(state_root: str) -> None:
@@ -3982,6 +4438,7 @@ def _enable_tcp_keepalive(writer: asyncio.StreamWriter) -> None:
             pass
 
 
+
 class _SboxBroker:
     """Asyncio SSH proxy, control-socket RPC server, forward manager, and idle reaper."""
 
@@ -4003,6 +4460,7 @@ class _SboxBroker:
         self.last_active_ts = time.monotonic()
         self._auth_sync_task: Optional[asyncio.Task[None]] = None
         self._idle_task: Optional[asyncio.Task[None]] = None
+        self._prev_vm_status = ""
 
     def _test_upstream_port(self) -> Optional[int]:
         raw = os.environ.get("SBOX_BROKER_TEST_UPSTREAM_PORT", "").strip()
@@ -4508,7 +4966,6 @@ class _SboxBroker:
             _close_writer_graceful(writer)
 
     async def _idle_loop(self) -> None:
-        prev_vm_status = ""
         while not self.stop_event.is_set():
             try:
                 await asyncio.wait_for(self.stop_event.wait(), timeout=60.0)
@@ -4516,37 +4973,41 @@ class _SboxBroker:
             except asyncio.TimeoutError:
                 pass
             try:
-                self._prune_forwards()
-                # A Stopped to Running transition seen here means something started the VM outside
-                # the broker; restart the idle timer so a long-stopped VM is not reaped immediately.
-                vm_now = await asyncio.to_thread(self._get_vm_status_sync)
-                if vm_now == "Running" and prev_vm_status != "Running":
-                    self.last_active_ts = time.monotonic()
-                prev_vm_status = vm_now
-                cli_sessions = await asyncio.to_thread(count_active_cli_sessions)
-                if self.active_connections or cli_sessions > 0 or self.forwards:
-                    self.last_active_ts = time.monotonic()
-                    continue
-                if not self.enabled or self.idle_timeout_minutes <= 0:
-                    continue
-                if (time.monotonic() - self.last_active_ts) < (self.idle_timeout_minutes * 60):
-                    continue
-                async with self.wake_lock:
-                    self._prune_forwards()
-                    cli_sessions = await asyncio.to_thread(count_active_cli_sessions)
-                    if self.active_connections or cli_sessions > 0 or self.forwards:
-                        self.last_active_ts = time.monotonic()
-                        continue
-                    if not self.enabled or self.idle_timeout_minutes <= 0:
-                        continue
-                    if (time.monotonic() - self.last_active_ts) < (self.idle_timeout_minutes * 60):
-                        continue
-                    vm_st = await asyncio.to_thread(self._get_vm_status_sync)
-                    if vm_st == "Running" and self._test_upstream_port() is None:
-                        await asyncio.to_thread(self._stop_dev_vm_sync, True)
-                        self.last_active_ts = time.monotonic()
+                await self._idle_check()
             except Exception as exc:
                 sys.stderr.write(f"broker: idle check error: {exc}\n")
+
+    async def _idle_check(self) -> None:
+        # Activity is broker SSH connections, CLI session locks and port forwards only.
+        self._prune_forwards()
+        # A Stopped to Running transition seen here means something started the VM outside
+        # the broker; restart the idle timer so a long-stopped VM is not reaped immediately.
+        vm_now = await asyncio.to_thread(self._get_vm_status_sync)
+        if vm_now == "Running" and self._prev_vm_status != "Running":
+            self.last_active_ts = time.monotonic()
+        self._prev_vm_status = vm_now
+        cli_sessions = await asyncio.to_thread(count_active_cli_sessions)
+        if self.active_connections or cli_sessions > 0 or self.forwards:
+            self.last_active_ts = time.monotonic()
+            return
+        if not self.enabled or self.idle_timeout_minutes <= 0:
+            return
+        if (time.monotonic() - self.last_active_ts) < (self.idle_timeout_minutes * 60):
+            return
+        async with self.wake_lock:
+            self._prune_forwards()
+            cli_sessions = await asyncio.to_thread(count_active_cli_sessions)
+            if self.active_connections or cli_sessions > 0 or self.forwards:
+                self.last_active_ts = time.monotonic()
+                return
+            if not self.enabled or self.idle_timeout_minutes <= 0:
+                return
+            if (time.monotonic() - self.last_active_ts) < (self.idle_timeout_minutes * 60):
+                return
+            vm_st = await asyncio.to_thread(self._get_vm_status_sync)
+            if vm_st == "Running" and self._test_upstream_port() is None:
+                await asyncio.to_thread(self._stop_dev_vm_sync, True)
+                self.last_active_ts = time.monotonic()
 
     def _bind_unix_socket(self) -> socket.socket:
         if len(self.sock_path.encode("utf-8")) >= 104:
@@ -4584,6 +5045,7 @@ class _SboxBroker:
         # Python 3.9 binds asyncio primitives to the active loop at instantiation time.
         self.wake_lock = asyncio.Lock()
         self.stop_event = asyncio.Event()
+        loop = asyncio.get_running_loop()
 
         ok, cfg, err = await asyncio.to_thread(self._reload_config_sync)
         if ok and cfg is not None:
@@ -4593,7 +5055,6 @@ class _SboxBroker:
             sys.stderr.write(f"broker: config.json invalid ({err}); starting in fail-closed OFF state.\n")
 
         unix_sock = self._bind_unix_socket()
-        loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM):
             try:
                 loop.add_signal_handler(sig, self.stop_event.set)
@@ -4754,8 +5215,12 @@ def _replace_base_instance(src: str, final: str, seal_path: str) -> None:
     _drop(stage)
     try:
         _run_checked(["limactl", "clone", "--tty=false", src, stage], capture=True)
-        if lima_instance_status(stage) != "Stopped":
-            raise StepFailedError(f"Staged image '{stage}' is not in a clean Stopped state; keeping existing '{final}'.")
+        st = lima_instance_status(stage)
+        if st != "Stopped":
+            raise StepFailedError(
+                f"Staged image '{stage}' is not in a clean Stopped state (Lima reports {st!r}"
+                f"{_lima_instance_errors(stage)}); keeping existing '{final}'."
+            )
     except BaseException:
         _drop(stage)
         raise
@@ -4821,13 +5286,15 @@ def _ensure_vm_running(inst: str) -> None:
 AGENT_SIGNIN_PROBE_PY = (
     "import json, subprocess, sys\n"
     "signed = []\n"
+    "import os\n"
+    "bindir = os.path.join(os.path.expanduser('~'), '.local', 'bin')\n"
     "for agent in sys.argv[1].split(','):\n"
     "    if agent == 'claude':\n"
-    "        argv = ['/usr/local/bin/claude', 'auth', 'status', '--json']\n"
+    "        argv = [os.path.join(bindir, 'claude'), 'auth', 'status', '--json']\n"
     "    elif agent == 'codex':\n"
-    "        argv = ['/usr/local/bin/codex', 'login', 'status']\n"
+    "        argv = [os.path.join(bindir, 'codex'), 'login', 'status']\n"
     "    elif agent == 'agy':\n"
-    "        argv = ['/usr/local/bin/agy', 'login', '--status']\n"
+    "        argv = [os.path.join(bindir, 'agy'), 'login', '--status']\n"
     "    else:\n"
     "        continue\n"
     "    try:\n"
@@ -4953,10 +5420,12 @@ def cmd_update(args: List[str]) -> Set[str]:
         die(f"Missing audited template: {lima_yaml}")
     if not contract_md.is_file():
         die(f"Missing escalation contract: {contract_md}")
+    guest_files = read_guest_files(skill_dir)
 
     state_root = get_state_root()
     with sbox_lock("base"):
         _cleanup_base_new()
+        guest_src_dir = ""
 
         old_int = signal.getsignal(signal.SIGINT)
         old_term = signal.getsignal(signal.SIGTERM)
@@ -4978,10 +5447,12 @@ def cmd_update(args: List[str]) -> Set[str]:
             yaml_text = prepare_lima_yaml_for_host(lima_yaml.read_text(encoding="utf-8"))
             write_atomic(lima_config, yaml_text, mode=0o600, dir_mode=0o700)
 
+            # The only host-to-guest copy: assets/guest, read-only, on this temporary VM only.
+            guest_src_dir, guest_args = stage_guest_files(guest_files, state_root)
             run_step(
                 "Creating temporary base VM",
                 lambda: _run_checked(
-                    ["limactl", "create", "--tty=false", "--name", "sbox-base-new", "--mount-none", lima_config],
+                    ["limactl", "create", "--tty=false", "--name", "sbox-base-new", "--mount-none", *guest_args, lima_config],
                     capture=True,
                 ),
             )
@@ -5008,10 +5479,12 @@ def cmd_update(args: List[str]) -> Set[str]:
                 'if [[ -z "$bin_path" ]] || [[ ! -x "$bin_path" ]]; then\n'
                 '  echo "ERROR: Agent binary \'$tool\' not found or not executable after install" >&2; exit 1\n'
                 'fi\n'
-                'if [[ "$bin_path" != "/usr/local/bin/$tool" ]]; then\n'
-                '  sudo ln -sf "$bin_path" "/usr/local/bin/$tool"\n'
+                '# Agents live in ~/.local/bin (first on PATH); no guest sudo is needed or available here.\n'
+                'mkdir -p "$HOME/.local/bin"\n'
+                'if [[ "$bin_path" != "$HOME/.local/bin/$tool" ]]; then\n'
+                '  ln -sf "$bin_path" "$HOME/.local/bin/$tool"\n'
                 'fi\n'
-                'test -x "/usr/local/bin/$tool"\n'
+                'test -x "$HOME/.local/bin/$tool"\n'
             )
             for agent in agents_clean.split(","):
                 cmd_str = install_cmds.get(agent)
@@ -5037,11 +5510,11 @@ def cmd_update(args: List[str]) -> Set[str]:
                 run_step(f"Installing {agent}", _install)
 
             ver_py = (
-                "import json, subprocess, sys\n"
+                "import json, os, subprocess, sys\n"
                 "out = {}\n"
                 "for tool in sys.argv[1].split(','):\n"
                 "    try:\n"
-                "        r = subprocess.run([f'/usr/local/bin/{tool}', '--version'], capture_output=True, text=True, timeout=5)\n"
+                "        r = subprocess.run([os.path.expanduser(f'~/.local/bin/{tool}'), '--version'], capture_output=True, text=True, timeout=5)\n"
                 "        ver = (r.stdout or r.stderr or '').strip().splitlines()\n"
                 "        out[tool] = ver[0] if ver else 'unknown'\n"
                 "    except Exception:\n"
@@ -5071,13 +5544,20 @@ def cmd_update(args: List[str]) -> Set[str]:
                 )
                 prep_script = (
                     '[[ -f /etc/agent-sandbox-provisioned ]] || { echo "ERROR: Missing /etc/agent-sandbox-provisioned sentinel in sbox-base-new" >&2; exit 1; }\n'
-                    'sudo apt-get clean\n'
-                    'sudo rm -rf /var/lib/apt/lists/*\n'
-                    'sudo systemctl stop docker || true\n'
-                    'sudo rm -f /var/lib/docker/engine-id /etc/docker/key.json\n'
+                    '# apt indexes are cleaned by first-boot provisioning; Docker is rootless (user-level state).\n'
+                    'systemctl --user stop docker.service >/dev/null 2>&1 || true\n'
+                    'rm -f "$HOME/.local/share/docker/engine-id" "$HOME/.config/docker/key.json"\n'
                 )
                 _run_checked(["limactl", "shell", "--tty=false", "sbox-base-new", "--", "bash", "-euo", "pipefail", "-c", prep_script], capture=True)
+                err = check_guest_build("sbox-base-new", guest_files)
+                if err:
+                    raise StepFailedError(err)
                 _run_checked(["limactl", "stop", "sbox-base-new"], capture=True)
+                # Clones copy the instance config, so the build mount must be gone before sealing.
+                err = drop_guest_build_mount("sbox-base-new", guest_src_dir, [])
+                if err:
+                    raise StepFailedError(err)
+                shutil.rmtree(guest_src_dir, ignore_errors=True)
 
             run_step("Preparing base image", _prep_image)
 
@@ -5156,6 +5636,8 @@ def cmd_update(args: List[str]) -> Set[str]:
             signal.signal(signal.SIGINT, old_int)
             signal.signal(signal.SIGTERM, old_term)
             _cleanup_base_new()
+            if guest_src_dir:
+                shutil.rmtree(guest_src_dir, ignore_errors=True)
 
     sys.stderr.write(f"Sealed clean base 'sbox-base-clean' (for --strict) and 'sbox-base' (for vm-dev) [agents: {agents_clean}].\n")
 
@@ -5892,6 +6374,7 @@ def install_runtime_assets(skill_dir: Path) -> None:
         state_root,
         rt,
         os.path.join(rt, "assets"),
+        os.path.join(rt, "assets", "guest"),
         os.path.join(rt, "references"),
         os.path.join(rt, "scripts"),
     ):
@@ -5899,6 +6382,9 @@ def install_runtime_assets(skill_dir: Path) -> None:
         os.chmod(sub, 0o700)
 
     _install_file_atomic(str(skill_dir / "assets" / "lima-dev.yaml"), os.path.join(rt, "assets", "lima-dev.yaml"), 0o600)
+    read_guest_files(skill_dir)  # dies if any guest component is missing
+    for name in GUEST_FILES:
+        _install_file_atomic(str(skill_dir / "assets" / "guest" / name), os.path.join(rt, "assets", "guest", name), 0o600)
     _install_file_atomic(str(skill_dir / "references" / "escalation-contract.md"), os.path.join(rt, "references", "escalation-contract.md"), 0o600)
     hook_src = skill_dir / "scripts" / "shell-hook.sh"
     if hook_src.is_file():
@@ -6433,7 +6919,7 @@ def cmd_uninstall(args: List[str]) -> None:
 
     managed_vms: List[str] = []
     if shutil.which("limactl"):
-        r = subprocess.run(["limactl", "list", "--json"], capture_output=True, text=True)
+        r = subprocess.run(lima_list_cmd(), capture_output=True, text=True)
         existing_vms = set()
         for line in r.stdout.splitlines():
             line = line.strip()
@@ -6553,7 +7039,7 @@ def cmd_list(args: List[str]) -> None:
 
     cfg = load_config(fail_closed_on_corrupt=False)
     home_real = canonicalize_dir(os.path.expanduser("~"))
-    r = subprocess.run(["limactl", "list", "--json"], capture_output=True, text=True)
+    r = subprocess.run(lima_list_cmd(), capture_output=True, text=True)
     rows: List[Tuple[str, str, str, str, str]] = []
     for line in r.stdout.splitlines():
         line = line.strip()
@@ -6796,7 +7282,10 @@ def cmd_refresh(args: List[str], mode_flag: str) -> None:
                 die("Refusing non-interactive refresh without -y/--yes.")
             sys.stderr.write(
                 f"Refreshing '{DEV_INSTANCE}' from 'sbox-base' will keep host workspace files intact, "
-                "but reset in-VM Docker volumes/images, mise caches, and VM-local state.\n"
+                "but reset mise caches and VM-local state.\n"
+                "Docker images, containers and volumes inside the VM are NOT kept. To keep an image, first run\n"
+                "  sbox exec docker save -o <mounted folder>/image.tar <image>\n"
+                "and afterwards 'sbox exec docker load -i <mounted folder>/image.tar'.\n"
                 f"Rebuild '{DEV_INSTANCE}' now? [y/N]: "
             )
             sys.stderr.flush()
@@ -7539,7 +8028,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import List, Optional, Sequence, Set
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 DEFAULT_STRICT = __DEFAULT_STRICT__
 DEFAULT_CPUS = __DEFAULT_CPUS__
@@ -7551,6 +8040,8 @@ MIN_LIMA_VERSION = __MIN_LIMA_REPR__
 
 LIMA_YAML_CONTENT = __LIMA_YAML_REPR__
 CONTRACT_MD_CONTENT = __CONTRACT_MD_REPR__
+# assets/guest, delivered read-only to the new VM's first boot only (see stage_guest_files)
+GUEST_FILES_CONTENT = __GUEST_FILES_REPR__
 
 NAME_RE = re.compile(__NAME_RE_PATTERN_REPR__)
 BASE_NAMES = __BASE_NAMES_REPR__
@@ -7674,15 +8165,29 @@ def main() -> None:
         subprocess.run(["limactl", "start", "--tty=false", instance_name], check=True)
     else:
         sys.stdout.write(f"Creating Lima sandbox '{instance_name}' (strict={int(strict)})...\\n")
-        subprocess.run(
-            [
-                "limactl", "create", "--tty=false", "--name", instance_name,
-                "--cpus", cpus, "--memory", memory, "--disk", disk,
-                *mount_args, lima_config,
-            ],
-            check=True,
-        )
-        subprocess.run(["limactl", "start", "--tty=false", instance_name], check=True)
+        guest_files = {name: data.encode("utf-8") for name, data in GUEST_FILES_CONTENT.items()}
+        guest_src_dir, guest_args = stage_guest_files(guest_files, state_root)
+        try:
+            subprocess.run(
+                [
+                    "limactl", "create", "--tty=false", "--name", instance_name,
+                    "--cpus", cpus, "--memory", memory, "--disk", disk,
+                    *mount_args, *guest_args, lima_config,
+                ],
+                check=True,
+            )
+            subprocess.run(["limactl", "start", "--tty=false", instance_name], check=True)
+            err = check_guest_build(instance_name, guest_files)
+            if err:
+                die(err)
+            # Drop the read-only build mount (keeping the workspace mounts), then boot for use.
+            subprocess.run(["limactl", "stop", "--tty=false", instance_name], check=True)
+            err = drop_guest_build_mount(instance_name, guest_src_dir, [m for m in mount_args if m != "--mount-only"])
+            if err:
+                die(err)
+            subprocess.run(["limactl", "start", "--tty=false", instance_name], check=True)
+        finally:
+            shutil.rmtree(guest_src_dir, ignore_errors=True)
 
     refresh_control_master(instance_name)
 
@@ -7729,6 +8234,11 @@ if __name__ == "__main__":
 '''
 
 _BOOTSTRAP_SHARED_FUNCS = (
+    lima_list_cmd,
+    stage_guest_files,
+    check_guest_build,
+    drop_guest_build_mount,
+    get_state_root,
     canonicalize_dir,
     validate_name,
     guard_not_base,
@@ -7761,6 +8271,8 @@ def render_bootstrap_script(
 ) -> str:
     lima_yaml_content = lima_yaml.read_text(encoding="utf-8")
     contract_md_content = contract_md.read_text(encoding="utf-8")
+    guest_files = read_guest_files(lima_yaml.parent.parent)
+    guest_content = {name: guest_files[name].decode("utf-8") for name in GUEST_FILES}
     shared_helpers = "\n\n".join(inspect.getsource(fn).rstrip() for fn in _BOOTSTRAP_SHARED_FUNCS)
     out = BOOTSTRAP_TEMPLATE
     replacements = {
@@ -7774,6 +8286,7 @@ def render_bootstrap_script(
         "__DEFAULT_WORKSPACES__": repr(list(workspaces)),
         "__LIMA_YAML_REPR__": repr(lima_yaml_content),
         "__CONTRACT_MD_REPR__": repr(contract_md_content),
+        "__GUEST_FILES_REPR__": repr(guest_content),
         "__NAME_RE_PATTERN_REPR__": repr(NAME_RE.pattern),
         "__BASE_NAMES_REPR__": repr(BASE_NAMES),
         "__DEV_INSTANCE_REPR__": repr(DEV_INSTANCE),
@@ -8347,6 +8860,8 @@ def main() -> int:
         return cmd_gate(sub_args)
     elif subcmd == "_broker":
         return cmd_broker(sub_args)
+    elif subcmd == "root":
+        return cmd_root(sub_args)
     else:
         die(f"Unknown subcommand: {subcmd} (run 'sbox --help' for usage)")
     return 0

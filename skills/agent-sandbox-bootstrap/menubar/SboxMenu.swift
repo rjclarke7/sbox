@@ -27,6 +27,9 @@ struct SboxStatus: Codable, Sendable, Equatable {
     let vmDiskGib: Int?
     let hostCpus: Int?
     let hostRamGib: Int?
+    let rootMode: String?
+    let rootUnlocked: Bool?
+    let rootExpiresIn: Int?
 
     var totalActiveSessions: Int {
         activeSshConnections + activeCliSessions
@@ -53,6 +56,9 @@ struct SboxStatus: Codable, Sendable, Equatable {
         case vmDiskGib = "vm_disk_gib"
         case hostCpus = "host_cpus"
         case hostRamGib = "host_ram_gib"
+        case rootMode = "root_mode"
+        case rootUnlocked = "root_unlocked"
+        case rootExpiresIn = "root_expires_in"
     }
 
     init(from decoder: Decoder) throws {
@@ -77,6 +83,9 @@ struct SboxStatus: Codable, Sendable, Equatable {
         vmDiskGib = try container.decodeIfPresent(Int.self, forKey: .vmDiskGib)
         hostCpus = try container.decodeIfPresent(Int.self, forKey: .hostCpus)
         hostRamGib = try container.decodeIfPresent(Int.self, forKey: .hostRamGib)
+        rootMode = try container.decodeIfPresent(String.self, forKey: .rootMode)
+        rootUnlocked = try container.decodeIfPresent(Bool.self, forKey: .rootUnlocked)
+        rootExpiresIn = try container.decodeIfPresent(Int.self, forKey: .rootExpiresIn)
     }
 }
 
@@ -1181,6 +1190,48 @@ final class SboxViewModel: ObservableObject {
             successToast: "sbox-dev is running",
             failureFallback: "Failed to wake sbox-dev."
         )
+    }
+
+    var rootUnlocked: Bool { status?.rootUnlocked ?? false }
+
+    var rootStateDescription: String {
+        guard status?.vmStatus == "Running" else { return "Locked (VM stopped)" }
+        if rootUnlocked {
+            let secs = status?.rootExpiresIn ?? 0
+            if secs > 0 {
+                let mins = (secs + 59) / 60
+                return "Unlocked · \(mins)m left"
+            }
+            return "Open"
+        }
+        return "Locked"
+    }
+
+    func setRootUnlocked(_ unlock: Bool) async {
+        if unlock {
+            let ok = await confirmFloatingAlert(
+                title: "Allow root access for 15 minutes?",
+                message: "While unlocked, agents in \(vmName) can run any root command (including modifying the guest firewall that blocks your local network). It locks automatically after 15 minutes.",
+                confirmTitle: "Allow for 15 min",
+                destructive: true
+            )
+            guard ok else { return }
+            await runSimpleAction(
+                ["root", "on"],
+                label: "Unlocking guest root…",
+                transition: "Unlocking root…",
+                successToast: "Guest root unlocked for 15m",
+                failureFallback: "Failed to unlock guest root."
+            )
+        } else {
+            await runSimpleAction(
+                ["root", "off"],
+                label: "Locking guest root…",
+                transition: "Locking root…",
+                successToast: "Guest root locked",
+                failureFallback: "Failed to lock guest root."
+            )
+        }
     }
 
     func sleepVM() async {
@@ -2499,6 +2550,44 @@ private struct StatusModule: View {
             }
             .padding(.horizontal, PaneMetrics.moduleInset)
             .padding(.vertical, 8)
+
+            if vmRunning {
+                Divider()
+                    .padding(.leading, PaneMetrics.moduleInset * 2 + PaneMetrics.statusIconDiameter)
+                    .padding(.trailing, PaneMetrics.moduleInset)
+
+                HStack(spacing: PaneMetrics.moduleInset) {
+                    ModuleIcon(
+                        systemImage: viewModel.rootUnlocked ? "key.fill" : "key",
+                        tint: viewModel.rootUnlocked ? .orange : nil,
+                        diameter: PaneMetrics.iconDiameter
+                    )
+                    .frame(width: PaneMetrics.statusIconDiameter)
+
+                    ModuleText(
+                        title: "Allow Root",
+                        subtitle: viewModel.rootStateDescription,
+                        subtitleIsWarning: viewModel.rootUnlocked
+                    )
+
+                    Spacer(minLength: 8)
+
+                    Toggle("Allow Root", isOn: Binding(
+                        get: { viewModel.rootUnlocked },
+                        set: { newValue in
+                            Task { await viewModel.setRootUnlocked(newValue) }
+                        }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .disabled(viewModel.isBusy || !viewModel.canControlSandbox)
+                    .help(viewModel.rootUnlocked
+                          ? "Lock guest sudo immediately."
+                          : "Temporarily allow guest sudo for 15 minutes (auto-locks).")
+                }
+                .padding(.horizontal, PaneMetrics.moduleInset)
+                .padding(.vertical, 8)
+            }
         }
         .moduleBackground()
     }
