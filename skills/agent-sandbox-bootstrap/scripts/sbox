@@ -34,6 +34,7 @@ import uuid
 SBOX_VERSION = "0.3.1"
 MIN_LIMA_VERSION = "2.3.0"
 ALLOWED_AGENTS = ("claude", "codex", "agy")
+ALL_AGENTS_STR = ",".join(ALLOWED_AGENTS)
 BASE_NAMES = ("sbox-base", "sbox-base-clean", "sbox-base-new", "sbox-base-next", "sbox-base-stage", "sbox-base-clean-stage")
 DEV_INSTANCE = "sbox-dev"
 # Guest root model sealed into bases and copied to instance meta. "root-toggle-v1": the guest
@@ -207,7 +208,7 @@ Global Switch, Mounts, Config & Status:
   sbox on | sbox off                      Enable or disable global sandboxing (stops sbox-dev when off)
   sbox status [--json]                    Show global state, enabled agents, sbox-dev status, sessions, mounts, and forwards
   sbox agents [list [--json] | set <list> [-y|--yes]]
-                                          View or update enabled coding agents (claude, codex, agy)
+                                          View or update host terminal & Menu Bar agent toggles (all 3 are installed in the VM)
   sbox mount [--] [dir] [--restart|--no-restart] [--json]
                                           Mount a host directory into sbox-dev
   sbox unmount [--] [dir] [--restart|--no-restart] [--json]
@@ -229,14 +230,14 @@ Port Forwarding & Lifecycle:
                                           Manage background SSH broker port forwards for sbox-dev
   sbox setup [--agents <list>] [--default-workspace <dir>] [--shell-hook|--no-shell-hook] [--no-menubar] [--restart|--no-restart]
                                           Non-interactive one-shot setup (install + update + sbox-dev; login happens on demand)
-  sbox update [--agents <list>] [--login|--no-login]
-                                          Build/rebuild and seal sbox-base (keeps existing agent sign-ins)
+  sbox update [--login|--no-login]        Build/rebuild and seal sbox-base with all 3 agents (keeps existing sign-ins)
   sbox login [agent...] [--auth <agent>=<mode>]...
                                           Sign enabled (or listed) agents into sbox-base and sync to sbox-dev. Asks
                                           which sign-in method to use per agent (claude: claudeai|console|sso; codex:
                                           chatgpt|device|api-key; agy: google). --auth picks one without asking
   sbox install [--agents <list>] [--no-shell-hook] [--no-menubar]
                                           Install sbox CLI, runtime assets, config.json, and optional shell hook
+                                          (--agents sets initial host terminal & Menu Bar toggles)
   sbox uninstall [-y|--yes]               Remove tracked sbox VMs, LaunchAgents, SSH block, CLI, state, and RC blocks
   sbox list                               List all sbox-* VMs, modes, status, disk, and workspace
   sbox [--strict|--vm-dev] refresh [-y|--yes] [--clean-auth]
@@ -2704,7 +2705,7 @@ def ensure_project_vm(mode: str, project_root: str) -> str:
                             raise StepFailedError("sbox-base is not Stopped; skipping lazy auth sync.")
                         _ensure_vm_running("sbox-base")
                         try:
-                            payload = _export_agent_auth("sbox-base", load_enabled_agents())
+                            payload = _export_agent_auth("sbox-base", ALL_AGENTS_STR)
                         finally:
                             subprocess.run(["limactl", "stop", "sbox-base"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     if payload:
@@ -2919,7 +2920,7 @@ def _ensure_dev_vm_locked(cfg: Optional[Dict[str, object]] = None) -> str:
                                 raise StepFailedError("sbox-base is not Stopped; skipping lazy auth sync.")
                             _ensure_vm_running("sbox-base")
                             try:
-                                payload = _export_agent_auth("sbox-base", load_enabled_agents())
+                                payload = _export_agent_auth("sbox-base", ALL_AGENTS_STR)
                             finally:
                                 subprocess.run(["limactl", "stop", "sbox-base"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                         if payload:
@@ -3137,12 +3138,11 @@ def cmd_agent(agent: str, args: List[str], mode_flag: str) -> int:
     mounts: List[str] = [str(m) for m in cfg["mounts"]]  # type: ignore[attr-defined]
     if is_path_mounted(pwd_canon, mounts) is None:
         die(f"Directory '{pwd_canon}' is not mounted in {DEV_INSTANCE}. Run 'sbox mount' or 'sbox --host {agent}'.")
-    # Sign in lazily via sbox-base (authoritative source of truth) when an enabled vm-dev agent
+    # Sign in lazily via sbox-base (authoritative source of truth) when a vm-dev agent
     # is known to be unsigned-in. Never run in --strict mode (sbox-base-clean stays zero-credential).
-    enabled_list = load_enabled_agents().split(",")
     seal_data = read_seal_data(os.path.join(get_state_root(), "sbox-base.seal"))
     raw_signed_in = seal_data.get("signed_in_agents") if isinstance(seal_data, dict) else None
-    if agent in enabled_list and agent in AGENT_LOGIN_MODES and isinstance(raw_signed_in, list) and agent not in raw_signed_in:
+    if agent in AGENT_LOGIN_MODES and isinstance(raw_signed_in, list) and agent not in raw_signed_in:
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             die(f"Agent '{agent}' is not signed in. Run 'sbox login {agent}' in an interactive terminal.")
         sys.stderr.write(f"  Agent '{agent}' is not signed in yet — starting sign-in...\n")
@@ -3800,7 +3800,7 @@ def cmd_status(args: List[str]) -> None:
     seal_data = read_seal_data(seal_file)
     signed_in_agents: Optional[List[str]] = None
     if isinstance(seal_data, dict) and isinstance(seal_data.get("signed_in_agents"), list):
-        signed_in_agents = [str(a) for a in seal_data["signed_in_agents"] if isinstance(a, str) and a in enabled_agents_list]
+        signed_in_agents = [str(a) for a in seal_data["signed_in_agents"] if isinstance(a, str) and a in ALLOWED_AGENTS]
     payload: Dict[str, object] = {
         "sbox_version": SBOX_VERSION,
         "enabled": bool(cfg["enabled"]),
@@ -4145,16 +4145,11 @@ def cmd_agents(args: List[str]) -> int:
         return 0
 
     raw_list: Optional[str] = None
-    no_login = False
-    assume_yes = False
     i = 0
     while i < len(rest):
         arg = rest[i]
-        if arg == "--no-login":
-            no_login = True
-            i += 1
-        elif arg in ("-y", "--yes"):
-            assume_yes = True
+        if arg in ("--no-login", "-y", "--yes"):
+            # Accepted as no-op compatibility aliases: all 3 agents are always installed, so toggling is instant.
             i += 1
         elif arg in ("-h", "--help"):
             usage()
@@ -4178,32 +4173,11 @@ def cmd_agents(args: List[str]) -> int:
     agents_clean = validate_agents_list(raw_list)
     prev_agents = load_enabled_agents().split(",")
     new_agents = agents_clean.split(",")
-    added = [a for a in new_agents if a not in prev_agents]
     save_enabled_agents(agents_clean)
 
-    if added:
-        cmd_update(["--agents", agents_clean, "--no-login"])
-        if not no_login:
-            sys.stderr.write(
-                f"Note: sign in to newly added agent(s) ({', '.join(added)}) by launching them or running 'sbox login {' '.join(added)}'.\n"
-            )
-        if lima_instance_status(DEV_INSTANCE) is not None:
-            cfg = load_config(fail_closed_on_corrupt=False)
-            if cfg.get("enabled") is False:
-                sys.stderr.write(
-                    f"Updated enabled agents ({agents_clean}) and base image. "
-                    "sbox is currently OFF; run 'sbox on && sbox refresh' when ready to rebuild sbox-dev.\n"
-                )
-            else:
-                refresh_args = ["-y"] if (assume_yes or _count_total_active_sessions() == 0) else []
-                cmd_refresh(refresh_args, "vm-dev")
-    else:
-        sys.stdout.write(f"Updated enabled agents: {agents_clean}\n")
-        if prev_agents != new_agents:
-            sys.stdout.write(
-                "Shell hooks updated immediately for new terminals. "
-                "Run 'sbox update' anytime if you also want to slim the base image.\n"
-            )
+    # All 3 agent binaries are always installed in the base VM, so toggling only updates
+    # host terminal hooks and Menu Bar button visibility (instant, no VM rebuild).
+    sys.stdout.write(f"Updated enabled agents: {agents_clean}\n")
     if prev_agents != new_agents:
         print_restart_sessions_notice()
     return 0
@@ -4581,7 +4555,7 @@ class _SboxBroker:
                 return
             _ensure_vm_running("sbox-base")
             try:
-                payload = _export_agent_auth("sbox-base", load_enabled_agents())
+                payload = _export_agent_auth("sbox-base", ALL_AGENTS_STR)
             finally:
                 subprocess.run(
                     ["limactl", "stop", "sbox-base"],
@@ -5433,10 +5407,11 @@ def cmd_update(args: List[str]) -> Set[str]:
         die("'sbox update --login' requires an interactive terminal (omit --login or run 'sbox login' interactively).")
 
     if agents_raw:
-        agents_clean = validate_agents_list(agents_raw)
-        save_enabled_agents(agents_clean)
-    else:
-        agents_clean = load_enabled_agents()
+        sys.stderr.write(
+            f"Note: '--agents' on 'sbox update' is a no-op; all agents ({ALL_AGENTS_STR}) are always installed. "
+            "Use 'sbox agents set' to control host terminal hooks and Menu Bar buttons.\n"
+        )
+    agents_clean = ALL_AGENTS_STR
 
     lima_version = check_lima_version()
     skill_dir = resolve_skill_dir()
@@ -6111,16 +6086,11 @@ def cmd_login(
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         die("'sbox login' requires an interactive terminal (run it in your shell to complete sign-in).")
 
-    agents_clean = load_enabled_agents()
-    enabled_list = agents_clean.split(",")
-    for agent in (*requested.keys(), *positional_agents):
-        if agent not in enabled_list:
-            die(f"Agent '{agent}' is not enabled; run 'sbox setup --agents ...' to enable it first.")
-
+    enabled_list = load_enabled_agents().split(",")
     target_filter: Optional[Sequence[str]] = only_agents if only_agents is not None else (positional_agents or None)
     login_agents = [
-        a for a in enabled_list
-        if a in AGENT_LOGIN_MODES and (target_filter is None or a in target_filter)
+        a for a in ALLOWED_AGENTS
+        if a in AGENT_LOGIN_MODES and (a in enabled_list if target_filter is None else a in target_filter)
     ]
     if target_filter is not None and not login_agents:
         sys.stderr.write("All enabled agents are already signed in; skipping sign-in. Run 'sbox login' to change one.\n")
@@ -6161,7 +6131,7 @@ def cmd_login(
                 prev_versions = {str(k): str(v) for k, v in prev_seal["agent_versions"].items()}
             prev_image_id = str(prev_seal.get("image_id") or "")
             if isinstance(prev_seal.get("signed_in_agents"), list):
-                next_signed_in = {str(a) for a in prev_seal["signed_in_agents"] if isinstance(a, str) and a in enabled_list and a in AGENT_LOGIN_MODES}
+                next_signed_in = {str(a) for a in prev_seal["signed_in_agents"] if isinstance(a, str) and a in AGENT_LOGIN_MODES}
 
         try:
             os.unlink(seal_file)
@@ -6233,7 +6203,7 @@ def cmd_login(
                     die("Failed to lock portForwards on 'sbox-base' after login; leaving unsealed.")
 
         write_seal(
-            seal_file, "sbox-base", agents_clean, prev_versions, lima_yaml, contract_md, lima_version,
+            seal_file, "sbox-base", ALL_AGENTS_STR, prev_versions, lima_yaml, contract_md, lima_version,
             image_id=prev_image_id, auth_id=new_auth_id, signed_in_agents=sorted(next_signed_in),
         )
         sys.stdout.write("Updated agent logins, locked port forwards, and re-sealed sbox-base.\n")
@@ -6652,7 +6622,7 @@ def cmd_setup(args: List[str]) -> None:
     step_num += 1
     sys.stderr.write(f"\n[{step_num}/{total_steps}] Building and sealing reusable base sandboxes (this may take 2-4 minutes)...\n")
     sys.stderr.flush()
-    signed_in = cmd_update(["--agents", agents_clean, "--no-login"])
+    signed_in = cmd_update(["--no-login"])
 
     step_num += 1
     sys.stderr.write(f"\n[{step_num}/{total_steps}] Creating & verifying shared sandbox '{DEV_INSTANCE}'...\n")

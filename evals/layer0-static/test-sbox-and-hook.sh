@@ -2752,7 +2752,15 @@ assert_contains "$SETUP_MB_TEXT" "sbox on" "sbox setup summary mentions sbox on"
 UI_STATUS_MB="$(env HOME="$SETUP_MB_HOME" AGENT_SANDBOX_STATE_ROOT="$SETUP_MB_STATE" LIMA_HOME="$SETUP_MB_LIMA" SBOX_NO_LAUNCHD=1 "$SBOX_BIN" ui status 2>&1 || true)"
 assert_contains "$UI_STATUS_MB" "broker supervised by SboxMenu.app" "sbox ui status reports broker supervised by SboxMenu.app"
 
-# 10. sbox agents (list --json, addition triggers update + sbox-dev refresh, removal fast-path)
+# 10. sbox agents (always-install-all-3: list --json, instant add/remove with zero VM rebuild, update --agents no-op)
+python3 - "$SETUP_STATE/sbox-base.seal" "$SETUP_STATE/sbox-base-clean.seal" <<'PY'
+import json, sys
+for p in sys.argv[1:]:
+    d = json.load(open(p))
+    assert d["agents"] == ["claude", "codex", "agy"], (p, d["agents"])
+PY
+pass "sbox setup --agents claude still seals all 3 agent binaries in sbox-base and sbox-base-clean"
+
 AGENTS_LIST_JSON="$(env HOME="$SETUP_HOME" AGENT_SANDBOX_STATE_ROOT="$SETUP_STATE" LIMA_HOME="$SETUP_LIMA" SBOX_NO_LAUNCHD=1 \
   PATH="$MOCK_BIN:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" "$SBOX_BIN" agents list --json)"
 python3 - "$AGENTS_LIST_JSON" <<'PY'
@@ -2771,20 +2779,33 @@ env HOME="$SETUP_HOME" AGENT_SANDBOX_STATE_ROOT="$SETUP_STATE" LIMA_HOME="$SETUP
   "$SBOX_BIN" agents set claude,agy --no-login -y </dev/null >"$AGENTS_ADD_OUT" 2>&1 || AGENTS_ADD_RC=$?
 assert_eq "0" "$AGENTS_ADD_RC" "sbox agents set claude,agy --no-login -y exits 0"
 assert_eq "claude,agy" "$(cat "$SETUP_STATE/enabled-agents")" "sbox agents set persisted claude,agy"
-ADD_LOG="$(cat "$MOCK_LIMA_LOG")"
-assert_contains "$ADD_LOG" "sbox-base-new" "sbox agents set (added agy) triggered base update"
-assert_contains "$ADD_LOG" "sbox-base sbox-dev" "sbox agents set (added agy) triggered sbox-dev refresh"
+assert_eq "" "$(cat "$MOCK_LIMA_LOG")" "sbox agents set (added agy) is instant with zero VM rebuild or refresh"
+assert_contains "$(cat "$AGENTS_ADD_OUT")" "Updated enabled agents: claude,agy" "sbox agents set addition prints confirmation"
 
 : > "$MOCK_LIMA_LOG"
 AGENTS_RM_RC=0
 AGENTS_RM_OUT="$(env HOME="$SETUP_HOME" AGENT_SANDBOX_STATE_ROOT="$SETUP_STATE" LIMA_HOME="$SETUP_LIMA" SBOX_NO_LAUNCHD=1 \
   MOCK_LIMA_LOG="$MOCK_LIMA_LOG" PATH="$MOCK_BIN:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" \
   "$SBOX_BIN" agents set agy </dev/null 2>&1)" || AGENTS_RM_RC=$?
-assert_eq "0" "$AGENTS_RM_RC" "sbox agents set agy (removal fast-path) exits 0"
+assert_eq "0" "$AGENTS_RM_RC" "sbox agents set agy exits 0"
 assert_eq "agy" "$(cat "$SETUP_STATE/enabled-agents")" "sbox agents set persisted agy"
-assert_eq "" "$(cat "$MOCK_LIMA_LOG")" "sbox agents set removal fast-path skips base rebuild and VM refresh"
+assert_eq "" "$(cat "$MOCK_LIMA_LOG")" "sbox agents set removal is instant with zero VM rebuild or refresh"
 assert_contains "$AGENTS_RM_OUT" "Updated enabled agents: agy" "sbox agents set removal prints confirmation"
-assert_contains "$AGENTS_RM_OUT" "sbox update" "sbox agents set removal notes optional sbox update"
+
+UPD_AGENTS_OUT="$TMP_ROOT/update-agents.out"
+UPD_AGENTS_RC=0
+env HOME="$SETUP_HOME" AGENT_SANDBOX_STATE_ROOT="$SETUP_STATE" LIMA_HOME="$SETUP_LIMA" SBOX_NO_LAUNCHD=1 \
+  MOCK_LIMA_LOG="$MOCK_LIMA_LOG" PATH="$MOCK_BIN:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" \
+  "$SBOX_BIN" update --agents claude </dev/null >"$UPD_AGENTS_OUT" 2>&1 || UPD_AGENTS_RC=$?
+assert_eq "0" "$UPD_AGENTS_RC" "sbox update --agents claude succeeds as a no-op"
+assert_eq "agy" "$(cat "$SETUP_STATE/enabled-agents")" "sbox update --agents does not overwrite enabled-agents"
+assert_contains "$(cat "$UPD_AGENTS_OUT")" "no-op" "sbox update --agents prints no-op note"
+python3 - "$SETUP_STATE/sbox-base.seal" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["agents"] == ["claude", "codex", "agy"], d
+PY
+pass "sbox update --agents claude still seals all 3 agents"
 
 SETUP_STATUS_JSON="$(env HOME="$SETUP_HOME" AGENT_SANDBOX_STATE_ROOT="$SETUP_STATE" LIMA_HOME="$SETUP_LIMA" SBOX_NO_LAUNCHD=1 \
   PATH="$MOCK_BIN:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" "$SBOX_BIN" status --json)"

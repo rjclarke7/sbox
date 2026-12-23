@@ -132,7 +132,7 @@ skills/agent-sandbox-bootstrap/scripts/sbox export-script --out /tmp/sbox-bootst
 | :--- | :--- |
 | `sbox on` / `sbox off` | Turn global sandboxing ON or OFF (stopping `sbox-dev` and closing broker SSH/forwards when OFF) |
 | `sbox status [--json]` | Show global ON/OFF state, enabled agents, `sbox-dev` status/resources, active SSH/CLI sessions, mounts, and forwards |
-| `sbox agents [list \| set <list>]` | View or change enabled coding agents (`claude`, `codex`, `agy`) without re-running full setup |
+| `sbox agents [list \| set <list>]` | View or toggle which coding agents (`claude`, `codex`, `agy`) appear in host terminal hooks and Menu Bar buttons (all 3 are always installed in the VM; instant, no rebuild) |
 | `sbox mount [dir]` / `sbox unmount [dir]` | Add or remove a host folder from `sbox-dev`. If `sbox-dev` is running this restarts it, which **ends every session in it**: `--restart` does so without asking, `--no-restart` saves nothing and exits (code 25) so you can retry later. `sbox mounts` lists all |
 | `sbox config [opts]` | View or update `--default-workspace`, `--idle-timeout`, `--cpus`, `--memory`, `--disk`, or `--broker-port` (`--json` supported) |
 | `sbox ui [start\|stop\|rebuild\|status]` | Manage the native SwiftUI Menu Bar app (`SboxMenu.app`) |

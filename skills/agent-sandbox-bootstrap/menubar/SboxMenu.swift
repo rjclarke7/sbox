@@ -164,7 +164,6 @@ enum TerminalAction: Sendable {
     case update
     case refresh
     case uninstall
-    case setAgents([String])
     case strictExportPatch(name: String)
     case strictCreate(folderPath: String)
 
@@ -188,10 +187,6 @@ enum TerminalAction: Sendable {
             return ["refresh"]
         case .uninstall:
             return ["uninstall"]
-        case .setAgents(let agents):
-            let allowed: Set<String> = ["claude", "codex", "agy"]
-            guard !agents.isEmpty, agents.allSatisfy({ allowed.contains($0) }) else { return nil }
-            return ["agents", "set", agents.joined(separator: ",")]
         case .strictExportPatch(let name):
             guard SboxViewModel.isValidStrictName(name) else { return nil }
             return ["--strict", "export-patch", "--name", name]
@@ -1428,14 +1423,21 @@ final class SboxViewModel: ObservableObject {
 
     // MARK: Settings & Configuration
 
-    func applyAgentChanges() {
+    func applyAgentChanges() async {
         let agents = orderedDraftAgents
         guard !agents.isEmpty else {
             errorMessage = "Select at least one agent."
             return
         }
-        hasEditedAgents = false
-        openInTerminal(.setAgents(agents))
+        let ok = await runSimpleAction(
+            ["agents", "set", agents.joined(separator: ",")],
+            label: "Updating enabled agents…",
+            successToast: "Updated agents (open new terminals to apply)",
+            failureFallback: "Failed to update enabled agents."
+        )
+        if ok {
+            hasEditedAgents = false
+        }
     }
 
     func revertAgentChanges() {
@@ -3673,19 +3675,19 @@ private struct AgentsSettingsView: View {
 
                 if viewModel.hasAgentChanges {
                     PendingChangesRow(
-                        applyTitle: "Apply Changes…",
+                        applyTitle: "Apply Changes",
                         canApply: !viewModel.draftAgents.isEmpty && !viewModel.isBusy,
                         revert: { viewModel.revertAgentChanges() },
-                        apply: { viewModel.applyAgentChanges() }
+                        apply: { Task { await viewModel.applyAgentChanges() } }
                     )
                     .disabled(viewModel.isBusy)
                 }
             } header: {
-                Text("Installed in \(viewModel.vmName)")
+                Text("Shown in Terminal & Menu Bar")
             } footer: {
                 Text(viewModel.draftAgents.isEmpty
                      ? "Select at least one agent."
-                     : "Newly enabled agents install into the base image. Sign in here or on first launch.")
+                     : "All agents are installed in \(viewModel.vmName). Switches control host terminal commands and Menu Bar buttons.")
                     .foregroundStyle(viewModel.draftAgents.isEmpty ? Color.orange : Color.secondary)
             }
 
