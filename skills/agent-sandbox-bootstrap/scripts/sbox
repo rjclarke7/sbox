@@ -1750,7 +1750,7 @@ def sync_ssh_config(mode: str, cfg: Optional[Dict[str, object]] = None) -> None:
         "  IdentityAgent none",
         "  ForwardX11 no",
         "  ForwardX11Trusted no",
-        "  ClearAllForwardings yes",
+        "  ClearAllForwardings no",
         "  SendEnv -*",
         "  ProxyCommand none",
         "  ProxyJump none",
@@ -6681,13 +6681,13 @@ def cmd_setup(args: List[str]) -> None:
     if not no_menubar and cfg.get("menubar_enabled", True):
         sys.stderr.write(
             "  Menu Bar padlock:  Look for the 🔒 icon in the top bar for global On/Off,\n"
-            "                     Mount Folder…, Open Antigravity, Port Forwarding, and Status.\n"
+            "                     Mount Folder…, agent/app launchers, Port Forwarding, and Status.\n"
         )
     sys.stderr.write(f"  Default workspace: {dw_real} (always mounted & mirrored inside sbox-dev)\n")
     if not no_menubar and cfg.get("menubar_enabled", True):
-        sys.stderr.write("  Antigravity / IDE: Click 'Open Antigravity' in the Menu Bar, or connect Remote-SSH to Host sbox.\n")
+        sys.stderr.write("  Apps / IDEs:       Launch an app from the Menu Bar, or connect Remote-SSH to Host sbox.\n")
     else:
-        sys.stderr.write("  Antigravity / IDE: Connect Remote-SSH to Host sbox (configured in ~/.ssh/config).\n")
+        sys.stderr.write("  Apps / IDEs:       Connect Remote-SSH to Host sbox (configured in ~/.ssh/config).\n")
     if shell_hook_opt:
         sys.stderr.write(
             f"  Terminal:          Open a new terminal tab for the shell hook, then run '{first_agent}' in any project\n"

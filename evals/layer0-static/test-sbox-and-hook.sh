@@ -1444,7 +1444,7 @@ for directive in (
     "  IdentityAgent none",
     "  ForwardX11 no",
     "  ForwardX11Trusted no",
-    "  ClearAllForwardings yes",
+    "  ClearAllForwardings no",
     "  SendEnv -*",
     "  ProxyCommand none",
     "  ProxyJump none",
