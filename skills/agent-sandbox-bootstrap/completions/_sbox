@@ -187,17 +187,19 @@ _sbox() {
       ;;
     setup)
       _arguments \
-        '--agents[Comma-separated enabled agents]:agents:(claude codex agy claude,codex claude,agy codex,agy claude,codex,agy)' \
+        '--agents[Comma-separated host terminal & Menu Bar agent toggles]:agents:(claude codex agy claude,codex claude,agy codex,agy claude,codex,agy)' \
         '--default-workspace[Default sandbox workspace directory]:directory:_files -/' \
         '--shell-hook[Enable interactive terminal prompt]' \
         '--no-shell-hook[Skip interactive terminal prompt]' \
-        '--no-login[Skip sign-in step]' \
+        '--no-login[No-op (kept for compatibility; setup no longer runs inline login)]' \
         '--no-menubar[Skip SboxMenu.app setup]' \
+        '--restart[Restart sbox-dev without prompting if default workspace changes]' \
+        '--no-restart[Abort without restarting sbox-dev if default workspace changes]' \
         '(-h --help)'{-h,--help}'[Show help]'
       ;;
     update)
       _arguments \
-        '--agents[Comma-separated enabled agents]:agents:(claude codex agy claude,codex claude,agy codex,agy claude,codex,agy)' \
+        '--agents[No-op (all 3 agents are always installed in the VM)]:agents:(claude codex agy claude,codex claude,agy codex,agy claude,codex,agy)' \
         '--login[Run login after update]' \
         '--no-login[Skip login after update]' \
         '(-h --help)'{-h,--help}'[Show help]'
@@ -214,7 +216,7 @@ _sbox() {
       ;;
     install)
       _arguments \
-        '--agents[Comma-separated enabled agents]:agents:(claude codex agy claude,codex claude,agy codex,agy claude,codex,agy)' \
+        '--agents[Comma-separated host terminal & Menu Bar agent toggles]:agents:(claude codex agy claude,codex claude,agy codex,agy claude,codex,agy)' \
         '--no-shell-hook[Skip terminal prompt setup]' \
         '(-h --help)'{-h,--help}'[Show help]'
       ;;

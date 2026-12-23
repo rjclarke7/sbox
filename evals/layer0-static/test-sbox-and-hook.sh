@@ -1444,7 +1444,7 @@ for directive in (
     "  IdentityAgent none",
     "  ForwardX11 no",
     "  ForwardX11Trusted no",
-    "  ClearAllForwardings yes",
+    "  ClearAllForwardings no",
     "  SendEnv -*",
     "  ProxyCommand none",
     "  ProxyJump none",
@@ -2554,19 +2554,59 @@ else
   fail "Homebrew sbox uninstall did not clean state or print brew reminder: $HB_UNINST_OUT"
 fi
 
-# 8. sbox setup (non-TTY fail-closed, non-interactive flags, interactive PTY multiselect + cancel)
+# 8. sbox setup (non-interactive by default, zero prompts, no inline login, lazy login on launch)
+SETUP_DEF_HOME="$TMP_ROOT/setup-def-home"
+SETUP_DEF_STATE="$TMP_ROOT/setup-def-state"
+SETUP_DEF_LIMA="$TMP_ROOT/setup-def-lima"
+mkdir -p "$SETUP_DEF_HOME" "$SETUP_DEF_LIMA"
+: > "$MOCK_LIMA_LOG"
+SETUP_DEF_OUT="$TMP_ROOT/setup-def.out"
+if env HOME="$SETUP_DEF_HOME" AGENT_SANDBOX_STATE_ROOT="$SETUP_DEF_STATE" LIMA_HOME="$SETUP_DEF_LIMA" SBOX_NO_LAUNCHD=1 \
+     MOCK_LIMA_LOG="$MOCK_LIMA_LOG" PATH="$MOCK_BIN:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" \
+     "$SBOX_BIN" setup --no-menubar </dev/null >"$SETUP_DEF_OUT" 2>&1 && \
+   [[ "$(cat "$SETUP_DEF_STATE/enabled-agents")" == "claude,codex,agy" ]] && \
+   [[ -d "$SETUP_DEF_HOME/sbox-workspace" ]] && \
+   [[ -f "$SETUP_DEF_HOME/.zshrc" ]] && \
+   [[ -f "$SETUP_DEF_STATE/sbox-base.seal" ]] && \
+   [[ -f "$SETUP_DEF_STATE/sbox-base-clean.seal" ]] && \
+   [[ -d "$SETUP_DEF_LIMA/sbox-dev" ]]; then
+  pass "sbox setup runs non-interactively with defaults (all agents, default workspace, shell hook, no inline login)"
+else
+  fail "sbox setup default non-interactive run failed (output: $(cat "$SETUP_DEF_OUT" 2>/dev/null || true))"
+fi
+assert_not_contains "$(cat "$MOCK_LIMA_LOG")" "1455" "sbox setup never unlocks sbox-base for inline login"
+assert_contains "$(cat "$SETUP_DEF_OUT" 2>/dev/null || true)" "sbox login" "sbox setup summary mentions sbox login / first-launch sign-in"
+
+python3 - "$SETUP_DEF_STATE/sbox-base.seal" "$SETUP_DEF_STATE/sbox-base-clean.seal" <<'PY'
+import json, sys
+for p in sys.argv[1:]:
+    d = json.load(open(p))
+    assert d.get("signed_in_agents") == [], (p, d)
+PY
+pass "sbox setup writes signed_in_agents=[] to both sbox-base and sbox-base-clean seals"
+
+# Lazy login on non-TTY launch fails fast when agent is not in signed_in_agents
+LAZY_OUT="$TMP_ROOT/lazy-login.out"
+LAZY_RC=0
+(cd "$SETUP_DEF_HOME/sbox-workspace" && env HOME="$SETUP_DEF_HOME" AGENT_SANDBOX_STATE_ROOT="$SETUP_DEF_STATE" LIMA_HOME="$SETUP_DEF_LIMA" SBOX_NO_LAUNCHD=1 \
+  MOCK_LIMA_LOG="$MOCK_LIMA_LOG" PATH="$MOCK_BIN:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" \
+  "$SBOX_BIN" claude </dev/null >"$LAZY_OUT" 2>&1) || LAZY_RC=$?
+assert_eq "1" "$LAZY_RC" "sbox claude fails fast in non-TTY mode when not signed in"
+assert_contains "$(cat "$LAZY_OUT" 2>/dev/null || true)" "sbox login claude" "sbox claude tells user to run sbox login claude"
+
+SETUP_DEF_STATUS_JSON="$(env HOME="$SETUP_DEF_HOME" AGENT_SANDBOX_STATE_ROOT="$SETUP_DEF_STATE" LIMA_HOME="$SETUP_DEF_LIMA" SBOX_NO_LAUNCHD=1 \
+  PATH="$MOCK_BIN:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" "$SBOX_BIN" status --json)"
+python3 - "$SETUP_DEF_STATUS_JSON" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d.get("signed_in_agents") == [], d
+PY
+pass "sbox status --json exposes signed_in_agents from sbox-base.seal"
+
 SETUP_HOME="$TMP_ROOT/setup-home"
 SETUP_STATE="$TMP_ROOT/setup-state"
 SETUP_LIMA="$TMP_ROOT/setup-lima"
 mkdir -p "$SETUP_HOME" "$SETUP_LIMA"
-
-if ! env HOME="$SETUP_HOME" AGENT_SANDBOX_STATE_ROOT="$SETUP_STATE" LIMA_HOME="$SETUP_LIMA" SBOX_NO_LAUNCHD=1 \
-     MOCK_LIMA_LOG="$MOCK_LIMA_LOG" PATH="$MOCK_BIN:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" \
-     "$SBOX_BIN" setup </dev/null >/dev/null 2>&1; then
-  pass "sbox setup fails fast in non-TTY mode when interactive prompts are required"
-else
-  fail "sbox setup should fail in non-TTY mode without --agents/--no-shell-hook/--no-login"
-fi
 
 : > "$MOCK_LIMA_LOG"
 SETUP_NOMB_OUT="$TMP_ROOT/setup-nomb.out"
@@ -2589,184 +2629,24 @@ assert_contains "$SETUP_NOMB_TEXT" "Host sbox" "sbox setup (--no-menubar) summar
 assert_contains "$SETUP_NOMB_TEXT" "sbox mount" "sbox setup (--no-menubar) summary mentions sbox mount"
 assert_contains "$SETUP_NOMB_TEXT" "sbox on" "sbox setup (--no-menubar) summary mentions sbox on"
 
-# Interactive PTY multiselect: Down (codex), Space (uncheck codex), Enter (confirm claude,agy), Enter (default ws), 'n\n' (skip shell hook)
-SETUP_PTY_HOME="$TMP_ROOT/setup-pty-home"
-SETUP_PTY_STATE="$TMP_ROOT/setup-pty-state"
-SETUP_PTY_LIMA="$TMP_ROOT/setup-pty-lima"
-mkdir -p "$SETUP_PTY_HOME" "$SETUP_PTY_LIMA"
-SETUP_PTY_RC=0
-python3 - "$SBOX_BIN" "$SETUP_PTY_HOME" "$SETUP_PTY_STATE" "$SETUP_PTY_LIMA" "$MOCK_BIN" "$MOCK_LIMA_LOG" <<'PY' || SETUP_PTY_RC=$?
-import fcntl, os, pty, select, struct, subprocess, sys, termios, time
-
-sbox_bin, home, state, lima_home, mock_bin, lima_log = sys.argv[1:7]
-master, slave = pty.openpty()
-fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-env = {
-    "HOME": home,
-    "AGENT_SANDBOX_STATE_ROOT": state,
-    "LIMA_HOME": lima_home,
-    "SBOX_NO_LAUNCHD": "1",
-    "MOCK_LIMA_LOG": lima_log,
-    "PATH": f"{mock_bin}:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
-    "TERM": "xterm-256color",
-    "NO_COLOR": "1",
-}
-p = subprocess.Popen(
-    [sbox_bin, "setup", "--no-login", "--no-menubar"],
-    stdin=slave, stdout=slave, stderr=slave, close_fds=True, env=env,
-)
-os.close(slave)
-
-buf = bytearray()
-def wait_for(needle: bytes, timeout: float = 5.0) -> bool:
-    end = time.time() + timeout
-    while time.time() < end:
-        r, _, _ = select.select([master], [], [], 0.1)
-        if r:
-            try:
-                chunk = os.read(master, 4096)
-            except OSError:
-                break
-            if not chunk:
-                break
-            buf.extend(chunk)
-            if needle in buf:
-                return True
-        if p.poll() is not None:
-            break
-    return needle in buf
-
-assert wait_for(b"Select coding agents"), f"Missing multiselect prompt: {buf!r}"
-os.write(master, b"\x1b[B \r")
-assert wait_for(b"Default sandbox workspace"), f"Missing default workspace prompt: {buf!r}"
-os.write(master, b"\n")
-assert wait_for(b"Enable interactive sandbox prompt"), f"Missing shell-hook prompt: {buf!r}"
-assert b"\x1b[6A\r" in buf, f"Expected 6-row cursor-up redraw on 80-col PTY, got: {buf!r}"
-os.write(master, b"n\n")
-
-while True:
-    r, _, _ = select.select([master], [], [], 0.5)
-    if not r:
-        if p.poll() is not None:
-            break
-        continue
-    try:
-        chunk = os.read(master, 4096)
-    except OSError:
-        break
-    if not chunk:
-        break
-    buf.extend(chunk)
-os.close(master)
-rc = p.wait(timeout=10)
-sys.exit(rc)
-PY
-assert_eq "0" "$SETUP_PTY_RC" "sbox setup interactive PTY multiselect exits 0"
-assert_eq "claude,agy" "$(cat "$SETUP_PTY_STATE/enabled-agents" 2>/dev/null || true)" "sbox setup interactive multiselect saved toggled agents (claude,agy)"
-if [[ -f "$SETUP_PTY_STATE/sbox-base.seal" ]] && [[ -f "$SETUP_PTY_STATE/sbox-base-clean.seal" ]] && [[ -d "$SETUP_PTY_LIMA/sbox-dev" ]] && [[ ! -e "$SETUP_PTY_HOME/.zshrc" ]]; then
-  pass "sbox setup interactive PTY completed install + update + sbox-dev and respected shell-hook=n"
-else
-  fail "sbox setup interactive PTY did not complete seals/sbox-dev or unexpectedly edited .zshrc"
-fi
-
-# sbox setup skips login step completely when all enabled agents' sign-ins were carried over
-printf 'CARRIED-AUTH' > "$SETUP_PTY_LIMA/sbox-base/auth_payload"
+# Re-running sbox setup with carried-over sign-ins records signed_in_agents without unlocking login ports
+printf 'CARRIED-AUTH' > "$SETUP_DEF_LIMA/sbox-base/auth_payload"
 : > "$MOCK_LIMA_LOG"
-SETUP_SKIP_RC=0
-python3 - "$SBOX_BIN" "$SETUP_PTY_HOME" "$SETUP_PTY_STATE" "$SETUP_PTY_LIMA" "$MOCK_BIN" "$MOCK_LIMA_LOG" <<'PY' || SETUP_SKIP_RC=$?
-import os, pty, select, subprocess, sys
-sbox_bin, home, state, lima_home, mock_bin, lima_log = sys.argv[1:7]
-master, slave = pty.openpty()
-env = {
-    "HOME": home,
-    "AGENT_SANDBOX_STATE_ROOT": state,
-    "LIMA_HOME": lima_home,
-    "SBOX_NO_LAUNCHD": "1",
-    "MOCK_LIMA_LOG": lima_log,
-    "MOCK_LIMA_SIGNED_IN_JSON": '["claude","agy"]',
-    "PATH": f"{mock_bin}:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
-    "TERM": "xterm-256color",
-    "NO_COLOR": "1",
-}
-p = subprocess.Popen(
-    [sbox_bin, "setup", "--agents", "claude,agy", "--default-workspace", f"{home}/sbox-workspace", "--no-shell-hook", "--no-menubar"],
-    stdin=slave, stdout=slave, stderr=slave, close_fds=True, env=env,
-)
-os.close(slave)
-while True:
-    r, _, _ = select.select([master], [], [], 2.0)
-    if not r:
-        if p.poll() is not None:
-            break
-        continue
-    try:
-        if not os.read(master, 4096):
-            break
-    except OSError:
-        break
-os.close(master)
-sys.exit(p.wait(timeout=10))
+SETUP_CARRY_RC=0
+env HOME="$SETUP_DEF_HOME" AGENT_SANDBOX_STATE_ROOT="$SETUP_DEF_STATE" LIMA_HOME="$SETUP_DEF_LIMA" SBOX_NO_LAUNCHD=1 \
+  MOCK_LIMA_LOG="$MOCK_LIMA_LOG" MOCK_LIMA_SIGNED_IN_JSON='["claude","agy"]' \
+  PATH="$MOCK_BIN:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" \
+  "$SBOX_BIN" setup --agents claude,agy --no-shell-hook --no-menubar </dev/null >/dev/null 2>&1 || SETUP_CARRY_RC=$?
+assert_eq "0" "$SETUP_CARRY_RC" "sbox setup re-run with carried-over sign-ins exits 0"
+assert_not_contains "$(cat "$MOCK_LIMA_LOG")" "1455" "sbox setup does not unlock sbox-base for login on re-run"
+python3 - "$SETUP_DEF_STATE/sbox-base.seal" "$SETUP_DEF_STATE/sbox-base-clean.seal" <<'PY'
+import json, sys
+base = json.load(open(sys.argv[1]))
+clean = json.load(open(sys.argv[2]))
+assert base.get("signed_in_agents") == ["agy", "claude"], base
+assert clean.get("signed_in_agents") == [], clean
 PY
-assert_eq "0" "$SETUP_SKIP_RC" "sbox setup skips login when all enabled agents were carried over"
-assert_not_contains "$(cat "$MOCK_LIMA_LOG")" "1455" "sbox setup did not unlock sbox-base for login when all sign-ins carried over"
-
-# Interactive PTY cancel (Ctrl-C) exits 130 without writing state
-SETUP_CANCEL_HOME="$TMP_ROOT/setup-cancel-home"
-SETUP_CANCEL_STATE="$TMP_ROOT/setup-cancel-state"
-mkdir -p "$SETUP_CANCEL_HOME"
-SETUP_CANCEL_RC=0
-python3 - "$SBOX_BIN" "$SETUP_CANCEL_HOME" "$SETUP_CANCEL_STATE" "$SETUP_PTY_LIMA" "$MOCK_BIN" "$MOCK_LIMA_LOG" <<'PY' || SETUP_CANCEL_RC=$?
-import os, pty, select, subprocess, sys, time
-
-sbox_bin, home, state, lima_home, mock_bin, lima_log = sys.argv[1:7]
-master, slave = pty.openpty()
-env = {
-    "HOME": home,
-    "AGENT_SANDBOX_STATE_ROOT": state,
-    "LIMA_HOME": lima_home,
-    "SBOX_NO_LAUNCHD": "1",
-    "MOCK_LIMA_LOG": lima_log,
-    "PATH": f"{mock_bin}:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
-    "TERM": "xterm-256color",
-    "NO_COLOR": "1",
-}
-p = subprocess.Popen(
-    [sbox_bin, "setup", "--no-login", "--no-menubar"],
-    stdin=slave, stdout=slave, stderr=slave, close_fds=True, env=env,
-)
-os.close(slave)
-buf = bytearray()
-end = time.time() + 5.0
-while time.time() < end:
-    r, _, _ = select.select([master], [], [], 0.1)
-    if r:
-        try:
-            chunk = os.read(master, 4096)
-        except OSError:
-            break
-        if not chunk:
-            break
-        buf.extend(chunk)
-        if b"Select coding agents" in buf:
-            break
-os.write(master, b"\x03")
-while p.poll() is None:
-    r, _, _ = select.select([master], [], [], 0.2)
-    if r:
-        try:
-            if not os.read(master, 4096):
-                break
-        except OSError:
-            break
-os.close(master)
-sys.exit(p.wait(timeout=5))
-PY
-assert_eq "130" "$SETUP_CANCEL_RC" "sbox setup interactive PTY Ctrl-C exits 130"
-if [[ ! -e "$SETUP_CANCEL_STATE" ]]; then
-  pass "sbox setup cancelled via Ctrl-C leaves zero state behind"
-else
-  fail "sbox setup cancelled via Ctrl-C unexpectedly created state dir"
-fi
+pass "sbox setup records carried-over signed_in_agents in sbox-base.seal and keeps sbox-base-clean.seal empty"
 
 # 9. OAuth URL allowlist, unified agy GUI seeding, single-LaunchAgent consolidation & rich setup summary
 if python3 - "$SBOX_BIN" "$TMP_ROOT" <<'PY'
@@ -2872,7 +2752,15 @@ assert_contains "$SETUP_MB_TEXT" "sbox on" "sbox setup summary mentions sbox on"
 UI_STATUS_MB="$(env HOME="$SETUP_MB_HOME" AGENT_SANDBOX_STATE_ROOT="$SETUP_MB_STATE" LIMA_HOME="$SETUP_MB_LIMA" SBOX_NO_LAUNCHD=1 "$SBOX_BIN" ui status 2>&1 || true)"
 assert_contains "$UI_STATUS_MB" "broker supervised by SboxMenu.app" "sbox ui status reports broker supervised by SboxMenu.app"
 
-# 10. sbox agents (list --json, addition triggers update + sbox-dev refresh, removal fast-path)
+# 10. sbox agents (always-install-all-3: list --json, instant add/remove with zero VM rebuild, update --agents no-op)
+python3 - "$SETUP_STATE/sbox-base.seal" "$SETUP_STATE/sbox-base-clean.seal" <<'PY'
+import json, sys
+for p in sys.argv[1:]:
+    d = json.load(open(p))
+    assert d["agents"] == ["claude", "codex", "agy"], (p, d["agents"])
+PY
+pass "sbox setup --agents claude still seals all 3 agent binaries in sbox-base and sbox-base-clean"
+
 AGENTS_LIST_JSON="$(env HOME="$SETUP_HOME" AGENT_SANDBOX_STATE_ROOT="$SETUP_STATE" LIMA_HOME="$SETUP_LIMA" SBOX_NO_LAUNCHD=1 \
   PATH="$MOCK_BIN:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" "$SBOX_BIN" agents list --json)"
 python3 - "$AGENTS_LIST_JSON" <<'PY'
@@ -2891,20 +2779,33 @@ env HOME="$SETUP_HOME" AGENT_SANDBOX_STATE_ROOT="$SETUP_STATE" LIMA_HOME="$SETUP
   "$SBOX_BIN" agents set claude,agy --no-login -y </dev/null >"$AGENTS_ADD_OUT" 2>&1 || AGENTS_ADD_RC=$?
 assert_eq "0" "$AGENTS_ADD_RC" "sbox agents set claude,agy --no-login -y exits 0"
 assert_eq "claude,agy" "$(cat "$SETUP_STATE/enabled-agents")" "sbox agents set persisted claude,agy"
-ADD_LOG="$(cat "$MOCK_LIMA_LOG")"
-assert_contains "$ADD_LOG" "sbox-base-new" "sbox agents set (added agy) triggered base update"
-assert_contains "$ADD_LOG" "sbox-base sbox-dev" "sbox agents set (added agy) triggered sbox-dev refresh"
+assert_eq "" "$(cat "$MOCK_LIMA_LOG")" "sbox agents set (added agy) is instant with zero VM rebuild or refresh"
+assert_contains "$(cat "$AGENTS_ADD_OUT")" "Updated enabled agents: claude,agy" "sbox agents set addition prints confirmation"
 
 : > "$MOCK_LIMA_LOG"
 AGENTS_RM_RC=0
 AGENTS_RM_OUT="$(env HOME="$SETUP_HOME" AGENT_SANDBOX_STATE_ROOT="$SETUP_STATE" LIMA_HOME="$SETUP_LIMA" SBOX_NO_LAUNCHD=1 \
   MOCK_LIMA_LOG="$MOCK_LIMA_LOG" PATH="$MOCK_BIN:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" \
   "$SBOX_BIN" agents set agy </dev/null 2>&1)" || AGENTS_RM_RC=$?
-assert_eq "0" "$AGENTS_RM_RC" "sbox agents set agy (removal fast-path) exits 0"
+assert_eq "0" "$AGENTS_RM_RC" "sbox agents set agy exits 0"
 assert_eq "agy" "$(cat "$SETUP_STATE/enabled-agents")" "sbox agents set persisted agy"
-assert_eq "" "$(cat "$MOCK_LIMA_LOG")" "sbox agents set removal fast-path skips base rebuild and VM refresh"
+assert_eq "" "$(cat "$MOCK_LIMA_LOG")" "sbox agents set removal is instant with zero VM rebuild or refresh"
 assert_contains "$AGENTS_RM_OUT" "Updated enabled agents: agy" "sbox agents set removal prints confirmation"
-assert_contains "$AGENTS_RM_OUT" "sbox update" "sbox agents set removal notes optional sbox update"
+
+UPD_AGENTS_OUT="$TMP_ROOT/update-agents.out"
+UPD_AGENTS_RC=0
+env HOME="$SETUP_HOME" AGENT_SANDBOX_STATE_ROOT="$SETUP_STATE" LIMA_HOME="$SETUP_LIMA" SBOX_NO_LAUNCHD=1 \
+  MOCK_LIMA_LOG="$MOCK_LIMA_LOG" PATH="$MOCK_BIN:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" \
+  "$SBOX_BIN" update --agents claude </dev/null >"$UPD_AGENTS_OUT" 2>&1 || UPD_AGENTS_RC=$?
+assert_eq "0" "$UPD_AGENTS_RC" "sbox update --agents claude succeeds as a no-op"
+assert_eq "agy" "$(cat "$SETUP_STATE/enabled-agents")" "sbox update --agents does not overwrite enabled-agents"
+assert_contains "$(cat "$UPD_AGENTS_OUT")" "no-op" "sbox update --agents prints no-op note"
+python3 - "$SETUP_STATE/sbox-base.seal" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["agents"] == ["claude", "codex", "agy"], d
+PY
+pass "sbox update --agents claude still seals all 3 agents"
 
 SETUP_STATUS_JSON="$(env HOME="$SETUP_HOME" AGENT_SANDBOX_STATE_ROOT="$SETUP_STATE" LIMA_HOME="$SETUP_LIMA" SBOX_NO_LAUNCHD=1 \
   PATH="$MOCK_BIN:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" "$SBOX_BIN" status --json)"
