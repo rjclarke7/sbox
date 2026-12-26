@@ -91,7 +91,7 @@ Or inside **Claude Code**, run the plugin marketplace slash commands directly:
 # Install latest tagged release via tap (or pass --HEAD to track main):
 brew install rjclarke7/tap/sbox
 
-# Interactive all-in-one setup (pick agents, optional shell prompt, build base VMs, and sign in):
+# Non-interactive one-shot setup (installs CLI, builds base VMs, starts sbox-dev; sign-in happens on first launch or via `sbox login`):
 sbox setup
 ```
 
@@ -132,7 +132,7 @@ skills/agent-sandbox-bootstrap/scripts/sbox export-script --out /tmp/sbox-bootst
 | :--- | :--- |
 | `sbox on` / `sbox off` | Turn global sandboxing ON or OFF (stopping `sbox-dev` and closing broker SSH/forwards when OFF) |
 | `sbox status [--json]` | Show global ON/OFF state, enabled agents, `sbox-dev` status/resources, active SSH/CLI sessions, mounts, and forwards |
-| `sbox agents [list \| set <list>]` | View or change enabled coding agents (`claude`, `codex`, `agy`) without re-running full setup |
+| `sbox agents [list \| set <list>]` | View or toggle which coding agents (`claude`, `codex`, `agy`) appear in host terminal hooks and Menu Bar buttons (all 3 are always installed in the VM; instant, no rebuild) |
 | `sbox mount [dir]` / `sbox unmount [dir]` | Add or remove a host folder from `sbox-dev`. If `sbox-dev` is running this restarts it, which **ends every session in it**: `--restart` does so without asking, `--no-restart` saves nothing and exits (code 25) so you can retry later. `sbox mounts` lists all |
 | `sbox config [opts]` | View or update `--default-workspace`, `--idle-timeout`, `--cpus`, `--memory`, `--disk`, or `--broker-port` (`--json` supported) |
 | `sbox ui [start\|stop\|rebuild\|status]` | Manage the native SwiftUI Menu Bar app (`SboxMenu.app`) |
@@ -146,7 +146,7 @@ skills/agent-sandbox-bootstrap/scripts/sbox export-script --out /tmp/sbox-bootst
 | `sbox list` | Show `sbox-dev`, base VMs, any `--strict` or legacy VMs, status, disk usage, and workspace/mount summary |
 | `sbox refresh [-y] [--clean-auth]` | Rebuild `sbox-dev` (or `--strict` VM) from the latest sealed base (preserves desktop OAuth tokens unless `--clean-auth`) |
 | `sbox stop` / `sbox destroy` | Stop `sbox-dev` (or `--strict` VM); delete a `--strict` VM (or `sbox-dev` with `--name sbox-dev`) |
-| `sbox setup` | All-in-one interactive setup (agents, default workspace, shell hook, base VMs, login, `sbox-dev`, single Menu Bar + SSH broker service; `--no-menubar` for headless broker) |
+| `sbox setup` | Non-interactive one-shot setup (base VMs, `sbox-dev`, shell hook, single Menu Bar + SSH broker service; sign-in happens on first launch or `sbox login`; `--no-menubar` for headless broker) |
 | `sbox update` / `sbox login [agent]` | Rebuild base VMs (keeping logins) or refresh agent logins (auto-opens OAuth URLs in macOS browser; `agy` seeds both CLI & Antigravity GUI) |
 | `sbox uninstall [-y]` | Cleanly remove tracked VMs, LaunchAgents, SSH `Host sbox` block, CLI, local state, and shell RC blocks |
 

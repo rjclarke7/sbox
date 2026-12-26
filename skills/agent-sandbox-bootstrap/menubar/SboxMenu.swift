@@ -22,6 +22,7 @@ struct SboxStatus: Codable, Sendable, Equatable {
     let idleTimeoutMinutes: Int
     let strictVms: [StrictVM]
     let enabledAgents: [String]
+    let signedInAgents: [String]?
     let vmCpus: Int?
     let vmMemoryGib: Int?
     let vmDiskGib: Int?
@@ -51,6 +52,7 @@ struct SboxStatus: Codable, Sendable, Equatable {
         case idleTimeoutMinutes = "idle_timeout_minutes"
         case strictVms = "strict_vms"
         case enabledAgents = "enabled_agents"
+        case signedInAgents = "signed_in_agents"
         case vmCpus = "vm_cpus"
         case vmMemoryGib = "vm_memory_gib"
         case vmDiskGib = "vm_disk_gib"
@@ -78,6 +80,7 @@ struct SboxStatus: Codable, Sendable, Equatable {
         idleTimeoutMinutes = try container.decode(Int.self, forKey: .idleTimeoutMinutes)
         strictVms = try container.decode([StrictVM].self, forKey: .strictVms)
         enabledAgents = try container.decodeIfPresent([String].self, forKey: .enabledAgents) ?? ["claude", "codex", "agy"]
+        signedInAgents = try container.decodeIfPresent([String].self, forKey: .signedInAgents)
         vmCpus = try container.decodeIfPresent(Int.self, forKey: .vmCpus)
         vmMemoryGib = try container.decodeIfPresent(Int.self, forKey: .vmMemoryGib)
         vmDiskGib = try container.decodeIfPresent(Int.self, forKey: .vmDiskGib)
@@ -157,10 +160,10 @@ enum TerminalAction: Sendable {
     case shell(directory: String?)
     case agent(name: String, directory: String?)
     case login
+    case loginAgent(String)
     case update
     case refresh
     case uninstall
-    case setAgents([String])
     case strictExportPatch(name: String)
     case strictCreate(folderPath: String)
 
@@ -174,16 +177,16 @@ enum TerminalAction: Sendable {
             return [name]
         case .login:
             return ["login"]
+        case .loginAgent(let name):
+            let allowed: Set<String> = ["claude", "codex", "agy"]
+            guard allowed.contains(name) else { return nil }
+            return ["login", name]
         case .update:
             return ["update"]
         case .refresh:
             return ["refresh"]
         case .uninstall:
             return ["uninstall"]
-        case .setAgents(let agents):
-            let allowed: Set<String> = ["claude", "codex", "agy"]
-            guard !agents.isEmpty, agents.allSatisfy({ allowed.contains($0) }) else { return nil }
-            return ["agents", "set", agents.joined(separator: ",")]
         case .strictExportPatch(let name):
             guard SboxViewModel.isValidStrictName(name) else { return nil }
             return ["--strict", "export-patch", "--name", name]
@@ -624,6 +627,11 @@ final class SboxViewModel: ObservableObject {
 
     func isAgentEnabled(_ agent: String) -> Bool {
         status?.enabledAgents.contains(agent) ?? false
+    }
+
+    func isAgentSignedIn(_ agent: String) -> Bool? {
+        guard let signed = status?.signedInAgents else { return nil }
+        return signed.contains(agent)
     }
 
     nonisolated private static func claudeDesktopVersionIsTooOld() -> Bool {
@@ -1415,14 +1423,21 @@ final class SboxViewModel: ObservableObject {
 
     // MARK: Settings & Configuration
 
-    func applyAgentChanges() {
+    func applyAgentChanges() async {
         let agents = orderedDraftAgents
         guard !agents.isEmpty else {
             errorMessage = "Select at least one agent."
             return
         }
-        hasEditedAgents = false
-        openInTerminal(.setAgents(agents))
+        let ok = await runSimpleAction(
+            ["agents", "set", agents.joined(separator: ",")],
+            label: "Updating enabled agents…",
+            successToast: "Updated agents (open new terminals to apply)",
+            failureFallback: "Failed to update enabled agents."
+        )
+        if ok {
+            hasEditedAgents = false
+        }
     }
 
     func revertAgentChanges() {
@@ -3019,10 +3034,11 @@ private struct LaunchModuleGrid: View {
 
     private func cliModule(_ launcher: FolderLauncher, agent: String) -> LaunchModule {
         let name = SboxViewModel.agentDisplayName(agent)
-        return module(launcher, id: agent, caption: name, readyDetail: "Terminal",
+        let needsLogin = viewModel.isAgentSignedIn(agent) == false
+        return module(launcher, id: agent, caption: name, readyDetail: needsLogin ? "Sign in" : "Terminal",
                       icon: .agent(agent, appIcon: viewModel.desktopAppIcon(for: agent), terminalBadge: true),
-                      accessibilityLabel: "Open \(name) in Terminal",
-                      readyHelp: "Open \(name) in Terminal in \(folderShown)")
+                      accessibilityLabel: needsLogin ? "Sign in to \(name) and open in Terminal" : "Open \(name) in Terminal",
+                      readyHelp: needsLogin ? "Sign in to \(name) and open in Terminal in \(folderShown)" : "Open \(name) in Terminal in \(folderShown)")
     }
 
     /// The desktop app tile, or nil when the app is not installed or not supported.
@@ -3659,24 +3675,24 @@ private struct AgentsSettingsView: View {
 
                 if viewModel.hasAgentChanges {
                     PendingChangesRow(
-                        applyTitle: "Apply Changes…",
+                        applyTitle: "Apply Changes",
                         canApply: !viewModel.draftAgents.isEmpty && !viewModel.isBusy,
                         revert: { viewModel.revertAgentChanges() },
-                        apply: { viewModel.applyAgentChanges() }
+                        apply: { Task { await viewModel.applyAgentChanges() } }
                     )
                     .disabled(viewModel.isBusy)
                 }
             } header: {
-                Text("Installed in \(viewModel.vmName)")
+                Text("Shown in Terminal & Menu Bar")
             } footer: {
                 Text(viewModel.draftAgents.isEmpty
                      ? "Select at least one agent."
-                     : "Newly enabled agents install into the base image and open sign-in in Terminal.")
+                     : "All agents are installed in \(viewModel.vmName). Switches control host terminal commands and Menu Bar buttons.")
                     .foregroundStyle(viewModel.draftAgents.isEmpty ? Color.orange : Color.secondary)
             }
 
             Section {
-                SettingsActionRow(title: "Sign in to agents", subtitle: "Opens in Terminal") {
+                SettingsActionRow(title: "Sign in to all agents", subtitle: "Opens in Terminal") {
                     Button("Sign In…") {
                         viewModel.openInTerminal(.login)
                     }
@@ -3686,19 +3702,34 @@ private struct AgentsSettingsView: View {
         .formStyle(.grouped)
     }
 
-    /// An agent row: its icon, name and command on the left, a switch centred on the right.
+    /// An agent row: its icon, name, command/sign-in status, optional Sign In button, and toggle switch.
     private func agentRow(_ agent: String) -> some View {
         let title = SboxViewModel.agentDisplayName(agent)
+        let enabled = viewModel.isAgentEnabled(agent)
+        let signedIn = enabled ? viewModel.isAgentSignedIn(agent) : nil
+        let subtitle: String = {
+            if let signedIn {
+                return "\(agent) · \(signedIn ? "Signed in" : "Not signed in")"
+            }
+            return agent
+        }()
         return HStack(spacing: 10) {
             AgentIcon(agent: agent, appIcon: viewModel.desktopAppIcon(for: agent), showsTerminalBadge: true, size: 28)
             VStack(alignment: .leading, spacing: 1) {
                 Text(title)
-                Text(agent)
+                Text(subtitle)
                     .font(.system(.subheadline, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(signedIn == false ? Color.orange : Color.secondary)
             }
             .accessibilityHidden(true)
             Spacer(minLength: 8)
+            if enabled {
+                Button(signedIn == false ? "Sign In…" : "Re-auth…") {
+                    viewModel.openInTerminal(.loginAgent(agent))
+                }
+                .controlSize(.small)
+                .disabled(controlsDisabled)
+            }
             Toggle("\(title) (\(agent))", isOn: viewModel.agentBinding(agent))
                 .labelsHidden()
                 .toggleStyle(.switch)
