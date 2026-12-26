@@ -127,10 +127,10 @@ else
   fail "SSH agent socket exposed inside VM (or probe failed)"
 fi
 
-# 3b. Guest sshd hardening (00-sbox-remote.conf & effective sshd -T)
+# 3b. Guest sshd hardening (00-sbox-remote.conf & effective sshd -T, read from the root-owned status socket)
 if limactl shell --tty=false "$INSTANCE" -- bash -euo pipefail -c '
   test -f /etc/ssh/sshd_config.d/00-sbox-remote.conf
-  sshd_t="$(sudo /usr/sbin/sshd -T)"
+  sshd_t="$(socat -t 10 -u UNIX-CONNECT:/run/sbox-status.sock STDOUT | sed -n "/^--- sshd$/,/^--- end$/p")"
   for directive in \
     "allowtcpforwarding local" \
     "allowstreamlocalforwarding no" \
@@ -205,7 +205,7 @@ if limactl shell --tty=false "$INSTANCE" -- bash -euo pipefail -c '
       exit 1
     fi
   done
-  nft_out="$(sudo nft list table inet agent_sandbox)"
+  nft_out="$(socat -t 10 -u UNIX-CONNECT:/run/sbox-status.sock STDOUT | sed -n "/^--- nft$/,/^--- sshd$/p")"
   grep -Fq "oifname \"lo\" return" <<< "$nft_out"
   grep -Fq "jump egress_guard" <<< "$nft_out"
   python3 -c '\''
@@ -226,7 +226,7 @@ else
   fail "Private IP egress guard or nftables drop counter check failed"
 fi
 
-# 5b. Docker containers (bridge & --network host) must also be blocked from host loopback, LAN, and cloud metadata
+# 5b. Rootless Docker containers (bridge & --network host) must also be blocked from host loopback, LAN, and cloud metadata
 if limactl shell --tty=false "$INSTANCE" -- bash -euo pipefail -c '
   for net_flag in "" "--network host"; do
     # shellcheck disable=SC2086

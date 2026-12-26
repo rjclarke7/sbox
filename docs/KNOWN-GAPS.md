@@ -42,4 +42,4 @@ Fix ideas: document it in the threat model; a host-side scan (for example in `sb
 
 Found 18/12/2026 (REVIEW.md V1). `hostLoopback: false` blocks the host and the Lima gateway from the host side, but other LAN addresses are dropped only by the in-guest nftables table. The agent user has passwordless sudo and is in the `docker` group, so it can flush that table.
 
-Fix: branch 2 removes sudo and the `docker` group from the agent user and moves Docker to rootless mode; a host-side block is being assessed.
+Fix: rootless Docker removes the `docker` group, and `sbox-dev` locks guest sudo by default (`sbox root on/off` or the menu bar toggle grants temporary 15-minute access using a host-only root SSH key). While unlocked, agents can still flush the guest nftables table; a host-side LAN block (gvproxy or `pf`) remains a future hardening option.

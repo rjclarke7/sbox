@@ -38,7 +38,7 @@ _sbox_completions() {
 
   local preflags="--strict --vm-dev --host --allow-strict --version --help -h"
   local agents="claude codex agy"
-  local subcommands="shell ensure exec on off status agents mount unmount mounts config ui forward setup update login install uninstall list refresh stop destroy export-patch validate-patch verify stage-strict create export-script forget"
+  local subcommands="shell ensure exec on off status agents mount unmount mounts config ui root forward setup update login install uninstall list refresh stop destroy export-patch validate-patch verify stage-strict create export-script forget"
   local auth_modes="claude=claudeai claude=console claude=sso codex=chatgpt codex=device codex=api-key agy=google"
 
   cmd=""
