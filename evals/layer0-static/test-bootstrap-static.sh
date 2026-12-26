@@ -169,7 +169,7 @@ formula_src = open(sys.argv[5]).read()
 ver_m = re.search(r'^SBOX_VERSION\s*=\s*"([^"]+)"', sbox_src, re.MULTILINE)
 assert ver_m, "SBOX_VERSION not found in scripts/sbox"
 ver = ver_m.group(1)
-assert ver == "0.3.1", f"Expected SBOX_VERSION=='0.3.1', got {ver!r}"
+assert ver == "0.4.0", f"Expected SBOX_VERSION=='0.4.0', got {ver!r}"
 assert p1["name"] == p2["name"] == m["name"] == m["plugins"][0]["name"]
 assert p1["version"] == p2["version"] == m["metadata"]["version"] == ver
 assert f"/tags/v{ver}.tar.gz" in formula_src, f"Formula/sbox.rb url out of sync with SBOX_VERSION={ver}"
