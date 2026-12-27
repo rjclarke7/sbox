@@ -85,8 +85,10 @@ for ln in r.stdout.splitlines():
     fsroot = unescape(parts[2])
     opts = parts[3].split(",") if len(parts) >= 4 else []
     if t == "/mnt/lima-rosetta":
-        if "ro" not in opts:
-            sys.stderr.write(f"Rosetta virtiofs mount must be read-only: {ln}\n")
+        # Lima mounts Apple's hypervisor-enforced read-only VZLinuxRosettaDirectoryShare
+        # (vz-rosetta) with `defaults`, which Linux reports as `rw,relatime`.
+        if "ro" not in opts and not (src == "vz-rosetta" and fsroot == "/"):
+            sys.stderr.write(f"Rosetta virtiofs mount must be read-only (ro) or vz-rosetta at /: {ln}\n")
             sys.exit(1)
         continue
     if t == "/tmp/lima" or t.startswith("/tmp/lima/") or t == home_real or t == guest_home:
