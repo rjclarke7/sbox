@@ -962,8 +962,12 @@ STATUSEOF
       exit 0
     fi
     if [[ "$joined" == findmnt* ]]; then
-      if [[ "${MOCK_LIMA_ROSETTA_MOUNT:-0}" -eq 1 ]]; then
+      if [[ "${MOCK_LIMA_ROSETTA_MOUNT:-0}" == "1" ]]; then
         printf '/mnt/lima-rosetta mount0 / ro,relatime\n'
+      elif [[ "${MOCK_LIMA_ROSETTA_MOUNT:-0}" == "vz-rw" ]]; then
+        printf '/mnt/lima-rosetta vz-rosetta / rw,relatime\n'
+      elif [[ "${MOCK_LIMA_ROSETTA_MOUNT:-0}" == "vz-sub" ]]; then
+        printf '/mnt/lima-rosetta vz-rosetta /sub rw,relatime\n'
       elif [[ "${MOCK_LIMA_ROSETTA_MOUNT:-0}" == "rw" ]]; then
         printf '/mnt/lima-rosetta mount0 / rw,relatime\n'
       fi
@@ -2140,11 +2144,21 @@ assert_contains "$(cat "$SBOX_STATE/sbox-base/lima.yaml")" "enabled: false" "U-0
 MOCK_LIMA_ROSETTA_MOUNT=1 run_sbox "$NORMAL_REPO" verify "$STRICT_VM_NAME" --expected-mounts 1 --expected-mount "$(realpath "$NORMAL_REPO")" --strict
 assert_eq "0" "$SBOX_LAST_RC" "U-02: sbox verify accepts read-only /mnt/lima-rosetta alongside 1 workspace mount"
 
+MOCK_LIMA_ROSETTA_MOUNT=vz-rw run_sbox "$NORMAL_REPO" verify "$STRICT_VM_NAME" --expected-mounts 1 --expected-mount "$(realpath "$NORMAL_REPO")" --strict
+assert_eq "0" "$SBOX_LAST_RC" "U-02: sbox verify accepts vz-rosetta at / reported as rw,relatime"
+
+MOCK_LIMA_ROSETTA_MOUNT=vz-sub run_sbox "$NORMAL_REPO" verify "$STRICT_VM_NAME" --expected-mounts 1 --expected-mount "$(realpath "$NORMAL_REPO")" --strict
+if [[ "$SBOX_LAST_RC" -ne 0 ]]; then
+  pass "U-02: sbox verify rejects writable vz-rosetta with non-root fsroot"
+else
+  fail "U-02: sbox verify should reject writable vz-rosetta with non-root fsroot"
+fi
+
 MOCK_LIMA_ROSETTA_MOUNT=rw run_sbox "$NORMAL_REPO" verify "$STRICT_VM_NAME" --expected-mounts 1 --expected-mount "$(realpath "$NORMAL_REPO")" --strict
 if [[ "$SBOX_LAST_RC" -ne 0 ]]; then
-  pass "U-02: sbox verify rejects writable /mnt/lima-rosetta"
+  pass "U-02: sbox verify rejects writable /mnt/lima-rosetta from non-vz-rosetta source"
 else
-  fail "U-02: sbox verify should reject writable /mnt/lima-rosetta"
+  fail "U-02: sbox verify should reject writable /mnt/lima-rosetta from non-vz-rosetta source"
 fi
 
 # U-07: Standalone Git worktree detection (and normal submodule inside real repo still works)

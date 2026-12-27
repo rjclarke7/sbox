@@ -2303,8 +2303,12 @@ def verify_instance(
         source = _unescape_findmnt(raw_source)
         fsroot = _unescape_findmnt(raw_fsroot)
         if target == "/mnt/lima-rosetta":
-            if "ro" not in opt_tokens:
-                fail(f"Rosetta mount /mnt/lima-rosetta must be read-only (ro), got: {ln}")
+            # Lima's embedded cloud-init template mounts Apple's hypervisor-enforced
+            # read-only VZLinuxRosettaDirectoryShare (vz-rosetta) with `defaults`,
+            # which Linux reports as `rw,relatime`.
+            is_vz_rosetta = source == "vz-rosetta" and fsroot == "/"
+            if "ro" not in opt_tokens and not is_vz_rosetta:
+                fail(f"Rosetta mount /mnt/lima-rosetta must be read-only (ro) or vz-rosetta at /, got: {ln}")
             rosetta_mounted = True
             continue
         targets.append(target)
